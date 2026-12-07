@@ -1,0 +1,534 @@
+#pragma once
+
+#include <qfilesystemwatcher.h>
+#include <qfont.h>
+#include <qhash.h>
+#include <qjsonobject.h>
+#include <qlocalserver.h>
+#include <qlocalsocket.h>
+#include <qmimedata.h>
+#include <qobject.h>
+#include <qpointer.h>
+#include <qqmlintegration.h>
+#include <qset.h>
+#include <qtimer.h>
+#include <qurl.h>
+#include <qvariant.h>
+#include <qwindow.h>
+
+#include "fileopsmanager.hpp"
+
+class QQmlEngine;
+class QJSEngine;
+class QLocalSocket;
+
+namespace nest::core {
+
+class AppController : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+    Q_PROPERTY(bool hasClipboardFiles READ hasClipboardFiles NOTIFY clipboardChanged)
+    Q_PROPERTY(bool hasClipboardPaste READ hasClipboardPaste NOTIFY clipboardChanged)
+    Q_PROPERTY(bool clipboardBannerVisible READ clipboardBannerVisible NOTIFY clipboardChanged)
+    Q_PROPERTY(bool clipboardIsCut READ clipboardIsCut NOTIFY clipboardChanged)
+    Q_PROPERTY(int clipboardCount READ clipboardCount NOTIFY clipboardChanged)
+    Q_PROPERTY(QString clipboardFirstName READ clipboardFirstName NOTIFY clipboardChanged)
+    Q_PROPERTY(int windowWidth READ windowWidth WRITE setWindowWidth NOTIFY settingsChanged)
+    Q_PROPERTY(int windowHeight READ windowHeight WRITE setWindowHeight NOTIFY settingsChanged)
+    Q_PROPERTY(QString defaultViewMode READ defaultViewMode WRITE setDefaultViewMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool showHidden READ showHidden WRITE setShowHidden NOTIFY settingsChanged)
+    Q_PROPERTY(bool foldersFirst READ foldersFirst WRITE setFoldersFirst NOTIFY settingsChanged)
+    Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString themeVariant READ themeVariant WRITE setThemeVariant NOTIFY settingsChanged)
+    Q_PROPERTY(QString pickerWindowMode READ pickerWindowMode WRITE setPickerWindowMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool saveSession READ saveSession WRITE setSaveSession NOTIFY settingsChanged)
+    Q_PROPERTY(bool transparencyEnabled READ transparencyEnabled WRITE setTransparencyEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(int uiScale READ uiScale WRITE setUiScale NOTIFY settingsChanged)
+    Q_PROPERTY(QString languageMode READ languageMode WRITE setLanguageMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool smartViewEnabled READ smartViewEnabled WRITE setSmartViewEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool showFileExtensions READ showFileExtensions WRITE setShowFileExtensions NOTIFY settingsChanged)
+    Q_PROPERTY(bool showFileTypeColumn READ showFileTypeColumn WRITE setShowFileTypeColumn NOTIFY settingsChanged)
+    Q_PROPERTY(bool showWindowControls READ showWindowControls WRITE setShowWindowControls NOTIFY settingsChanged)
+    Q_PROPERTY(QString clipboardImagePasteMode READ clipboardImagePasteMode WRITE setClipboardImagePasteMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool showItemBackground READ showItemBackground WRITE setShowItemBackground NOTIFY settingsChanged)
+    Q_PROPERTY(bool animationsEnabled READ animationsEnabled WRITE setAnimationsEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool showClipboardBanner READ showClipboardBanner WRITE setShowClipboardBanner NOTIFY settingsChanged)
+    Q_PROPERTY(bool compactContextMenu READ compactContextMenu WRITE setCompactContextMenu NOTIFY settingsChanged)
+    Q_PROPERTY(bool showPermanentDelete READ showPermanentDelete WRITE setShowPermanentDelete NOTIFY settingsChanged)
+    Q_PROPERTY(QString appColorMode READ appColorMode WRITE setAppColorMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString customAccentHex READ customAccentHex WRITE setCustomAccentHex NOTIFY settingsChanged)
+    Q_PROPERTY(bool resumeAudioAfterVideo READ resumeAudioAfterVideo WRITE setResumeAudioAfterVideo NOTIFY settingsChanged)
+    Q_PROPERTY(double mediaVolume READ mediaVolume WRITE setMediaVolume NOTIFY settingsChanged)
+    Q_PROPERTY(QString windowMode READ windowMode WRITE setWindowMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString audioPlayerView READ audioPlayerView WRITE setAudioPlayerView NOTIFY settingsChanged)
+    Q_PROPERTY(bool builtInTerminalEnabled READ builtInTerminalEnabled WRITE setBuiltInTerminalEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool showSidebarSettingsButton READ showSidebarSettingsButton WRITE setShowSidebarSettingsButton NOTIFY settingsChanged)
+    Q_PROPERTY(bool showTabBar READ showTabBar WRITE setShowTabBar NOTIFY settingsChanged)
+    Q_PROPERTY(bool ignoreDefaultViewerInExplorer READ ignoreDefaultViewerInExplorer WRITE setIgnoreDefaultViewerInExplorer NOTIFY settingsChanged)
+    Q_PROPERTY(qreal scrollSpeed READ scrollSpeed WRITE setScrollSpeed NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap shortcuts READ shortcuts NOTIFY shortcutsChanged)
+    Q_PROPERTY(QVariantList sidebarPlacesConfig READ sidebarPlacesConfig NOTIFY sidebarPlacesConfigChanged)
+    Q_PROPERTY(bool isDefaultFileManager READ isDefaultFileManager NOTIFY defaultFileManagerChanged)
+    Q_PROPERTY(bool isDefaultMediaViewer READ isDefaultMediaViewer NOTIFY defaultMediaViewerChanged)
+    Q_PROPERTY(bool isNestIconThemeActive READ isNestIconThemeActive NOTIFY iconThemeChanged)
+    Q_PROPERTY(QString iconThemeScope READ iconThemeScope WRITE setIconThemeScope NOTIFY iconThemeChanged)
+    Q_PROPERTY(int iconThemeRevision READ iconThemeRevision NOTIFY iconThemeChanged)
+    Q_PROPERTY(bool nativeTilingWm READ nativeTilingWm CONSTANT FINAL)
+    Q_PROPERTY(QStringList startupPaths READ startupPaths CONSTANT)
+    Q_PROPERTY(QString startupViewMode READ startupViewMode CONSTANT)
+    Q_PROPERTY(QStringList startupRevealPaths READ startupRevealPaths CONSTANT)
+    Q_PROPERTY(QStringList startupPropertiesPaths READ startupPropertiesPaths CONSTANT)
+    Q_PROPERTY(QString startupMediaPath READ startupMediaPath CONSTANT)
+    Q_PROPERTY(int startupMediaPosMs READ startupMediaPosMs CONSTANT)
+    Q_PROPERTY(bool startupMediaMuted READ startupMediaMuted CONSTANT)
+    Q_PROPERTY(QString startupAudioPath READ startupAudioPath CONSTANT)
+    Q_PROPERTY(bool startupAudioStandalone READ startupAudioStandalone CONSTANT)
+    Q_PROPERTY(QString startupTextPath READ startupTextPath CONSTANT)
+    Q_PROPERTY(QVariantMap startupTabState READ startupTabState CONSTANT)
+    Q_PROPERTY(QString startupPluginViewerId READ startupPluginViewerId CONSTANT)
+    Q_PROPERTY(QString startupPluginFilePath READ startupPluginFilePath CONSTANT)
+    Q_PROPERTY(QString startupPluginPageUri READ startupPluginPageUri CONSTANT)
+    Q_PROPERTY(bool startupStandalonePlugin READ startupStandalonePlugin CONSTANT)
+    Q_PROPERTY(QString startupWindowTitle READ startupWindowTitle CONSTANT)
+    Q_PROPERTY(QString startupWindowIcon READ startupWindowIcon CONSTANT)
+    Q_PROPERTY(QString pickerMode READ pickerMode CONSTANT)
+    Q_PROPERTY(bool isPickerMode READ isPickerMode CONSTANT)
+    Q_PROPERTY(bool pickerMultiple READ pickerMultiple CONSTANT)
+    Q_PROPERTY(bool pickerDirectory READ pickerDirectory CONSTANT)
+    Q_PROPERTY(bool pickerExtractMode READ pickerExtractMode CONSTANT)
+    Q_PROPERTY(QString pickerSuggestedName READ pickerSuggestedName CONSTANT)
+    Q_PROPERTY(QString pickerTitle READ pickerTitle CONSTANT)
+    Q_PROPERTY(QString pickerAcceptLabel READ pickerAcceptLabel CONSTANT)
+    Q_PROPERTY(QVariantList pickerFilters READ pickerFilters CONSTANT)
+    Q_PROPERTY(int pickerInitialFilterIndex READ pickerInitialFilterIndex CONSTANT)
+    Q_PROPERTY(QString windowInstanceId READ windowInstanceId CONSTANT)
+    Q_PROPERTY(QString windowRole READ windowRole WRITE setWindowRole NOTIFY windowRoleChanged)
+    Q_PROPERTY(QString windowSubRole READ windowSubRole WRITE setWindowSubRole NOTIFY windowRoleChanged)
+
+public:
+    struct SidebarPlaceConfig {
+        QString id;
+        bool enabled = true;
+    };
+
+    static AppController* instance();
+    static AppController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+
+    static bool trySendToExistingInstance(const QStringList& paths);
+    static bool trySpawnWindowInExistingProcess(const QJsonObject& configJson, bool waitForPickerResult,
+        int* outExitCode = nullptr, QStringList* outPaths = nullptr);
+    static QString readSavedWindowMode();
+    static void parseClipboardData(const QMimeData* mime, bool* outIsCut, QStringList* outLocal, QStringList* outArchive);
+    static void parseUriListBytes(const QByteArray& raw, QStringList* outLocal);
+    Q_INVOKABLE static bool isVisualMediaFile(const QString& path);
+    Q_INVOKABLE static bool isAudioMediaFile(const QString& path);
+    Q_INVOKABLE static bool isTextFile(const QString& path);
+    Q_INVOKABLE static bool isAutoInAppTextFile(const QString& path);
+    static QString resolveStandardPlacePath(const QString& id);
+    static QString iconForStandardPlace(const QString& id);
+    static QString labelForStandardPlace(const QString& id);
+    static QStringList defaultHandledMimeTypes();
+    static QStringList defaultMediaViewerMimeTypes();
+    static QString desktopFileContent();
+
+    void startIpcServer(const QString& initialRole = QStringLiteral("explorer"),
+        const QString& initialSubRole = QString());
+    [[nodiscard]] QString windowInstanceId() const { return m_windowInstanceId; }
+    [[nodiscard]] QString windowRole() const { return m_windowRole; }
+    void setWindowRole(const QString& role);
+    [[nodiscard]] QString windowSubRole() const { return m_windowSubRole; }
+    void setWindowSubRole(const QString& subRole);
+    Q_INVOKABLE void unregisterInstance();
+    Q_INVOKABLE void registerManagedWindow(QObject* window, QObject* winCfg);
+    Q_INVOKABLE void unregisterWindow(QObject* window);
+    Q_INVOKABLE void markWindowActivated(QObject* window);
+    Q_INVOKABLE bool isPrimaryExplorerWindow(QObject* window) const;
+    Q_INVOKABLE bool hasOtherExplorerWindow(const QString& callerInstanceId = QString()) const;
+    Q_INVOKABLE bool sendTabsToOtherExplorer(const QVariantList& tabs,
+        const QString& callerInstanceId = QString()) const;
+    Q_INVOKABLE bool sendAudioToOtherExplorer(const QVariantMap& audioState,
+        const QString& callerInstanceId = QString()) const;
+    Q_INVOKABLE bool revealFileInExplorer(const QString& filePath,
+        const QString& callerInstanceId = QString());
+    Q_INVOKABLE bool notifyHandoffComplete(const QString& targetInstanceId, const QString& kind);
+    Q_INVOKABLE void pauseMusicInOtherWindows(const QString& callerInstanceId = QString());
+    Q_INVOKABLE void resumeMusicInOtherWindows(const QString& callerInstanceId = QString());
+    Q_INVOKABLE void focusMainWindow(QWindow* window);
+    Q_INVOKABLE void openNewExplorerWindow(const QString& path, const QString& viewMode = QString(),
+        const QVariantMap& viewerState = QVariantMap());
+    Q_INVOKABLE void openInSeparateWindow(const QString& kind, const QString& path,
+        const QVariantMap& extra = QVariantMap());
+
+    void setStartupPaths(const QStringList& paths) { m_startupPaths = paths; }
+    [[nodiscard]] QStringList startupPaths() const { return m_startupPaths; }
+    void setStartupViewMode(const QString& viewMode) { m_startupViewMode = viewMode; }
+    [[nodiscard]] QString startupViewMode() const { return m_startupViewMode; }
+    void setStartupRevealPaths(const QStringList& paths) { m_startupRevealPaths = paths; }
+    [[nodiscard]] QStringList startupRevealPaths() const { return m_startupRevealPaths; }
+    void setStartupPropertiesPaths(const QStringList& paths) { m_startupPropertiesPaths = paths; }
+    [[nodiscard]] QStringList startupPropertiesPaths() const { return m_startupPropertiesPaths; }
+    void setStartupMedia(const QString& path, int posMs, bool muted);
+    [[nodiscard]] QString startupMediaPath() const { return m_startupMediaPath; }
+    [[nodiscard]] int startupMediaPosMs() const { return m_startupMediaPosMs; }
+    [[nodiscard]] bool startupMediaMuted() const { return m_startupMediaMuted; }
+    void setStartupAudioPath(const QString& path, bool standalone = false) {
+        m_startupAudioPath = path;
+        m_startupAudioStandalone = standalone;
+    }
+    [[nodiscard]] QString startupAudioPath() const { return m_startupAudioPath; }
+    [[nodiscard]] bool startupAudioStandalone() const { return m_startupAudioStandalone; }
+    void setStartupTextPath(const QString& path) { m_startupTextPath = path; }
+    [[nodiscard]] QString startupTextPath() const { return m_startupTextPath; }
+    void setStartupTabState(const QVariantMap& state) { m_startupTabState = state; }
+    [[nodiscard]] QVariantMap startupTabState() const { return m_startupTabState; }
+    [[nodiscard]] QString startupPluginViewerId() const { return {}; }
+    [[nodiscard]] QString startupPluginFilePath() const { return {}; }
+    [[nodiscard]] QString startupPluginPageUri() const { return {}; }
+    [[nodiscard]] bool startupStandalonePlugin() const { return false; }
+    [[nodiscard]] QString startupWindowTitle() const { return {}; }
+    [[nodiscard]] QString startupWindowIcon() const { return {}; }
+
+    void setPickerConfig(const QString& mode, bool multiple, bool directory, bool extractMode,
+        const QString& suggestedName, const QString& title, const QString& acceptLabel,
+        const QVariantList& filters, int initialFilterIndex, const QString& parentWindow, const QString& resultFile);
+    [[nodiscard]] QString pickerMode() const { return m_pickerMode; }
+    [[nodiscard]] bool isPickerMode() const { return !m_pickerMode.isEmpty(); }
+    [[nodiscard]] bool pickerMultiple() const { return m_pickerMultiple; }
+    [[nodiscard]] bool pickerDirectory() const { return m_pickerDirectory; }
+    [[nodiscard]] bool pickerExtractMode() const { return m_pickerExtractMode; }
+    [[nodiscard]] QString pickerSuggestedName() const { return m_pickerSuggestedName; }
+    [[nodiscard]] QString pickerTitle() const { return m_pickerTitle; }
+    [[nodiscard]] QString pickerAcceptLabel() const { return m_pickerAcceptLabel; }
+    [[nodiscard]] QVariantList pickerFilters() const { return m_pickerFilters; }
+    [[nodiscard]] int pickerInitialFilterIndex() const { return m_pickerInitialFilterIndex; }
+    [[nodiscard]] QString pickerParentWindow() const { return m_pickerParentWindow; }
+    Q_INVOKABLE void completePicker(const QStringList& paths);
+    Q_INVOKABLE void cancelPicker();
+    Q_INVOKABLE void applyPickerWindowGeometry(QWindow* window) const;
+
+    [[nodiscard]] bool hasClipboardFiles() const { return m_hasClipboardFiles; }
+    [[nodiscard]] bool hasClipboardPaste() const { return m_hasClipboardFiles || m_hasClipboardImage; }
+    [[nodiscard]] bool clipboardBannerVisible() const { return m_clipboardBannerVisible; }
+    [[nodiscard]] bool clipboardIsCut() const { return m_clipboardIsCut; }
+    [[nodiscard]] int clipboardCount() const { return m_clipboardCount; }
+    [[nodiscard]] QString clipboardFirstName() const { return m_clipboardFirstName; }
+    [[nodiscard]] int windowWidth() const { return m_windowWidth; }
+    void setWindowWidth(int w);
+    [[nodiscard]] int windowHeight() const { return m_windowHeight; }
+    void setWindowHeight(int h);
+    [[nodiscard]] QString defaultViewMode() const { return m_defaultViewMode; }
+    void setDefaultViewMode(const QString& mode);
+    [[nodiscard]] bool showHidden() const { return m_showHidden; }
+    void setShowHidden(bool v);
+    [[nodiscard]] bool foldersFirst() const { return m_foldersFirst; }
+    void setFoldersFirst(bool v);
+    [[nodiscard]] QString themeMode() const { return m_themeMode; }
+    void setThemeMode(const QString& mode);
+    [[nodiscard]] QString themeVariant() const { return m_themeVariant; }
+    void setThemeVariant(const QString& variant);
+    [[nodiscard]] QString pickerWindowMode() const { return m_pickerWindowMode; }
+    void setPickerWindowMode(const QString& mode);
+    [[nodiscard]] bool saveSession() const { return m_saveSession; }
+    void setSaveSession(bool v);
+    Q_INVOKABLE void saveSessionState(const QVariantList& tabs, int activeIndex);
+    Q_INVOKABLE QVariantMap loadSessionState() const;
+    [[nodiscard]] bool transparencyEnabled() const;
+    void setTransparencyEnabled(bool v);
+    [[nodiscard]] int uiScale() const { return m_uiScale; }
+    void setUiScale(int v);
+    [[nodiscard]] QString languageMode() const { return m_languageMode; }
+    void setLanguageMode(const QString& mode);
+    [[nodiscard]] bool smartViewEnabled() const { return m_smartViewEnabled; }
+    void setSmartViewEnabled(bool v);
+    [[nodiscard]] bool showFileExtensions() const { return m_showFileExtensions; }
+    void setShowFileExtensions(bool v);
+    [[nodiscard]] bool showFileTypeColumn() const { return m_showFileTypeColumn; }
+    void setShowFileTypeColumn(bool v);
+    [[nodiscard]] bool showWindowControls() const { return m_showWindowControls; }
+    void setShowWindowControls(bool v);
+    [[nodiscard]] QString clipboardImagePasteMode() const { return m_clipboardImagePasteMode; }
+    void setClipboardImagePasteMode(const QString& mode);
+    [[nodiscard]] bool showItemBackground() const { return m_showItemBackground; }
+    void setShowItemBackground(bool v);
+    [[nodiscard]] bool animationsEnabled() const { return m_animationsEnabled; }
+    void setAnimationsEnabled(bool v);
+    [[nodiscard]] bool showClipboardBanner() const { return m_showClipboardBanner; }
+    void setShowClipboardBanner(bool v);
+    [[nodiscard]] bool compactContextMenu() const { return m_compactContextMenu; }
+    void setCompactContextMenu(bool v);
+    [[nodiscard]] bool showPermanentDelete() const { return m_showPermanentDelete; }
+    void setShowPermanentDelete(bool v);
+    [[nodiscard]] QString appColorMode() const { return m_appColorMode; }
+    void setAppColorMode(const QString& mode);
+    [[nodiscard]] QString customAccentHex() const { return m_customAccentHex; }
+    void setCustomAccentHex(const QString& hex);
+    [[nodiscard]] bool resumeAudioAfterVideo() const { return m_resumeAudioAfterVideo; }
+    void setResumeAudioAfterVideo(bool v);
+    [[nodiscard]] double mediaVolume() const { return m_mediaVolume; }
+    void setMediaVolume(double v);
+    [[nodiscard]] QString windowMode() const { return m_windowMode; }
+    void setWindowMode(const QString& mode);
+    [[nodiscard]] QString audioPlayerView() const { return m_audioPlayerView; }
+    void setAudioPlayerView(const QString& mode);
+    [[nodiscard]] bool builtInTerminalEnabled() const { return m_builtInTerminalEnabled; }
+    void setBuiltInTerminalEnabled(bool v);
+    [[nodiscard]] bool showSidebarSettingsButton() const { return m_showSidebarSettingsButton; }
+    void setShowSidebarSettingsButton(bool v);
+    [[nodiscard]] bool showTabBar() const { return m_showTabBar; }
+    void setShowTabBar(bool v);
+    [[nodiscard]] bool ignoreDefaultViewerInExplorer() const { return m_ignoreDefaultViewerInExplorer; }
+    void setIgnoreDefaultViewerInExplorer(bool v);
+    [[nodiscard]] qreal scrollSpeed() const { return m_scrollSpeed; }
+    void setScrollSpeed(qreal v);
+    [[nodiscard]] QVariantMap shortcuts() const;
+    Q_INVOKABLE QVariantList shortcutDefinitions() const;
+    Q_INVOKABLE QString shortcutFor(const QString& actionId) const;
+    Q_INVOKABLE void setShortcut(const QString& actionId, const QString& sequence);
+    Q_INVOKABLE void resetShortcut(const QString& actionId);
+    Q_INVOKABLE void resetAllShortcuts();
+    [[nodiscard]] bool nativeTilingWm() const;
+    Q_INVOKABLE QVariantMap systemInfo() const;
+
+    [[nodiscard]] QVariantList sidebarPlacesConfig() const;
+    Q_INVOKABLE void moveSidebarPlace(int from, int to);
+    Q_INVOKABLE void moveSidebarPlaceById(const QString& fromId, const QString& toId);
+    Q_INVOKABLE void setSidebarPlaceEnabled(int index, bool enabled);
+    Q_INVOKABLE void removeSidebarPlace(int index);
+    Q_INVOKABLE void addSidebarPlace(const QString& id);
+    Q_INVOKABLE QVariantList availableSidebarPlaces() const;
+
+    Q_INVOKABLE QString mimeDefaultOverride(const QString& mimeType) const;
+    Q_INVOKABLE void setMimeDefaultOverride(const QString& mimeType, const QString& handlerId);
+
+    [[nodiscard]] bool isDefaultFileManager() const { return m_isDefaultFileManager; }
+    Q_INVOKABLE bool setAsDefaultFileManager();
+    Q_INVOKABLE void refreshDefaultFileManagerStatus();
+    [[nodiscard]] bool isDefaultMediaViewer() const { return m_isDefaultMediaViewer; }
+    Q_INVOKABLE bool setAsDefaultMediaViewer();
+    Q_INVOKABLE void refreshDefaultMediaViewerStatus();
+    [[nodiscard]] bool isNestIconThemeActive() const { return m_isNestIconThemeActive; }
+    [[nodiscard]] QString iconThemeScope() const { return m_iconThemeScope; }
+    void setIconThemeScope(const QString& scope);
+    [[nodiscard]] int iconThemeRevision() const { return m_iconThemeRevision; }
+    Q_INVOKABLE bool applyNestIconTheme();
+    Q_INVOKABLE bool applyNestIconThemeScope(const QString& scope);
+    Q_INVOKABLE void refreshIconThemeStatus();
+    Q_INVOKABLE void syncDesktopMimeAssociations();
+    Q_INVOKABLE bool openUrlExternal(const QString& url) const;
+
+    Q_INVOKABLE QVariantMap readTextFile(const QString& path) const;
+    Q_INVOKABLE QVariantMap writeTextFile(const QString& path, const QString& content) const;
+    Q_INVOKABLE QString parentDir(const QString& path) const;
+    Q_INVOKABLE void applyWindowBlur(QWindow* window, bool enabled, int cornerRadius) const;
+
+    Q_INVOKABLE void copyToClipboard(const QStringList& paths, bool isCut);
+    Q_INVOKABLE void pasteFromClipboard(const QString& destDir, nest::core::FileOpsManager* ops);
+    Q_INVOKABLE bool savePendingClipboardImage(const QString& destDir, const QString& fileName);
+    Q_INVOKABLE void transferOrExtractPaths(const QStringList& paths, const QString& destDir,
+        nest::core::FileOpsManager* ops, bool copyMode);
+    Q_INVOKABLE QStringList extractDropPaths(const QList<QUrl>& urls, const QString& archiveMimeText) const;
+    Q_INVOKABLE void clearClipboard();
+    Q_INVOKABLE void refreshClipboard();
+    Q_INVOKABLE void copyTextToClipboard(const QString& text, const QString& toastOverride = QString());
+    Q_INVOKABLE void openDetachedMedia(const QString& path, int positionMs = 0, bool muted = false);
+    Q_INVOKABLE bool isPathCut(const QString& path) const;
+    Q_INVOKABLE QList<QUrl> pathsToUrls(const QStringList& paths) const;
+    Q_INVOKABLE QStringList urlsToLocalPaths(const QList<QUrl>& urls) const;
+    Q_INVOKABLE void startExternalDrag(QObject* source, const QStringList& paths);
+    Q_INVOKABLE QVariantMap readAudioMeta(const QString& path) const;
+    Q_INVOKABLE QVariantMap layoutGridFileName(
+        const QString& baseName, const QString& extension, const QFont& font, qreal maxWidth) const;
+    Q_INVOKABLE QString homePath() const;
+    Q_INVOKABLE bool fileExists(const QString& path) const;
+
+    // Archive & disk image helpers
+    Q_INVOKABLE static bool isArchiveFile(const QString& path);
+    Q_INVOKABLE static bool isDiskImageFile(const QString& path);
+    Q_INVOKABLE void mountDiskImage(const QString& path);
+    Q_INVOKABLE void trimMemory();
+    void setQmlEngine(QQmlEngine* engine);
+    Q_INVOKABLE static bool isArchiveUri(const QString& uri);
+    Q_INVOKABLE QVariantList archiveFormats() const;
+    Q_INVOKABLE QString archiveFormatExtension(const QString& formatId) const;
+    Q_INVOKABLE QString makeArchiveUri(const QString& archivePath, const QString& innerPath = QString()) const;
+    Q_INVOKABLE QVariantMap parseArchiveUri(const QString& uri) const;
+    Q_INVOKABLE QString archiveStemName(const QString& archivePath) const;
+    Q_INVOKABLE QVariantMap extractArchiveEntryToTemp(const QString& archivePath, const QString& innerPath) const;
+    Q_INVOKABLE void setArchivePassword(const QString& archivePath, const QString& password) const;
+    Q_INVOKABLE bool archiveNeedsHeaderPassword(const QString& archivePath) const;
+    Q_INVOKABLE bool unlockArchiveHeader(const QString& archivePath, const QString& password) const;
+    Q_INVOKABLE bool archiveNeedsExtractPassword(const QString& archivePath) const;
+    Q_INVOKABLE bool unlockArchiveForExtract(const QString& archivePath, const QString& password) const;
+    Q_INVOKABLE void launchExtractPicker(const QString& archivePath, const QString& innerSubPath = QString());
+
+    void setSettingsFileOverride(const QString& filePath);
+    void setMimeAppsListOverride(const QString& filePath);
+
+signals:
+    void clipboardChanged();
+    void settingsChanged();
+    void sidebarPlacesConfigChanged();
+    void defaultFileManagerChanged();
+    void defaultMediaViewerChanged();
+    void iconThemeChanged();
+    void shortcutsChanged();
+    void windowRoleChanged();
+    void openPathsRequested(const QStringList& paths);
+    void openPathsForWindowRequested(const QString& targetInstanceId, const QStringList& paths);
+    void mergeTabsRequested(const QVariantList& tabs);
+    void mergeTabsForWindowRequested(const QString& targetInstanceId, const QVariantList& tabs);
+    void audioTransferRequested(const QVariantMap& state);
+    void audioTransferForWindowRequested(const QString& targetInstanceId, const QVariantMap& state);
+    void handoffCompleteRequested(const QString& kind);
+    void handoffCompleteForWindowRequested(const QString& targetInstanceId, const QString& kind);
+    void pauseMusicRequested();
+    void pauseMusicForOtherWindowsRequested(const QString& callerInstanceId);
+    void resumeMusicRequested();
+    void resumeMusicForOtherWindowsRequested(const QString& callerInstanceId);
+    void spawnWindowRequested(const QJsonObject& config, QLocalSocket* replySocket);
+    void standaloneOpenRequested(const QString& kind, const QString& path, const QVariantMap& extra);
+    void extractPickerFinished(const QString& archivePath, const QString& destDir, const QString& innerSubPath);
+    void clipboardImageNameRequested(const QString& destDir, const QString& suggestedName);
+    void clipboardImageSaved(const QString& destDir, const QString& savedPath);
+    void diskImageMounted(const QString& mountPoint);
+    void errorMessage(const QString& message);
+    void toastMessage(const QString& message);
+
+private:
+    explicit AppController(QObject* parent = nullptr);
+    ~AppController() override;
+
+    void resetSidebarPlacesToDefault();
+    void loadSettings();
+    void saveSettings() const;
+    void refreshClipboardState();
+    void writeInstanceRegistration() const;
+
+    struct LiveInstanceInfo {
+        QString id;
+        qint64 pid = 0;
+        QString socket;
+        QString role;
+        QString subRole;
+        int ipcVersion = 1;
+    };
+
+    static QString instanceRegistryDir();
+    static QList<LiveInstanceInfo> liveInstances(const QString& excludeId = QString());
+    static QList<LiveInstanceInfo> liveExplorerInstances(const QString& excludeId = QString());
+    QString settingsFilePath() const;
+    QString mimeAppsListPath() const;
+
+    struct ManagedWindowEntry {
+        QPointer<QObject> window;
+        QPointer<QObject> config;
+        qint64 lastActivatedMs = 0;
+    };
+
+    void syncAggregateInstanceRole();
+    void removeManagedWindow(QObject* window);
+    void updateSettingsWatcher();
+    void performTrimMemory();
+    QString preferredExplorerInstanceId(const QString& excludeInstanceId = QString()) const;
+    bool writeDesktopAndPortalIntegration();
+    bool applyMimeDefaultsToList(const QStringList& mimes, const QString& desktopId);
+
+    QLocalServer* m_ipcServer = nullptr;
+    QString m_ipcSocketName;
+    QList<ManagedWindowEntry> m_managedWindows;
+    QString m_windowInstanceId;
+    QString m_windowRole = QStringLiteral("explorer");
+    QString m_windowSubRole;
+    QString m_settingsFileOverride;
+    QString m_mimeAppsListOverride;
+    QFileSystemWatcher* m_settingsWatcher = nullptr;
+    mutable qint64 m_lastSelfSaveMs = 0;
+    bool m_isDefaultFileManager = false;
+    bool m_isDefaultMediaViewer = false;
+    bool m_isNestIconThemeActive = false;
+    QString m_iconThemeScope = QStringLiteral("none");
+    qint64 m_lastIconReapplyMs = 0;
+    int m_iconThemeRevision = 1;
+    QFileSystemWatcher* m_iconConfigWatcher = nullptr;
+    bool m_hasClipboardFiles = false;
+    bool m_hasClipboardImage = false;
+    bool m_clipboardBannerVisible = false;
+    bool m_clipboardIsCut = false;
+    int m_clipboardCount = 0;
+    QString m_clipboardFirstName;
+    QString m_lastDismissedClipSig;
+    QSet<QString> m_cutPaths;
+    QByteArray m_pendingImageBytes;
+    QString m_pendingImageExt;
+    QString m_startupViewMode;
+    QString m_startupMediaPath;
+    int m_startupMediaPosMs = 0;
+    bool m_startupMediaMuted = false;
+    QString m_startupAudioPath;
+    bool m_startupAudioStandalone = false;
+    QString m_startupTextPath;
+    QVariantMap m_startupTabState;
+
+    QString m_pickerMode;
+    bool m_pickerMultiple = false;
+    bool m_pickerDirectory = false;
+    bool m_pickerExtractMode = false;
+    QString m_pickerSuggestedName;
+    QString m_pickerTitle;
+    QString m_pickerAcceptLabel;
+    QVariantList m_pickerFilters;
+    int m_pickerInitialFilterIndex = 0;
+    QString m_pickerParentWindow;
+    QString m_pickerResultFile;
+
+    int m_windowWidth = 1120;
+    int m_windowHeight = 680;
+    QString m_defaultViewMode = QStringLiteral("grid");
+    bool m_showHidden = false;
+    bool m_foldersFirst = true;
+    QString m_themeMode = QStringLiteral("system");
+    QString m_themeVariant = QStringLiteral("tonalspot");
+    bool m_hasThemeVariantSetting = false;
+    QString m_pickerWindowMode = QStringLiteral("floating");
+    bool m_saveSession = false;
+    QVariantList m_sessionTabs;
+    int m_sessionActiveIndex = 0;
+    int m_sidebarSchema = 2;
+    bool m_hasTransparencyOverride = false;
+    bool m_transparencyEnabled = false;
+    int m_uiScale = 100;
+    QString m_languageMode = QStringLiteral("system");
+    bool m_smartViewEnabled = true;
+    bool m_showFileExtensions = true;
+    bool m_showFileTypeColumn = false;
+    bool m_showWindowControls = false;
+    QString m_clipboardImagePasteMode = QStringLiteral("auto");
+    bool m_showItemBackground = true;
+    bool m_animationsEnabled = true;
+    bool m_showClipboardBanner = true;
+    bool m_compactContextMenu = false;
+    bool m_showPermanentDelete = false;
+    QString m_appColorMode = QStringLiteral("system");
+    QString m_customAccentHex = QStringLiteral("#4285f4");
+    bool m_resumeAudioAfterVideo = false;
+    double m_mediaVolume = 1.0;
+    QString m_windowMode = QStringLiteral("balanced");
+    QString m_audioPlayerView = QStringLiteral("dock");
+    bool m_builtInTerminalEnabled = false;
+    bool m_showSidebarSettingsButton = true;
+    bool m_showTabBar = true;
+    bool m_ignoreDefaultViewerInExplorer = false;
+    qreal m_scrollSpeed = 1.0;
+    QHash<QString, QString> m_shortcutOverrides;
+    QList<SidebarPlaceConfig> m_sidebarPlaces;
+    QHash<QString, QString> m_mimeDefaults;
+    QStringList m_startupPaths;
+    QStringList m_startupRevealPaths;
+    QStringList m_startupPropertiesPaths;
+    QPointer<QQmlEngine> m_qmlEngine;
+    QTimer m_trimTimer;
+};
+
+} // namespace nest::core

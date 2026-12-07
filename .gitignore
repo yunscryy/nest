@@ -1,0 +1,16 @@
+build/
+build-*/
+dist/
+*.AppImage
+*.deb
+*.rpm
+*.pkg.tar.*
+*.tar.gz
+*.zip
+.cache/
+CMakeUserPresets.json
+compile_commands.json
+.vscode/
+.idea/
+*.swp
+*~

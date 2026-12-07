@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.nest
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=hyprland;wlroots;sway;niri;river;i3;bspwm;kde;gnome;xfce;lxqt;cinnamon;mate;budgie;cosmic;pantheon;deepin;

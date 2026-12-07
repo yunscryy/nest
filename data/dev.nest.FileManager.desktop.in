@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=nest
+GenericName=File Manager
+Comment=Fast, Material 3 Expressive file manager for Linux
+Exec=nest %U
+Icon=dev.nest.FileManager
+Terminal=false
+Type=Application
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;application/zip;application/x-zip-compressed;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-rar-compressed;application/x-tar;application/gzip;application/x-gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/x-xz;application/x-xz-compressed-tar;application/x-bzip2;application/x-bzip2-compressed-tar;application/x-lz4;application/x-lzma;application/x-lzip;application/x-cpio;application/x-iso9660-image;application/vnd.ms-cab-compressed;application/x-archive;image/png;image/jpeg;image/webp;image/gif;image/bmp;image/svg+xml;image/avif;image/heif;image/heic;image/tiff;image/x-icon;image/jxl;video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-flv;video/3gpp;video/mp2t;video/x-ms-wmv;audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/mp4;text/plain;
+StartupNotify=true
+StartupWMClass=dev.nest.FileManager

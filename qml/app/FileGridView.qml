@@ -1,0 +1,1062 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import Nest.Core
+import Nest.Components
+
+Item {
+    id: root
+
+    required property FileModel fileModel
+    required property FileOpsManager fileOps
+    property var dragController: null
+    property var winCfg: AppController
+    property string renamingPath: ""
+    property int contextTargetIndex: -1
+
+    signal itemActivated(int index, var entry)
+    signal itemMiddleClicked(int index, var entry)
+    signal contextMenuRequested(real winX, real winY, int index)
+    signal renameCommitted(string path, string newName)
+    signal renameCancelled()
+    signal filesDropped(var paths, string targetDir, bool copyMode)
+
+    property bool alive: false
+    readonly property bool dirPickerOnly: winCfg.pickerMode === "open" && winCfg.pickerDirectory
+    property bool restoringScroll: false
+    property var lastSavedModel: null
+    property bool draggingSelection: false
+    property real rubberStartCX: 0
+    property real rubberStartCY: 0
+    property real rubberEndX: 0
+    property real rubberEndY: 0
+    property var rubberBaseIndices: []
+    property string typeAheadQuery: ""
+
+    Timer {
+        id: typeAheadResetTimer
+
+        interval: 1100
+        repeat: false
+        onTriggered: root.typeAheadQuery = ""
+    }
+
+    function highlightSliceHtml(txt: string, pieceStart: int, gStart: int, gEnd: int, hlCol: string): string {
+        const pieceEnd = pieceStart + txt.length;
+        if (gStart < 0 || gEnd <= pieceStart || gStart >= pieceEnd)
+            return escHtml(txt);
+        const s = Math.max(0, gStart - pieceStart);
+        const e = Math.min(txt.length, gEnd - pieceStart);
+        return escHtml(txt.substring(0, s))
+            + "<font color=\"" + hlCol + "\"><b>" + escHtml(txt.substring(s, e)) + "</b></font>"
+            + escHtml(txt.substring(e));
+    }
+
+    function handleTypeAheadKey(event: var): void {
+        if (!root.fileModel || root.fileModel.count <= 0 || root.renamingPath.length > 0)
+            return;
+        if ((event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
+            return;
+        if (event.key === Qt.Key_Escape && typeAheadQuery.length > 0) {
+            typeAheadQuery = "";
+            typeAheadResetTimer.stop();
+            event.accepted = true;
+            return;
+        }
+        if (event.key === Qt.Key_Backspace && typeAheadQuery.length > 0) {
+            typeAheadQuery = typeAheadQuery.substring(0, typeAheadQuery.length - 1);
+            if (typeAheadQuery.length > 0)
+                typeAheadResetTimer.restart();
+            else
+                typeAheadResetTimer.stop();
+            event.accepted = true;
+        } else if (event.text && event.text.length === 1 && !/[\x00-\x1f\x7f]/.test(event.text)) {
+            if (typeAheadQuery.length === 0 && event.text === " ")
+                return;
+            typeAheadQuery += event.text;
+            typeAheadResetTimer.restart();
+            event.accepted = true;
+        } else {
+            return;
+        }
+        if (typeAheadQuery.length === 0)
+            return;
+        const q = typeAheadQuery.toLowerCase();
+        let subMatch = -1;
+        const n = root.fileModel.count;
+        for (let i = 0; i < n; ++i) {
+            const entry = root.fileModel.get(i);
+            if (!entry)
+                continue;
+            const nameLow = String(entry.displayName || entry.name || "").toLowerCase();
+            if (nameLow.startsWith(q)) {
+                root.selectAndScrollSmooth(i);
+                return;
+            }
+            if (subMatch < 0 && nameLow.indexOf(q) >= 0)
+                subMatch = i;
+        }
+        if (subMatch >= 0)
+            root.selectAndScrollSmooth(subMatch);
+    }
+
+    readonly property int columns: Math.max(1, Math.floor(grid.width / Tokens.dp(118)))
+    readonly property int itemCellW: Math.floor(grid.width / columns)
+
+    function scrollToY(offsetY: real): void {
+        gridSmoothWheel.smoothing = false;
+        const minY = grid.originY - grid.topMargin;
+        const maxY = Math.max(minY, grid.originY + grid.contentHeight + grid.bottomMargin - grid.height);
+        grid.contentY = Math.max(minY, Math.min(maxY, minY + Math.max(0, offsetY)));
+    }
+
+    function scrollToIndex(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        grid.positionViewAtIndex(idx, GridView.Contain);
+        const minY = grid.originY - grid.topMargin;
+        root.fileModel.savedScrollY = Math.max(0, grid.contentY - minY);
+    }
+
+    function currentNavIndex(): int {
+        if (!root.fileModel || root.fileModel.count <= 0)
+            return -1;
+        if (root.fileModel.anchorIndex >= 0 && root.fileModel.anchorIndex < root.fileModel.count)
+            return root.fileModel.anchorIndex;
+        const sel = root.fileModel.selectedPaths();
+        if (sel && sel.length > 0) {
+            const idx = root.fileModel.indexOfPath(sel[0]);
+            if (idx >= 0)
+                return idx;
+        }
+        return -1;
+    }
+
+    function ensureIndexVisibleSmooth(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        const row = Math.floor(idx / root.columns);
+        const itemTop = grid.originY + row * grid.cellHeight;
+        const itemBottom = itemTop + grid.cellHeight;
+        const curY = gridSmoothWheel.smoothing ? gridSmoothWheel.targetY : grid.contentY;
+        const topEdge = curY + grid.topMargin;
+        const bottomEdge = curY + grid.height - Tokens.padding.small;
+        if (itemTop < topEdge) {
+            gridSmoothWheel.targetY = gridSmoothWheel.clampY(itemTop - grid.topMargin);
+            gridSmoothWheel.smoothing = true;
+        } else if (itemBottom > bottomEdge) {
+            gridSmoothWheel.targetY = gridSmoothWheel.clampY(itemBottom - grid.height + Tokens.padding.small);
+            gridSmoothWheel.smoothing = true;
+        }
+    }
+
+    function selectAndScrollSmooth(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        if (root.dirPickerOnly) {
+            const e = root.fileModel.get(idx);
+            if (!e || !e.isDir)
+                return;
+        }
+        root.fileModel.selectOnly(idx);
+        ensureIndexVisibleSmooth(idx);
+    }
+
+    function syncScrollState(): void {
+        if (!root.alive)
+            return;
+        const m = root.fileModel;
+        if (!m) {
+            root.restoringScroll = false;
+            root.lastSavedModel = null;
+            return;
+        }
+        const sameModel = (root.lastSavedModel === m);
+        root.restoringScroll = true;
+        const applyNow = () => {
+            if (!root || root.alive !== true || root.fileModel !== m)
+                return;
+            if (m.pendingScrollPath && m.pendingScrollPath.length > 0) {
+                const idx = m.indexOfPath(m.pendingScrollPath);
+                if (idx >= 0) {
+                    m.clearPendingScrollPath();
+                    if (sameModel) {
+                        root.scrollToY(m.savedScrollY);
+                        root.lastSavedModel = m;
+                        root.restoringScroll = false;
+                        Qt.callLater(() => root.ensureIndexVisibleSmooth(idx));
+                    } else {
+                        root.scrollToIndex(idx);
+                        root.lastSavedModel = m;
+                        root.restoringScroll = false;
+                    }
+                    return;
+                }
+            }
+            root.scrollToY(m.savedScrollY);
+            root.lastSavedModel = m;
+            root.restoringScroll = false;
+        };
+        applyNow();
+        if (grid.contentHeight <= 0 && m.count > 0)
+            Qt.callLater(applyNow);
+    }
+
+    onFileModelChanged: {
+        root.typeAheadQuery = "";
+        root.restoringScroll = true;
+        if (root.alive)
+            syncScrollState();
+    }
+
+    Component.onCompleted: {
+        root.alive = true;
+        syncScrollState();
+    }
+    Component.onDestruction: root.alive = false
+
+    Connections {
+        target: root.fileModel
+
+        function onModelAboutToBeReset(): void {
+            if (!root.restoringScroll && root.fileModel && root.lastSavedModel === root.fileModel && root.fileModel.hasLoadedOnce) {
+                const minY = grid.originY - grid.topMargin;
+                root.fileModel.savedScrollY = Math.max(0, grid.contentY - minY);
+            }
+            root.restoringScroll = true;
+        }
+
+        function onModelResetCompleted(): void {
+            root.typeAheadQuery = "";
+            root.syncScrollState();
+        }
+
+        function onPendingScrollPathChanged(): void {
+            const m = root.fileModel;
+            if (!m || !m.hasLoadedOnce || m.loading || !m.pendingScrollPath || m.pendingScrollPath.length === 0)
+                return;
+            const idx = m.indexOfPath(m.pendingScrollPath);
+            if (idx >= 0) {
+                m.clearPendingScrollPath();
+                Qt.callLater(() => root.ensureIndexVisibleSmooth(idx));
+            }
+        }
+    }
+
+    function hitTestDropTarget(wx: real, wy: real): var {
+        if (!root.fileModel || root.fileModel.isTrash || root.fileModel.isArchive || root.fileModel.isRecent)
+            return null;
+        const gpt = grid.mapFromItem(null, wx, wy);
+        if (gpt.x < 0 || gpt.y < 0 || gpt.x > grid.width || gpt.y > grid.height)
+            return null;
+        const cpt = grid.contentItem.mapFromItem(null, wx, wy);
+        const idx = grid.indexAt(cpt.x, cpt.y);
+        if (idx < 0)
+            return null;
+        const entry = root.fileModel.get(idx);
+        if (entry && entry.isDir)
+            return { path: entry.path, label: entry.name };
+        return null;
+    }
+
+    function escHtml(s: string): string {
+        return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function snapshotSelectedIndices(): var {
+        const res = [];
+        if (!root.fileModel)
+            return res;
+        for (let i = 0; i < root.fileModel.count; ++i) {
+            if (root.fileModel.isSelected(i))
+                res.push(i);
+        }
+        return res;
+    }
+
+    function scrollBy(dy: real): bool {
+        const minY = grid.originY - grid.topMargin;
+        const maxY = Math.max(minY, grid.originY + grid.contentHeight + grid.bottomMargin - grid.height);
+        if (maxY <= minY)
+            return false;
+        const next = Math.max(minY, Math.min(maxY, grid.contentY + dy));
+        if (Math.abs(next - grid.contentY) < 0.5)
+            return false;
+        grid.contentY = next;
+        return true;
+    }
+
+    function parentDirOf(p: string): string {
+        const clean = p.replace(/\/+$/, "");
+        const slash = clean.lastIndexOf("/");
+        return slash <= 0 ? "/" : clean.substring(0, slash);
+    }
+
+    function allFromCurrentDir(paths: var): bool {
+        if (!paths || paths.length === 0)
+            return true;
+        const cur = root.fileModel.path.replace(/\/+$/, "") || "/";
+        for (let i = 0; i < paths.length; ++i) {
+            if (parentDirOf(paths[i]) !== cur)
+                return false;
+        }
+        return true;
+    }
+
+    function updateRubberSelection(): void {
+        const endC = grid.contentItem.mapFromItem(root, root.rubberEndX, root.rubberEndY);
+        const minX = Math.min(root.rubberStartCX, endC.x);
+        const maxX = Math.max(root.rubberStartCX, endC.x);
+        const minY = Math.min(root.rubberStartCY, endC.y);
+        const maxY = Math.max(root.rubberStartCY, endC.y);
+
+        const combined = root.rubberBaseIndices ? root.rubberBaseIndices.slice() : [];
+        const seen = {};
+        for (let b = 0; b < combined.length; ++b)
+            seen[combined[b]] = true;
+
+        const ox = grid.originX;
+        const oy = grid.originY;
+        const total = root.fileModel.count;
+        for (let i = 0; i < total; ++i) {
+            if (root.dirPickerOnly) {
+                const e = root.fileModel.get(i);
+                if (!e || !e.isDir)
+                    continue;
+            }
+            const col = i % root.columns;
+            const row = Math.floor(i / root.columns);
+            const ix = ox + col * root.itemCellW + 4;
+            const iy = oy + row * grid.cellHeight + 4;
+            const iw = root.itemCellW - 8;
+            const ih = grid.cellHeight - 8;
+            if (ix <= maxX && ix + iw >= minX && iy <= maxY && iy + ih >= minY) {
+                if (!seen[i]) {
+                    seen[i] = true;
+                    combined.push(i);
+                }
+            }
+        }
+        root.fileModel.selectIndices(combined, false);
+    }
+
+    Timer {
+        id: autoScrollTimer
+
+        interval: 16
+        repeat: true
+        running: root.draggingSelection || (root.dragController !== null && root.dragController.anyActive)
+        onTriggered: {
+            if (root.draggingSelection) {
+                let dy = 0;
+                if (root.rubberEndY < 28)
+                    dy = -Math.max(4, (28 - root.rubberEndY) * 0.45);
+                else if (root.rubberEndY > root.height - 28)
+                    dy = Math.max(4, (root.rubberEndY - (root.height - 28)) * 0.45);
+                if (dy !== 0 && root.scrollBy(dy))
+                    root.updateRubberSelection();
+            } else if (root.dragController && root.dragController.anyActive && root.dragController.hasPointerPos) {
+                const pt = grid.mapFromItem(null, root.dragController.winX, root.dragController.winY);
+                if (pt.x >= 0 && pt.x <= grid.width) {
+                    let dy = 0;
+                    if (pt.y >= 0 && pt.y < 32)
+                        dy = -Math.max(4, (32 - pt.y) * 0.45);
+                    else if (pt.y <= grid.height && pt.y > grid.height - 32)
+                        dy = Math.max(4, (pt.y - (grid.height - 32)) * 0.45);
+                    if (dy !== 0 && root.scrollBy(dy))
+                        root.dragController.updateHover(root.dragController.winX, root.dragController.winY);
+                }
+            }
+        }
+    }
+
+    // Empty-space click / marquee rubber band / right click (placed BEFORE GridView so interactive:false lets empty-space events reach it cleanly)
+    MouseArea {
+        id: bgMouse
+
+        anchors.fill: parent
+        preventStealing: true
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+
+        onPressed: mouse => {
+            grid.forceActiveFocus();
+            if (mouse.button === Qt.RightButton) {
+                const pt = bgMouse.mapToItem(null, mouse.x, mouse.y);
+                root.contextMenuRequested(pt.x, pt.y, -1);
+                return;
+            }
+            const additive = (mouse.modifiers & Qt.ControlModifier) !== 0;
+            if (additive) {
+                root.rubberBaseIndices = root.snapshotSelectedIndices();
+            } else {
+                root.rubberBaseIndices = [];
+                root.fileModel.clearSelection();
+            }
+            const cpt = grid.contentItem.mapFromItem(root, mouse.x, mouse.y);
+            root.draggingSelection = false;
+            root.rubberStartCX = cpt.x;
+            root.rubberStartCY = cpt.y;
+            root.rubberEndX = mouse.x;
+            root.rubberEndY = mouse.y;
+        }
+
+        onPositionChanged: mouse => {
+            if ((mouse.buttons & Qt.LeftButton) === 0)
+                return;
+            root.rubberEndX = mouse.x;
+            root.rubberEndY = mouse.y;
+            const startPt = root.mapFromItem(grid.contentItem, root.rubberStartCX, root.rubberStartCY);
+            if (!root.draggingSelection &&
+                (Math.abs(mouse.x - startPt.x) > 5 || Math.abs(mouse.y - startPt.y) > 5)) {
+                root.draggingSelection = true;
+            }
+            if (root.draggingSelection)
+                root.updateRubberSelection();
+        }
+
+        onReleased: {
+            root.draggingSelection = false;
+        }
+
+        onCanceled: {
+            root.draggingSelection = false;
+        }
+    }
+
+    VerticalFadeGridView {
+        id: grid
+
+        anchors.fill: parent
+        anchors.leftMargin: Tokens.padding.medium
+        anchors.rightMargin: Tokens.padding.medium
+        topMargin: Tokens.padding.small
+        bottomMargin: Tokens.padding.extraExtraLarge
+        leftMargin: 0
+        rightMargin: 0
+        cellWidth: root.itemCellW
+        cellHeight: Tokens.dp(118)
+        clip: true
+        focus: true
+        interactive: false
+        boundsBehavior: Flickable.StopAtBounds
+        cacheBuffer: 480
+
+        model: root.fileModel
+
+        onContentYChanged: {
+            if (!root.restoringScroll && root.fileModel && root.fileModel === root.lastSavedModel
+                    && root.fileModel.hasLoadedOnce && !root.fileModel.loading) {
+                const minY = grid.originY - grid.topMargin;
+                root.fileModel.savedScrollY = Math.max(0, grid.contentY - minY);
+            }
+        }
+
+        SmoothWheelHandler {
+            id: gridSmoothWheel
+            flickable: grid
+        }
+
+        // Official Caelestia FolderContents spring transitions
+        add: Transition {
+            Anim {
+                properties: "opacity,scale"
+                from: 0
+                to: 1
+            }
+        }
+        remove: Transition {
+            Anim {
+                type: Anim.DefaultEffects
+                property: "opacity"
+                to: 0
+            }
+            Anim {
+                property: "scale"
+                to: 0.6
+            }
+        }
+        displaced: Transition {
+            Anim {
+                type: Anim.DefaultEffects
+                properties: "opacity,scale"
+                to: 1
+                easing: Tokens.anim.standardDecel
+            }
+            Anim {
+                properties: "x,y"
+            }
+        }
+
+        // Navigation & selection keyboard support
+
+        Keys.onReturnPressed: {
+            const paths = root.fileModel.selectedPaths();
+            if (paths.length === 1) {
+                const idx = root.fileModel.indexOfPath(paths[0]);
+                if (idx >= 0)
+                    root.itemActivated(idx, root.fileModel.get(idx));
+            }
+        }
+        Keys.onEnterPressed: {
+            const paths = root.fileModel.selectedPaths();
+            if (paths.length === 1) {
+                const idx = root.fileModel.indexOfPath(paths[0]);
+                if (idx >= 0)
+                    root.itemActivated(idx, root.fileModel.get(idx));
+            }
+        }
+        Keys.onLeftPressed: event => {
+            if (!root.fileModel || root.fileModel.count <= 0 || root.renamingPath.length > 0)
+                return;
+            if (event.modifiers !== Qt.NoModifier)
+                return;
+            event.accepted = true;
+            const cur = root.currentNavIndex();
+            const next = cur < 0 ? 0 : Math.max(0, cur - 1);
+            root.selectAndScrollSmooth(next);
+        }
+        Keys.onRightPressed: event => {
+            if (!root.fileModel || root.fileModel.count <= 0 || root.renamingPath.length > 0)
+                return;
+            if (event.modifiers !== Qt.NoModifier)
+                return;
+            event.accepted = true;
+            const cur = root.currentNavIndex();
+            const next = cur < 0 ? 0 : Math.min(root.fileModel.count - 1, cur + 1);
+            root.selectAndScrollSmooth(next);
+        }
+        Keys.onUpPressed: event => {
+            if (!root.fileModel || root.fileModel.count <= 0 || root.renamingPath.length > 0)
+                return;
+            if (event.modifiers !== Qt.NoModifier)
+                return;
+            event.accepted = true;
+            const cur = root.currentNavIndex();
+            const next = cur < 0 ? 0 : Math.max(0, cur - root.columns);
+            root.selectAndScrollSmooth(next);
+        }
+        Keys.onDownPressed: event => {
+            if (!root.fileModel || root.fileModel.count <= 0 || root.renamingPath.length > 0)
+                return;
+            if (event.modifiers !== Qt.NoModifier)
+                return;
+            event.accepted = true;
+            const cur = root.currentNavIndex();
+            const next = cur < 0 ? 0 : Math.min(root.fileModel.count - 1, cur + root.columns);
+            root.selectAndScrollSmooth(next);
+        }
+        Keys.onPressed: event => root.handleTypeAheadKey(event)
+
+        delegate: Item {
+            id: cellHost
+
+            width: grid.cellWidth
+            height: grid.cellHeight
+
+            required property int index
+            required property string name
+            required property string displayName
+            required property string baseName
+            required property string extension
+            required property string path
+            required property double size
+            required property var modified
+            required property string mimeType
+            required property bool isDir
+            required property bool isSymlink
+            required property bool isHidden
+            required property string iconName
+            required property bool isThumbnailable
+            required property bool selected
+
+            GridView.delayRemove: cardMouse.pressMode === "rubber"
+
+            readonly property bool isVideo: {
+                if (isDir)
+                    return false;
+                if (mimeType.toLowerCase().startsWith("video/"))
+                    return true;
+                const low = name.toLowerCase();
+                const dot = low.lastIndexOf(".");
+                if (dot < 0)
+                    return false;
+                return ["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv"].includes(low.substring(dot + 1));
+            }
+            readonly property bool isAudio: {
+                if (isDir || isVideo)
+                    return false;
+                if (mimeType.toLowerCase().startsWith("audio/"))
+                    return true;
+                const low = name.toLowerCase();
+                const dot = low.lastIndexOf(".");
+                if (dot < 0)
+                    return false;
+                return ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "alac", "wma", "aiff"].includes(low.substring(dot + 1));
+            }
+            readonly property bool isCut: AppController.hasClipboardFiles && AppController.isPathCut(path)
+            readonly property bool isRenaming: root.renamingPath === path
+            readonly property bool isContextTarget: root.contextTargetIndex === index
+            readonly property bool isDirPickerDisabled: root.dirPickerOnly && !isDir
+            readonly property bool isBeingDragged: root.dragController !== null && root.dragController.anyActive
+                && root.dragController.effectivePaths.includes(path)
+            readonly property bool isDropTarget: isDir && !root.fileModel.isTrash && !root.fileModel.isArchive && !root.fileModel.isRecent
+                && root.dragController !== null && root.dragController.anyActive
+                && root.dragController.hoveredTargetPath === path
+
+            StyledRect {
+                id: card
+
+                anchors.fill: parent
+                anchors.margins: 3
+                radius: Tokens.rounding.large
+                clip: true
+                color: {
+                    if (cellHost.isDropTarget)
+                        return Colours.palette.m3primaryContainer;
+                    if (cellHost.selected)
+                        return Colours.palette.m3secondaryContainer;
+                    return AppController.showItemBackground ? Colours.layer(Colours.palette.m3surfaceContainerHigh, 1) : "transparent";
+                }
+                border.width: (cellHost.isDropTarget || cellHost.isContextTarget) ? 1.5 : 0
+                border.color: cellHost.isDropTarget
+                    ? Colours.palette.m3primary
+                    : Qt.alpha(Colours.palette.m3primary, 0.7)
+                opacity: (cellHost.isCut || cellHost.isBeingDragged) ? 0.45 : 1.0
+                scale: cardMouse.pressMode === "dragReady" ? 0.96 : 1.0
+
+                Behavior on scale {
+                    Anim {
+                        type: Anim.FastSpatial
+                    }
+                }
+
+                StateLayer {
+                    id: cardMouse
+
+                    acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+                    preventStealing: true
+                    showHoverBackground: !cellHost.isDirPickerDisabled
+                    radius: card.radius
+                    color: cellHost.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                    cursorShape: Qt.ArrowCursor
+
+                    property real dragStartX: 0
+                    property real dragStartY: 0
+                    property int pressModifiers: 0
+                    property string pressMode: "idle" // "idle" | "unselectedPending" | "dragReady" | "rubber"
+                    property bool suppressClick: false
+
+                    Timer {
+                        id: cardDragHoldTimer
+
+                        interval: 220
+                        repeat: false
+                        onTriggered: {
+                            if (cardMouse.pressMode === "unselectedPending")
+                                cardMouse.pressMode = "dragReady";
+                        }
+                    }
+
+                    onPressed: mouse => {
+                        grid.forceActiveFocus();
+                        cardDragHoldTimer.stop();
+                        if (cellHost.isDirPickerDisabled) {
+                            pressMode = "idle";
+                            suppressClick = true;
+                            return;
+                        }
+                        dragStartX = mouse.x;
+                        dragStartY = mouse.y;
+                        pressModifiers = mouse.modifiers;
+                        pressMode = "idle";
+                        suppressClick = false;
+                        if (mouse.button === Qt.RightButton) {
+                            // Never mutate persistent selection on right-click
+                            const pt = cardMouse.mapToItem(null, mouse.x, mouse.y);
+                            root.contextMenuRequested(pt.x, pt.y, cellHost.index);
+                            return;
+                        }
+                        if (mouse.button === Qt.LeftButton) {
+                            if (cellHost.selected) {
+                                pressMode = "dragReady";
+                            } else {
+                                pressMode = "unselectedPending";
+                                cardDragHoldTimer.start();
+                            }
+                        }
+                    }
+
+                    onPositionChanged: mouse => {
+                        if ((mouse.buttons & Qt.LeftButton) === 0)
+                            return;
+                        const dist = Math.hypot(mouse.x - dragStartX, mouse.y - dragStartY);
+                        if (pressMode === "unselectedPending") {
+                            if (dist <= 6)
+                                return;
+                            cardDragHoldTimer.stop();
+                            suppressClick = true;
+                            pressMode = "rubber";
+                            if ((pressModifiers & Qt.ControlModifier) !== 0) {
+                                root.rubberBaseIndices = root.snapshotSelectedIndices();
+                            } else {
+                                root.rubberBaseIndices = [];
+                                root.fileModel.clearSelection();
+                            }
+                            const cpt = grid.contentItem.mapFromItem(cardMouse, dragStartX, dragStartY);
+                            const rpt = cardMouse.mapToItem(root, mouse.x, mouse.y);
+                            root.rubberStartCX = cpt.x;
+                            root.rubberStartCY = cpt.y;
+                            root.rubberEndX = rpt.x;
+                            root.rubberEndY = rpt.y;
+                            root.draggingSelection = true;
+                            root.updateRubberSelection();
+                            return;
+                        }
+                        if (pressMode === "rubber") {
+                            const rpt = cardMouse.mapToItem(root, mouse.x, mouse.y);
+                            root.rubberEndX = rpt.x;
+                            root.rubberEndY = rpt.y;
+                            root.updateRubberSelection();
+                            return;
+                        }
+                        if (pressMode === "dragReady" && dist > 6 && !root.fileModel.isTrash && root.dragController) {
+                            suppressClick = true;
+                            pressMode = "idle";
+                            if (!cellHost.selected) {
+                                if ((pressModifiers & Qt.ControlModifier) !== 0)
+                                    root.fileModel.selectItem(cellHost.index, false, true);
+                                else
+                                    root.fileModel.selectOnly(cellHost.index);
+                            }
+                            const dragPaths = root.fileModel.selectedPaths();
+                            root.dragController.startNativeDrag(dragPaths);
+                        }
+                    }
+
+                    onReleased: {
+                        cardDragHoldTimer.stop();
+                        if (pressMode === "rubber")
+                            root.draggingSelection = false;
+                        pressMode = "idle";
+                    }
+                    onCanceled: {
+                        cardDragHoldTimer.stop();
+                        if (pressMode === "rubber")
+                            root.draggingSelection = false;
+                        pressMode = "idle";
+                    }
+
+                    onClicked: mouse => {
+                        cardDragHoldTimer.stop();
+                        const wasSuppressed = suppressClick;
+                        suppressClick = false;
+                        if (cellHost.isDirPickerDisabled)
+                            return;
+                        if (!wasSuppressed && mouse.button === Qt.LeftButton) {
+                            const ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0;
+                            const shift = (mouse.modifiers & Qt.ShiftModifier) !== 0;
+                            root.fileModel.selectItem(cellHost.index, ctrl, shift);
+                        } else if (mouse.button === Qt.MiddleButton) {
+                            root.itemMiddleClicked(cellHost.index, root.fileModel.get(cellHost.index));
+                        }
+                    }
+
+                    onDoubleClicked: mouse => {
+                        cardDragHoldTimer.stop();
+                        pressMode = "idle";
+                        if (cellHost.isDirPickerDisabled)
+                            return;
+                        if (mouse.button === Qt.LeftButton)
+                            root.itemActivated(cellHost.index, root.fileModel.get(cellHost.index));
+                    }
+                }
+
+                Item {
+                    id: cardHostHelper
+                }
+                readonly property alias thumbVisualItem: visualBox
+
+                // Icon or Thumbnail
+                Item {
+                    id: visualBox
+
+                    readonly property bool thumbReady: cellHost.isThumbnailable && thumbImg.status === Image.Ready
+                    readonly property bool videoThumbPending: cellHost.isVideo && cellHost.isThumbnailable && cellHost.size > 0
+                        && thumbImg.status !== Image.Ready && thumbImg.status !== Image.Error
+
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: Tokens.padding.small + 2
+                    width: Tokens.dp(56)
+                    height: Tokens.dp(56)
+                    opacity: (cellHost.isHidden || cellHost.isDirPickerDisabled) ? 0.52 : 1.0
+
+                    Image {
+                        id: iconImg
+
+                        readonly property bool shouldShow: !visualBox.thumbReady && !visualBox.videoThumbPending && status === Image.Ready
+
+                        anchors.centerIn: parent
+                        width: Tokens.dp(52)
+                        height: Tokens.dp(52)
+                        asynchronous: true
+                        cache: true
+                        smooth: true
+                        fillMode: Image.PreserveAspectFit
+                        sourceSize.width: 64
+                        sourceSize.height: 64
+                        opacity: shouldShow ? 1 : 0
+                        visible: opacity > 0
+
+                        Behavior on opacity {
+                            enabled: cellHost.isVideo
+                            Anim {
+                                type: Anim.FastEffects
+                            }
+                        }
+
+                        source: "image://nest-icon/" + encodeURIComponent(cellHost.iconName)
+                            + "?v=" + AppController.iconThemeRevision
+                            + (AppController.isNestIconThemeActive && cellHost.isDir
+                                ? "&a=" + encodeURIComponent(Colours.palette.m3primary.toString())
+                                : "")
+                    }
+
+                    MaterialIcon {
+                        readonly property bool shouldShow: !visualBox.thumbReady && !visualBox.videoThumbPending && iconImg.status !== Image.Ready
+
+                        anchors.centerIn: parent
+                        opacity: shouldShow ? 1 : 0
+                        visible: opacity > 0
+                        text: cellHost.isDir ? "folder" : "note"
+                        fill: 1
+                        color: cellHost.isDir ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                        fontStyle: Tokens.font.icon.builders.extraLarge.scale(1.15).build()
+
+                        Behavior on opacity {
+                            enabled: cellHost.isVideo
+                            Anim {
+                                type: Anim.FastEffects
+                            }
+                        }
+                    }
+
+                    StyledClippingRect {
+                        id: thumbClip
+
+                        anchors.fill: parent
+                        radius: Tokens.rounding.medium
+                        opacity: visualBox.thumbReady ? 1 : 0
+                        visible: opacity > 0
+                        color: "transparent"
+
+                        Behavior on opacity {
+                            enabled: cellHost.isVideo
+                            Anim {
+                                type: Anim.FastEffects
+                            }
+                        }
+
+                        Image {
+                            id: thumbImg
+
+                            anchors.fill: parent
+                            asynchronous: true
+                            cache: false
+                            smooth: true
+                            fillMode: Image.PreserveAspectCrop
+                            sourceSize.width: 128
+                            sourceSize.height: 128
+                            source: (cellHost.isThumbnailable && cellHost.size > 0)
+                                ? ("image://nest-thumb/" + encodeURIComponent(cellHost.path)
+                                   + "?s=" + cellHost.size
+                                   + "&m=" + (cellHost.modified ? cellHost.modified.getTime() : 0))
+                                : ""
+                        }
+
+                        StyledRect {
+                            anchors.centerIn: parent
+                            width: Tokens.dp(26)
+                            height: Tokens.dp(26)
+                            radius: Tokens.rounding.full
+                            visible: (cellHost.isVideo || cellHost.isAudio) && visualBox.thumbReady
+                            color: Qt.alpha("#000000", 0.56)
+
+                            MaterialIcon {
+                                anchors.centerIn: parent
+                                text: cellHost.isVideo ? "play_arrow" : "music_note"
+                                fill: 1
+                                fontStyle: Tokens.font.icon.size(16 * Tokens.uiScale).build()
+                                color: "#ffffff"
+                            }
+                        }
+                    }
+
+                    // Symlink badge
+                    StyledRect {
+                        visible: cellHost.isSymlink && !(cellHost.isDir && AppController.isNestIconThemeActive)
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        implicitWidth: Tokens.dp(18)
+                        implicitHeight: Tokens.dp(18)
+                        radius: Tokens.rounding.full
+                        color: Colours.palette.m3surfaceContainerHighest
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: "link"
+                            fontStyle: Tokens.font.icon.size(11 * Tokens.uiScale).build()
+                            color: Colours.palette.m3primary
+                        }
+                    }
+                }
+
+                FontMetrics {
+                    id: gridFontMetrics
+                    font: Tokens.font.body.small
+                }
+
+                // Pixel-exact grapheme- & emoji-aware filename layout; keeps extension tag intact on line 2 if wrapped
+                StyledText {
+                    id: nameLbl
+
+                    readonly property color fgCol: cellHost.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                    readonly property color extCol: Qt.alpha(fgCol, 0.58)
+                    readonly property string formattedLabel: {
+                        const baseRaw = cellHost.extension.length > 0 ? cellHost.baseName : cellHost.displayName;
+                        const extRaw = cellHost.extension;
+                        const fullRaw = baseRaw + extRaw;
+                        const availW = Math.max(40, width);
+                        const layout = AppController.layoutGridFileName(baseRaw, extRaw, gridFontMetrics.font, availW);
+                        const l1B = String(layout.line1Base || "");
+                        const l1E = String(layout.line1Ext || "");
+                        const l2B = String(layout.line2Base || "");
+                        const l2E = String(layout.line2Ext || "");
+                        const q = root.typeAheadQuery;
+                        const mStart = q.length > 0 ? fullRaw.toLowerCase().indexOf(q.toLowerCase()) : -1;
+                        const mEnd = mStart >= 0 ? (mStart + q.length) : -1;
+                        const hlCol = String(Colours.palette.m3primary);
+
+                        const fmtPiece = (txt, pieceOffset) => {
+                            if (txt.length === 0)
+                                return "";
+                            return mStart >= 0
+                                ? root.highlightSliceHtml(txt, pieceOffset, mStart, mEnd, hlCol)
+                                : root.escHtml(txt);
+                        };
+                        const fmtBase2 = txt => {
+                            if (txt.length === 0)
+                                return "";
+                            const hasEll = txt.endsWith("…");
+                            const rawPrefix = hasEll ? txt.slice(0, -1) : txt;
+                            const foundAt = rawPrefix.length > 0 ? baseRaw.indexOf(rawPrefix, l1B.length) : -1;
+                            if (mStart >= 0 && foundAt >= 0) {
+                                return root.highlightSliceHtml(rawPrefix, foundAt, mStart, mEnd, hlCol)
+                                    + (hasEll ? root.escHtml("…") : "");
+                            }
+                            return root.escHtml(txt);
+                        };
+
+                        let line1 = fmtPiece(l1B, 0);
+                        if (l1E.length > 0)
+                            line1 += "<font color=\"" + String(extCol) + "\">" + fmtPiece(l1E, baseRaw.length) + "</font>";
+
+                        let line2 = fmtBase2(l2B);
+                        if (l2E.length > 0)
+                            line2 += "<font color=\"" + String(extCol) + "\">" + fmtPiece(l2E, baseRaw.length) + "</font>";
+
+                        return line2.length > 0 ? (line1 + "<br/>" + line2) : line1;
+                    }
+
+                    visible: !cellHost.isRenaming
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: visualBox.bottom
+                    anchors.topMargin: Tokens.spacing.extraSmall
+                    anchors.leftMargin: 6
+                    anchors.rightMargin: 6
+                    clip: true
+
+                    textFormat: Text.StyledText
+                    text: formattedLabel
+                    font: Tokens.font.body.small
+                    color: fgCol
+                    opacity: cellHost.isDirPickerDisabled ? 0.52 : 1.0
+                    horizontalAlignment: Text.AlignHCenter
+                    maximumLineCount: 2
+                    wrapMode: Text.NoWrap
+                    elide: Text.ElideNone
+                }
+
+                // Inline Rename Field
+                Loader {
+                    active: cellHost.isRenaming
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: visualBox.bottom
+                    anchors.topMargin: 4
+                    anchors.leftMargin: 4
+                    anchors.rightMargin: 4
+
+                    sourceComponent: StyledTextField {
+                        id: renameField
+
+                        text: cellHost.name
+                        font: Tokens.font.body.small
+                        horizontalAlignment: TextInput.AlignHCenter
+                        Component.onCompleted: {
+                            forceActiveFocus();
+                            const dot = text.lastIndexOf(".");
+                            if (!cellHost.isDir && dot > 0)
+                                select(0, dot);
+                            else
+                                selectAll();
+                        }
+                        onAccepted: root.renameCommitted(cellHost.path, text)
+                        Keys.onEscapePressed: root.renameCancelled()
+                        onActiveFocusChanged: {
+                            if (!activeFocus && cellHost.isRenaming)
+                                root.renameCancelled();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    StyledScrollBar {
+        flickable: grid
+        standalone: true
+        orientation: Qt.Vertical
+        anchors.left: grid.right
+        anchors.leftMargin: 2
+        anchors.top: grid.top
+        anchors.topMargin: grid.topMargin
+        anchors.bottom: grid.bottom
+        anchors.bottomMargin: Tokens.padding.small
+    }
+
+    // M3E Marquee Rubber-band Selection Box
+    StyledRect {
+        readonly property point startPt: {
+            const _x = grid.contentX;
+            const _y = grid.contentY;
+            return root.mapFromItem(grid.contentItem, root.rubberStartCX, root.rubberStartCY);
+        }
+        readonly property real clampedEndX: Math.max(0, Math.min(root.width, root.rubberEndX))
+        readonly property real clampedEndY: Math.max(0, Math.min(root.height, root.rubberEndY))
+        readonly property real clampedStartX: Math.max(0, Math.min(root.width, startPt.x))
+        readonly property real clampedStartY: Math.max(0, Math.min(root.height, startPt.y))
+
+        visible: root.draggingSelection
+        z: 20
+        x: Math.min(clampedStartX, clampedEndX)
+        y: Math.min(clampedStartY, clampedEndY)
+        width: Math.abs(clampedEndX - clampedStartX)
+        height: Math.abs(clampedEndY - clampedStartY)
+        radius: Tokens.rounding.small
+        color: Qt.alpha(Colours.palette.m3primary, 0.14)
+        border.width: 1.5
+        border.color: Colours.palette.m3primary
+    }
+}
