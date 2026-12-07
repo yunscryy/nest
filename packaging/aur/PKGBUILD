@@ -35,7 +35,7 @@ optdepends=(
 )
 # Update url and sha256sums once the GitHub release tag is published (or run ./update-aur.sh <github-owner>).
 source=("nest-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('aac8a3b0b18c12d3df2fcb782e0e789809d0aa5a76284237a2da68876234f76b')
 
 build() {
     cmake -S "nest-${pkgver}" -B build -G Ninja \
