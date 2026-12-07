@@ -18,37 +18,37 @@ A fast, native Linux file manager written in **C++20** and **Qt 6 / QML** with a
 
 ## Installation
 
-### Arch Linux / CachyOS / EndeavourOS (AUR)
+`install.sh` automatically detects your package manager (`pacman`, `dnf`, `apt-get`, `zypper`, `xbps-install`), installs missing build and runtime dependencies, compiles `nest`, and installs it natively.
 
-```bash
-yay -S nest-fm
-# or
-paru -S nest-fm
-```
-
-> The AUR package is named `nest-fm` (the installed executable command is `nest`).
-
-### Universal Native Installer (`install.sh`)
-
-`install.sh` automatically detects your package manager (`pacman`, `dnf`, `apt-get`, `zypper`, `xbps-install`), installs missing build and runtime dependencies, compiles `nest`, and installs it natively:
+### Install (User, `~/.local` — Recommended)
 
 ```bash
 git clone https://github.com/yunscryy/nest.git
 cd nest
-
-# User install (~/.local/bin/nest)
 ./install.sh
+```
 
-# System-wide install (/usr/local/bin/nest)
+### Install System-Wide (`/usr/local`)
+
+```bash
+git clone https://github.com/yunscryy/nest.git
+cd nest
 ./install.sh --system
+```
 
-# Uninstall
+### Uninstall (User Install)
+
+```bash
+cd nest
 ./install.sh --uninstall
 ```
 
-### Prebuilt Packages & AppImage Installer
+### Uninstall (System-Wide Install)
 
-Release builds (`.deb`, `.rpm`, `.pkg.tar.zst`, and `Nest-1.0.0-Installer-x86_64.AppImage`) are available on the [Releases](https://github.com/yunscryy/nest/releases) page. Packaging definitions and scripts live in [`packaging/`](packaging/README.md).
+```bash
+cd nest
+./install.sh --system --uninstall
+```
 
 ### Manual CMake Build
 
