@@ -327,6 +327,12 @@ stop_running_gui
 
 echo "==> Installing nest to ${PREFIX}..."
 run_install_cmd cmake --install "$BUILD_DIR" --prefix "$PREFIX"
+
+desktop_file="${PREFIX%/}/share/applications/dev.nest.FileManager.desktop"
+if [[ -f "$desktop_file" ]]; then
+    run_install_cmd sed -i "s|^Exec=nest |Exec=${PREFIX%/}/bin/nest |" "$desktop_file"
+fi
+
 refresh_desktop_caches
 
 echo ""
