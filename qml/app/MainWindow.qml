@@ -588,6 +588,8 @@ Window {
             item.showBackButton = !isStandalone;
         if (item.hasOwnProperty("closeTabMode"))
             item.closeTabMode = !isPage && Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]);
+        if (item.hasOwnProperty("topLeftReserve"))
+            item.topLeftReserve = Qt.binding(() => (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0);
         if (item.hasOwnProperty("topRightReserve"))
             item.topRightReserve = Qt.binding(() => rootContainer.tabBarShown ? 0 : windowBtnRect.width);
         if (pendingState && typeof item.restoreState === "function") {
@@ -2908,8 +2910,18 @@ Window {
                 return;
             }
             if (AppController.audioPlayerView !== "full") {
-                if (win.audioFullTabId > 0 && !win.viewerOnlyTabIds[String(win.audioFullTabId)])
-                    win.audioFullTabId = -1;
+                if (win.audioFullTabId > 0) {
+                    if (win.viewerOnlyTabIds[String(win.audioFullTabId)] && win.audioFullTabId === tabModel.activeTabId) {
+                        const closingTid = win.audioFullTabId;
+                        win.clearViewerOnlyTabId(closingTid);
+                        tabModel.clearTabOverride(closingTid);
+                        win.audioFullTabId = -1;
+                        if (tabModel.count > 1)
+                            tabModel.closeTab(tabModel.activeIndex);
+                    } else if (!win.viewerOnlyTabIds[String(win.audioFullTabId)]) {
+                        win.audioFullTabId = -1;
+                    }
+                }
                 const cur = win.tabViewerStates || {};
                 const cleaned = {};
                 let changed = false;
@@ -5661,6 +5673,7 @@ Window {
                                     Binding { target: mediaViewerLoader.item; property: "hideBackButton"; value: false; when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "closeTabMode"; value: Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]); when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "hudVisible"; value: !win.fullscreenActive || win.fsHudVisible; when: mediaViewerLoader.item !== null }
+                                    Binding { target: mediaViewerLoader.item; property: "topLeftReserve"; value: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0; when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : windowBtnRect.width; when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "topHeaderTopMargin"; value: rootContainer.tabBarShown ? 0 : Tokens.padding.medium; when: mediaViewerLoader.item !== null }
 
@@ -5804,6 +5817,7 @@ Window {
                                     Binding { target: textViewerLoader.item; property: "standalone"; value: win.standaloneTextMode; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "hideBackButton"; value: false; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "closeTabMode"; value: Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]); when: textViewerLoader.item !== null }
+                                    Binding { target: textViewerLoader.item; property: "topLeftReserve"; value: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : windowBtnRect.width; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "topHeaderTopMargin"; value: rootContainer.tabBarShown ? 0 : Tokens.padding.medium; when: textViewerLoader.item !== null }
 
@@ -5839,6 +5853,10 @@ Window {
                                 enabled: visible
                                 asynchronous: false
                                 source: "BuiltInTerminal.qml"
+
+                                Binding { target: builtInTerminalLoader.item; property: "topLeftReserve"; value: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0; when: builtInTerminalLoader.item !== null }
+                                Binding { target: builtInTerminalLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : windowBtnRect.width; when: builtInTerminalLoader.item !== null }
+                                Binding { target: builtInTerminalLoader.item; property: "topHeaderTopMargin"; value: rootContainer.tabBarShown ? 0 : Tokens.padding.medium; when: builtInTerminalLoader.item !== null }
 
                                 onLoaded: {
                                     if (win.builtInTerminalOpen && win.builtInTerminalPendingDir.length > 0 && item) {
@@ -5879,6 +5897,7 @@ Window {
                                 sourceComponent: Component {
                                     AudioStandaloneView {
                                         dock: bottomDock
+                                        topLeftReserve: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0
                                         topRightReserve: rootContainer.tabBarShown ? 0 : windowBtnRect.width
                                         topHeaderTopMargin: rootContainer.tabBarShown ? 0 : Tokens.padding.medium
                                         showBackButton: !win.standaloneAudioMode
@@ -6249,6 +6268,7 @@ Window {
             winCfg: win.winCfg
             standaloneAudioMode: win.standaloneAudioMode
             fullAudioStage: win.targetStage === "audio" && !win.standaloneAudioMode
+            viewerOnlyAudioTab: Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]) && win.targetStage === "audio" && AppController.audioPlayerView !== "full"
             fullscreenMode: win.fullscreenActive
             hudVisible: !win.fullscreenActive || win.fsHudVisible
             settingsOpen: win.settingsOpen

@@ -3,21 +3,26 @@
 #include "audiospectrum.hpp"
 
 #include <qmetaobject.h>
-#include <qsgflatcolormaterial.h>
+#include <qquickwindow.h>
 #include <qsggeometry.h>
 #include <qsgnode.h>
+#include <qsgvertexcolormaterial.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
 
 namespace nest::core {
 
 namespace {
 
-constexpr int kCapSegments = 6;
-constexpr int kTrianglesPerBarRounded = 2 + kCapSegments * 2;
-constexpr int kTrianglesPerBarFlat = 2;
+constexpr int kCapSegments = 12;
+constexpr int kRingRounded = 2 * (kCapSegments + 1);
+constexpr int kRingFlat = 4;
+constexpr int kTrianglesPerBarRounded = kRingRounded * 3;
+constexpr int kTrianglesPerBarFlat = kRingFlat * 3;
 
 } // namespace
 
@@ -148,19 +153,20 @@ QSGNode* RadialEqualizerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeD
         rebuildShapeLut();
 
     constexpr int bars = AudioSpectrum::kBarCount;
+    const int ringCount = m_roundedCaps ? kRingRounded : kRingFlat;
     const int trisPerBar = m_roundedCaps ? kTrianglesPerBarRounded : kTrianglesPerBarFlat;
     const int vertCount = bars * trisPerBar * 3;
 
     auto* node = static_cast<QSGGeometryNode*>(oldNode);
     if (!node) {
         node = new QSGGeometryNode();
-        auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), vertCount);
+        auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), vertCount);
         geom->setDrawingMode(QSGGeometry::DrawTriangles);
         geom->setVertexDataPattern(QSGGeometry::DynamicPattern);
         node->setGeometry(geom);
         node->setFlag(QSGNode::OwnsGeometry);
 
-        auto* mat = new QSGFlatColorMaterial();
+        auto* mat = new QSGVertexColorMaterial();
         node->setMaterial(mat);
         node->setFlag(QSGNode::OwnsMaterial);
     }
@@ -169,26 +175,38 @@ QSGNode* RadialEqualizerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeD
     if (geom->vertexCount() != vertCount)
         geom->allocate(vertCount);
 
-    auto* mat = static_cast<QSGFlatColorMaterial*>(node->material());
-    if (mat->color() != m_color) {
-        mat->setColor(m_color);
-        node->markDirty(QSGNode::DirtyMaterial);
-    }
+    const float alphaF = std::clamp(m_color.alphaF(), 0.0f, 1.0f);
+    const auto cr = static_cast<uint8_t>(std::clamp<long>(std::lround(m_color.redF() * alphaF * 255.0), 0, 255));
+    const auto cg = static_cast<uint8_t>(std::clamp<long>(std::lround(m_color.greenF() * alphaF * 255.0), 0, 255));
+    const auto cb = static_cast<uint8_t>(std::clamp<long>(std::lround(m_color.blueF() * alphaF * 255.0), 0, 255));
+    const auto ca = static_cast<uint8_t>(std::clamp<long>(std::lround(alphaF * 255.0), 0, 255));
 
-    auto* pts = geom->vertexDataAsPoint2D();
+    auto* pts = geom->vertexDataAsColoredPoint2D();
     int vIdx = 0;
 
-    auto emitTri = [&](float x0, float y0, float x1, float y1, float x2, float y2) {
-        pts[vIdx++].set(x0, y0);
-        pts[vIdx++].set(x1, y1);
-        pts[vIdx++].set(x2, y2);
+    auto emitColoredTri = [&](float x0, float y0, uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                              float x1, float y1, uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1,
+                              float x2, float y2, uint8_t r2, uint8_t g2, uint8_t b2, uint8_t a2) {
+        pts[vIdx++].set(x0, y0, r0, g0, b0, a0);
+        pts[vIdx++].set(x1, y1, r1, g1, b1, a1);
+        pts[vIdx++].set(x2, y2, r2, g2, b2, a2);
     };
+
+    const qreal dpr = window() ? std::max<qreal>(1.0, window()->effectiveDevicePixelRatio()) : 1.0;
+    const qreal aa = 1.15 / dpr;
 
     const qreal cx = w * 0.5;
     const qreal cy = h * 0.5;
     const qreal halfW = std::max(0.5, m_strokeWidth * 0.5);
+    const qreal innerHalfW = std::max(0.2, halfW - aa * 0.5);
+    const qreal outerHalfW = halfW + aa * 0.5;
     const qreal maxMag = std::max(8.0, (w - m_coverSize) * 0.5 - m_barSpacing);
     const auto* rawBars = m_spectrum ? &m_spectrum->rawBars() : nullptr;
+
+    std::array<float, kRingRounded> ix{};
+    std::array<float, kRingRounded> iy{};
+    std::array<float, kRingRounded> ox{};
+    std::array<float, kRingRounded> oy{};
 
     for (int i = 0; i < bars; ++i) {
         const qreal rawV = rawBars ? (*rawBars)[static_cast<size_t>(i)] : 0.01;
@@ -200,49 +218,83 @@ QSGNode* RadialEqualizerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeD
 
         const qreal c = std::cos(angle);
         const qreal s = std::sin(angle);
-        const qreal px = -s * halfW;
-        const qreal py = c * halfW;
 
-        const float sx = static_cast<float>(cx + startR * c);
-        const float sy = static_cast<float>(cy + startR * s);
-        const float ex = static_cast<float>(cx + endR * c);
-        const float ey = static_cast<float>(cy + endR * s);
-
-        const float sx0 = static_cast<float>(sx - px);
-        const float sy0 = static_cast<float>(sy - py);
-        const float sx1 = static_cast<float>(sx + px);
-        const float sy1 = static_cast<float>(sy + py);
-        const float ex0 = static_cast<float>(ex - px);
-        const float ey0 = static_cast<float>(ey - py);
-        const float ex1 = static_cast<float>(ex + px);
-        const float ey1 = static_cast<float>(ey + py);
-
-        emitTri(sx0, sy0, sx1, sy1, ex1, ey1);
-        emitTri(sx0, sy0, ex1, ey1, ex0, ey0);
+        const qreal sx = cx + startR * c;
+        const qreal sy = cy + startR * s;
+        const qreal ex = cx + endR * c;
+        const qreal ey = cy + endR * s;
+        const float mx = static_cast<float>((sx + ex) * 0.5);
+        const float my = static_cast<float>((sy + ey) * 0.5);
 
         if (m_roundedCaps) {
-            // Semicircular start cap facing (-c, -s)
+            int pIdx = 0;
             const qreal baseStart = angle + std::numbers::pi * 0.5;
-            for (int seg = 0; seg < kCapSegments; ++seg) {
-                const qreal a0 = baseStart + std::numbers::pi * static_cast<qreal>(seg) / kCapSegments;
-                const qreal a1 = baseStart + std::numbers::pi * static_cast<qreal>(seg + 1) / kCapSegments;
-                emitTri(sx, sy,
-                    static_cast<float>(sx + halfW * std::cos(a0)),
-                    static_cast<float>(sy + halfW * std::sin(a0)),
-                    static_cast<float>(sx + halfW * std::cos(a1)),
-                    static_cast<float>(sy + halfW * std::sin(a1)));
+            for (int seg = 0; seg <= kCapSegments; ++seg) {
+                const qreal a = baseStart + std::numbers::pi * static_cast<qreal>(seg) / kCapSegments;
+                const qreal ac = std::cos(a);
+                const qreal as = std::sin(a);
+                ix[pIdx] = static_cast<float>(sx + innerHalfW * ac);
+                iy[pIdx] = static_cast<float>(sy + innerHalfW * as);
+                ox[pIdx] = static_cast<float>(sx + outerHalfW * ac);
+                oy[pIdx] = static_cast<float>(sy + outerHalfW * as);
+                ++pIdx;
             }
-            // Semicircular end cap facing (+c, +s)
             const qreal baseEnd = angle - std::numbers::pi * 0.5;
-            for (int seg = 0; seg < kCapSegments; ++seg) {
-                const qreal a0 = baseEnd + std::numbers::pi * static_cast<qreal>(seg) / kCapSegments;
-                const qreal a1 = baseEnd + std::numbers::pi * static_cast<qreal>(seg + 1) / kCapSegments;
-                emitTri(ex, ey,
-                    static_cast<float>(ex + halfW * std::cos(a0)),
-                    static_cast<float>(ey + halfW * std::sin(a0)),
-                    static_cast<float>(ex + halfW * std::cos(a1)),
-                    static_cast<float>(ey + halfW * std::sin(a1)));
+            for (int seg = 0; seg <= kCapSegments; ++seg) {
+                const qreal a = baseEnd + std::numbers::pi * static_cast<qreal>(seg) / kCapSegments;
+                const qreal ac = std::cos(a);
+                const qreal as = std::sin(a);
+                ix[pIdx] = static_cast<float>(ex + innerHalfW * ac);
+                iy[pIdx] = static_cast<float>(ey + innerHalfW * as);
+                ox[pIdx] = static_cast<float>(ex + outerHalfW * ac);
+                oy[pIdx] = static_cast<float>(ey + outerHalfW * as);
+                ++pIdx;
             }
+        } else {
+            const qreal halfLen = std::max(0.25, (endR - startR) * 0.5);
+            const qreal inLen = std::max(0.05, halfLen - aa * 0.5);
+            const qreal outLen = halfLen + aa * 0.5;
+            const qreal px = -s;
+            const qreal py = c;
+
+            // CCW around (mx, my): -radial/-perp, +radial/-perp, +radial/+perp, -radial/+perp
+            ix[0] = static_cast<float>(mx - c * inLen - px * innerHalfW);
+            iy[0] = static_cast<float>(my - s * inLen - py * innerHalfW);
+            ox[0] = static_cast<float>(mx - c * outLen - px * outerHalfW);
+            oy[0] = static_cast<float>(my - s * outLen - py * outerHalfW);
+
+            ix[1] = static_cast<float>(mx + c * inLen - px * innerHalfW);
+            iy[1] = static_cast<float>(my + s * inLen - py * innerHalfW);
+            ox[1] = static_cast<float>(mx + c * outLen - px * outerHalfW);
+            oy[1] = static_cast<float>(my + s * outLen - py * outerHalfW);
+
+            ix[2] = static_cast<float>(mx + c * inLen + px * innerHalfW);
+            iy[2] = static_cast<float>(my + s * inLen + py * innerHalfW);
+            ox[2] = static_cast<float>(mx + c * outLen + px * outerHalfW);
+            oy[2] = static_cast<float>(my + s * outLen + py * outerHalfW);
+
+            ix[3] = static_cast<float>(mx - c * inLen + px * innerHalfW);
+            iy[3] = static_cast<float>(my - s * inLen + py * innerHalfW);
+            ox[3] = static_cast<float>(mx - c * outLen + px * outerHalfW);
+            oy[3] = static_cast<float>(my - s * outLen + py * outerHalfW);
+        }
+
+        for (int k = 0; k < ringCount; ++k) {
+            const int kn = (k + 1) % ringCount;
+            // Solid core triangle
+            emitColoredTri(
+                mx, my, cr, cg, cb, ca,
+                ix[k], iy[k], cr, cg, cb, ca,
+                ix[kn], iy[kn], cr, cg, cb, ca);
+            // Outer analytic antialiasing feather quad (2 triangles)
+            emitColoredTri(
+                ix[k], iy[k], cr, cg, cb, ca,
+                ix[kn], iy[kn], cr, cg, cb, ca,
+                ox[kn], oy[kn], 0, 0, 0, 0);
+            emitColoredTri(
+                ix[k], iy[k], cr, cg, cb, ca,
+                ox[kn], oy[kn], 0, 0, 0, 0,
+                ox[k], oy[k], 0, 0, 0, 0);
         }
     }
 

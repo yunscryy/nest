@@ -12,6 +12,7 @@ Item {
     id: root
 
     required property var dock
+    property real topLeftReserve: 0
     property real topRightReserve: 0
     property real topHeaderTopMargin: Tokens.padding.medium
     property bool showBackButton: false
@@ -28,8 +29,11 @@ Item {
     readonly property real scaleFactor: visSize / Tokens.dp(240)
     readonly property bool hasCover: coverImg.status === Image.Ready
     readonly property bool isStandalone: !root.showBackButton
-    readonly property real headerRightMargin: isStandalone
-        ? Math.max(Tokens.padding.medium, root.topRightReserve - Tokens.padding.medium + Tokens.spacing.small)
+    readonly property real headerLeftMargin: root.topLeftReserve > 0
+        ? Math.max(Tokens.padding.medium, root.topLeftReserve - Tokens.padding.medium + Tokens.padding.small)
+        : Tokens.padding.medium
+    readonly property real headerRightMargin: root.topRightReserve > 0
+        ? Math.max(Tokens.padding.medium, root.topRightReserve - Tokens.padding.medium + Tokens.padding.small)
         : Tokens.padding.medium
     readonly property real counterBarHeight: Tokens.dp(36)
 
@@ -340,7 +344,7 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.leftMargin: Tokens.padding.medium
+            anchors.leftMargin: root.headerLeftMargin
             anchors.rightMargin: root.headerRightMargin + (counterPill.visible ? (counterPill.implicitWidth + Tokens.spacing.small) : 0)
             anchors.topMargin: root.topHeaderTopMargin
             implicitHeight: Math.max(root.counterBarHeight, topHeaderRow.implicitHeight)

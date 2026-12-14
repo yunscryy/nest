@@ -31,6 +31,7 @@ Item {
     property bool musicOpen: false
     property bool standaloneAudioMode: false
     property bool fullAudioStage: false
+    property bool viewerOnlyAudioTab: false
     property bool hasOtherExplorer: false
     readonly property alias audioSpectrum: spectrum
     property var tracks: []
@@ -2946,6 +2947,56 @@ Item {
                     text: root.formatRateLabel(root.musicRate)
                     font: Tokens.font.label.small
                     color: Colours.palette.m3onSurfaceVariant
+                }
+            }
+        }
+
+        Rectangle {
+            visible: !root.standaloneAudioMode && !root.winCfg.isPickerMode && AppController.windowMode !== "multi" && !root.viewerOnlyAudioTab
+            Layout.fillWidth: true
+            height: 1
+            color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+        }
+
+        StyledRect {
+            visible: !root.standaloneAudioMode && !root.winCfg.isPickerMode && AppController.windowMode !== "multi" && !root.viewerOnlyAudioTab
+            Layout.fillWidth: true
+            implicitHeight: Tokens.dp(34)
+            radius: Tokens.rounding.medium
+            color: AppController.audioPlayerView === "full" ? Qt.alpha(Colours.palette.m3secondaryContainer, 0.72) : "transparent"
+
+            StateLayer {
+                radius: parent.radius
+                onClicked: {
+                    AppController.audioPlayerView = (AppController.audioPlayerView === "full") ? "dock" : "full";
+                    root.audioPopoverOpen = false;
+                }
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Tokens.padding.small
+                anchors.rightMargin: Tokens.padding.small
+                spacing: Tokens.spacing.small
+
+                MaterialIcon {
+                    text: "open_in_full"
+                    fontStyle: Tokens.font.icon.small
+                    color: AppController.audioPlayerView === "full" ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                }
+
+                StyledText {
+                    Layout.fillWidth: true
+                    text: Tr.empty + Tr.tr("music_fullscreen_player")
+                    font: Tokens.font.body.small
+                    color: Colours.palette.m3onSurface
+                }
+
+                MaterialIcon {
+                    visible: AppController.audioPlayerView === "full"
+                    text: "check"
+                    fontStyle: Tokens.font.icon.small
+                    color: Colours.palette.m3primary
                 }
             }
         }

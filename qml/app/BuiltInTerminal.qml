@@ -12,6 +12,9 @@ Item {
     property bool searchOpen: false
     property bool hasActiveSession: true
     property int exitCode: 0
+    property real topLeftReserve: 0
+    property real topRightReserve: 0
+    property real topHeaderTopMargin: 0
 
     signal closeRequested()
     signal contextMenuRequested(real winX, real winY, var items)
@@ -109,13 +112,18 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
+        anchors.topMargin: root.topHeaderTopMargin
         height: Tokens.dp(46)
         z: 20
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: Tokens.padding.medium
-            anchors.rightMargin: Tokens.padding.medium
+            anchors.leftMargin: root.topLeftReserve > 0
+                ? Math.max(Tokens.padding.medium, root.topLeftReserve - Tokens.padding.medium + Tokens.padding.small)
+                : Tokens.padding.medium
+            anchors.rightMargin: root.topRightReserve > 0
+                ? Math.max(Tokens.padding.medium, root.topRightReserve - Tokens.padding.medium + Tokens.padding.small)
+                : Tokens.padding.medium
             spacing: Tokens.spacing.small
 
             IconButton {

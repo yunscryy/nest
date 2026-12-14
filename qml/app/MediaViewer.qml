@@ -15,6 +15,7 @@ Item {
     property bool hideBackButton: false
     property bool closeTabMode: false
     property bool hudVisible: true
+    property real topLeftReserve: 0
     property real topRightReserve: 0
     property real topHeaderTopMargin: Tokens.padding.medium
 
@@ -650,10 +651,12 @@ Item {
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: Tokens.padding.medium
+            anchors.leftMargin: root.isFullscreen
+                ? Tokens.padding.medium
+                : (root.topLeftReserve > 0 ? Math.max(Tokens.padding.medium, root.topLeftReserve - Tokens.padding.medium + Tokens.padding.small) : Tokens.padding.medium)
             anchors.rightMargin: root.isFullscreen
                 ? Tokens.padding.medium
-                : (root.standalone ? Math.max(Tokens.padding.medium, root.topRightReserve - Tokens.padding.medium + Tokens.spacing.small) : Tokens.padding.medium)
+                : (root.topRightReserve > 0 ? Math.max(Tokens.padding.medium, root.topRightReserve - Tokens.padding.medium + Tokens.padding.small) : Tokens.padding.medium)
             spacing: Tokens.spacing.small
 
             IconButton {
