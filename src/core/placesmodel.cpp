@@ -607,6 +607,7 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         bool removable = false;
         bool ejectable = false;
         bool canPowerOff = false;
+        qint64 size = 0;
         QString vendorModel;
     };
     auto readDriveMeta = [&objects](const QString& driveObj) -> DriveMeta {
@@ -622,6 +623,7 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
                              busType == QLatin1String("mmc");
             meta.ejectable = drv.value(QStringLiteral("Ejectable")).toBool();
             meta.canPowerOff = drv.value(QStringLiteral("CanPowerOff")).toBool();
+            meta.size = drv.value(QStringLiteral("Size")).toLongLong();
             meta.vendorModel = (drv.value(QStringLiteral("Vendor")).toString() + QLatin1Char(' ') +
                                 drv.value(QStringLiteral("Model")).toString())
                                    .trimmed();
@@ -706,9 +708,6 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         const QString devPath = decodeBlockDev(block);
         const bool isLoop = ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Loop"))
             || devPath.startsWith(QLatin1String("/dev/loop"));
-        const bool isOpticalFs = (fsType.compare("iso9660", Qt::CaseInsensitive) == 0
-            || fsType.compare("udf", Qt::CaseInsensitive) == 0);
-        const bool isReadOnly = block.value(QStringLiteral("ReadOnly")).toBool() || isLoop || isOpticalFs;
         if (isLoop && mountPoint.isEmpty())
             continue;
 
@@ -719,6 +718,11 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         const QString driveObjRaw = block.value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
         const QString driveObj = (driveObjRaw == QLatin1String("/")) ? QString() : driveObjRaw;
         const DriveMeta drvMeta = readDriveMeta(driveObj);
+
+        const bool isOpticalFs = (fsType.compare("iso9660", Qt::CaseInsensitive) == 0
+            || fsType.compare("udf", Qt::CaseInsensitive) == 0);
+        const bool isPhysicalUsb = drvMeta.removable && !isLoop && !devPath.startsWith(QLatin1String("/dev/sr"));
+        const bool isReadOnly = !isPhysicalUsb && (block.value(QStringLiteral("ReadOnly")).toBool() || isLoop || isOpticalFs);
 
         const QString label = block.value(QStringLiteral("IdLabel")).toString().trimmed();
         const QString hintName = block.value(QStringLiteral("HintName")).toString().trimmed();
@@ -755,10 +759,16 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         if (!mountPoint.isEmpty()) {
             seenMounts.insert(mountPoint);
             const QStorageInfo si(mountPoint);
-            if (si.isValid() && si.bytesTotal() > 0) {
+            if (isPhysicalUsb && isOpticalFs) {
+                const qint64 imgUsed = (si.isValid() && si.bytesTotal() > 0) ? si.bytesTotal() : bytesTotal;
+                bytesTotal = (drvMeta.size > imgUsed) ? drvMeta.size : imgUsed;
+                bytesUsed = imgUsed;
+            } else if (si.isValid() && si.bytesTotal() > 0) {
                 bytesTotal = si.bytesTotal();
                 bytesUsed = (isLoop || isReadOnly) ? qint64(0) : (si.bytesTotal() - si.bytesAvailable());
             }
+        } else if (isPhysicalUsb && isOpticalFs && drvMeta.size > bytesTotal) {
+            bytesTotal = drvMeta.size;
         }
 
         const qreal ratio = (!isLoop && !isReadOnly && bytesTotal > 0)
@@ -793,7 +803,7 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             { QStringLiteral("bytesUsed"), bytesUsed },
             { QStringLiteral("usageRatio"), ratio },
             { QStringLiteral("formattedUsage"), usageText },
-            { QStringLiteral("icon"), (isLoop || isOpticalFs) ? QStringLiteral("album")
+            { QStringLiteral("icon"), (isLoop || (isOpticalFs && !isPhysicalUsb)) ? QStringLiteral("album")
                                       : (drvMeta.removable ? QStringLiteral("usb") : QStringLiteral("hard_drive")) },
         });
     }

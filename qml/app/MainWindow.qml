@@ -3808,7 +3808,7 @@ Window {
                         items.push({ icon: "unarchive", text: Tr.tr("btn_extract"), action: () => win.beginInlineExtract(entry.path, []) });
                     if (isImg) {
                         items.push({ icon: "album", text: Tr.tr("ctx_mount_image"), action: () => AppController.mountDiskImage(entry.path) });
-                        items.push({ icon: "usb", text: Tr.tr("ctx_write_image"), action: () => writeImageDialog.openForImage(entry.path) });
+                        items.push({ icon: "system_update_alt", text: Tr.tr("ctx_write_image"), action: () => writeImageDialog.openForImage(entry.path) });
                     }
                 }
             }
@@ -6696,21 +6696,36 @@ Window {
             readonly property bool open: writeImageLoader.item ? writeImageLoader.item.open : false
 
             function openForImage(imagePath: string): void {
+                writeImageUnloadTimer.stop();
                 writeImageLoader.active = true;
                 if (writeImageLoader.item)
                     writeImageLoader.item.openForImage(imagePath);
             }
 
             function close(): void {
-                if (writeImageLoader.item && !placesModel.imageWriteActive)
+                if (writeImageLoader.item)
                     writeImageLoader.item.open = false;
+            }
+
+            function requestWriteImage(imagePath: string, blockObjPath: string, driveName: string): void {
+                const targetImg = String(imagePath || "");
+                const targetObj = String(blockObjPath || "");
+                const targetDrive = String(driveName || "");
+                const imgName = targetImg ? (targetImg.split("/").pop() || targetImg) : "";
+                confirmDialog.openConfirm(
+                    Tr.arg2("dlg_write_confirm_title", imgName, targetDrive),
+                    Tr.arg2("dlg_write_confirm_body", imgName, targetDrive),
+                    Tr.tr("write_image_start"),
+                    true,
+                    () => placesModel.writeImageToDrive(targetImg, targetObj, targetDrive)
+                );
             }
 
             Timer {
                 id: writeImageUnloadTimer
                 interval: 400
                 onTriggered: {
-                    if (writeImageLoader.item && !writeImageLoader.item.open && !placesModel.imageWriteActive)
+                    if (writeImageLoader.item && !writeImageLoader.item.open && !confirmDialog.open)
                         writeImageLoader.active = false;
                 }
             }
@@ -6735,7 +6750,9 @@ Window {
                 sourceComponent: Component {
                     WriteImageDialog {
                         placesModel: placesModel
-                        onToastRequested: msg => win.showCornerNotice(msg)
+                        onWriteRequested: (imagePath, blockObjPath, driveName) => {
+                            writeImageDialog.requestWriteImage(imagePath, blockObjPath, driveName);
+                        }
                     }
                 }
             }

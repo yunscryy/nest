@@ -15,9 +15,8 @@ Item {
     property var targets: []
     property int selectedTargetIdx: -1
 
-    signal toastRequested(string msg)
+    signal writeRequested(string imagePath, string blockObjPath, string driveName)
 
-    readonly property bool writing: placesModel !== null && placesModel.imageWriteActive
     readonly property var selectedTarget: (selectedTargetIdx >= 0 && selectedTargetIdx < targets.length)
         ? targets[selectedTargetIdx] : null
 
@@ -53,25 +52,16 @@ Item {
         open = true;
     }
 
-    function startWrite(): void {
-        if (writing || !selectedTarget || !imagePath || !placesModel)
+    function submit(): void {
+        if (!selectedTarget || !imagePath || !placesModel)
             return;
         const obj = String(selectedTarget.blockObjPath || "");
         const dname = String(selectedTarget.name || selectedTarget.devicePath || "");
+        const img = imagePath;
         if (!obj)
             return;
-        placesModel.writeImageToDrive(imagePath, obj, dname);
-    }
-
-    Connections {
-        target: root.placesModel
-
-        function onImageWriteFinished(ok: bool, msg: string): void {
-            if (msg && msg.length > 0)
-                root.toastRequested(msg);
-            if (ok && root.open)
-                root.open = false;
-        }
+        open = false;
+        writeRequested(img, obj, dname);
     }
 
     anchors.fill: parent
@@ -91,7 +81,7 @@ Item {
 
         MouseArea {
             anchors.fill: parent
-            onClicked: if (!root.writing) root.open = false
+            onClicked: root.open = false
         }
     }
 
@@ -147,7 +137,7 @@ Item {
 
                         MaterialIcon {
                             anchors.centerIn: parent
-                            text: "usb"
+                            text: "system_update_alt"
                             fill: 1
                             fontStyle: Tokens.font.icon.medium
                             color: Colours.palette.m3onPrimaryContainer
@@ -175,7 +165,6 @@ Item {
                     }
 
                     IconButton {
-                        visible: !root.writing
                         icon: "refresh"
                         type: IconButton.Text
                         isRound: true
@@ -187,7 +176,6 @@ Item {
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
-                    visible: !root.writing
 
                     StyledText {
                         Layout.fillWidth: true
@@ -306,83 +294,6 @@ Item {
                     }
                 }
 
-                // Destructive data-loss warning banner
-                StyledRect {
-                    visible: !root.writing && root.targets.length > 0
-                    Layout.fillWidth: true
-                    implicitHeight: warnLbl.implicitHeight + Tokens.padding.normal * 2
-                    radius: Tokens.rounding.medium
-                    color: Qt.alpha(Colours.palette.m3errorContainer, 0.72)
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.margins: Tokens.padding.normal
-                        spacing: Tokens.spacing.small
-
-                        MaterialIcon {
-                            Layout.alignment: Qt.AlignTop
-                            text: "warning"
-                            fill: 1
-                            fontStyle: Tokens.font.icon.small
-                            color: Colours.palette.m3onErrorContainer
-                        }
-
-                        StyledText {
-                            id: warnLbl
-
-                            Layout.fillWidth: true
-                            text: Tr.empty + Tr.tr("write_image_warning")
-                            font: Tokens.font.body.small
-                            color: Colours.palette.m3onErrorContainer
-                            wrapMode: Text.WordWrap
-                        }
-                    }
-                }
-
-                // Active write progress section
-                ColumnLayout {
-                    visible: root.writing
-                    Layout.fillWidth: true
-                    spacing: Tokens.spacing.small
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Tokens.spacing.small
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: root.placesModel ? (root.placesModel.imageWriteStatus || Tr.tr("write_image_writing")) : ""
-                            font: Tokens.font.body.medium
-                            elide: Text.ElideRight
-                        }
-
-                        StyledText {
-                            visible: root.placesModel && root.placesModel.imageWriteSpeed.length > 0
-                            text: root.placesModel ? root.placesModel.imageWriteSpeed : ""
-                            font: Tokens.font.label.medium
-                            color: Colours.palette.m3primary
-                        }
-                    }
-
-                    StyledProgressBar {
-                        Layout.fillWidth: true
-                        from: 0
-                        to: 1
-                        value: root.placesModel ? root.placesModel.imageWriteProgress : 0
-                        indeterminate: root.placesModel ? (root.placesModel.imageWriteProgress <= 0.001) : true
-                        wavy: true
-                    }
-
-                    StyledText {
-                        Layout.fillWidth: true
-                        text: root.placesModel && root.placesModel.imageWriteTargetName.length > 0
-                            ? root.placesModel.imageWriteTargetName : ""
-                        font: Tokens.font.body.small
-                        color: Colours.palette.m3onSurfaceVariant
-                        elide: Text.ElideMiddle
-                    }
-                }
-
                 // Footer action buttons
                 RowLayout {
                     Layout.fillWidth: true
@@ -399,23 +310,17 @@ Item {
                         isRound: true
                         horizontalPadding: Tokens.padding.large
                         verticalPadding: Tokens.padding.small
-                        onClicked: {
-                            if (root.writing && root.placesModel)
-                                root.placesModel.cancelImageWrite();
-                            else
-                                root.open = false;
-                        }
+                        onClicked: root.open = false
                     }
 
                     TextButton {
-                        visible: !root.writing
                         enabled: root.selectedTarget !== null
                         text: Tr.empty + Tr.tr("write_image_start")
                         type: TextButton.Filled
                         isRound: true
                         horizontalPadding: Tokens.padding.large
                         verticalPadding: Tokens.padding.small
-                        onClicked: root.startWrite()
+                        onClicked: root.submit()
                     }
                 }
             }

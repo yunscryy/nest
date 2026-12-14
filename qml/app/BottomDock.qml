@@ -1186,7 +1186,7 @@ Item {
 
                         IconTextButton {
                             visible: root.isDiskImage
-                            icon: "usb"
+                            icon: "system_update_alt"
                             text: Tr.empty + Tr.tr("btn_write_image")
                             type: IconTextButton.Tonal
                             isRound: true
