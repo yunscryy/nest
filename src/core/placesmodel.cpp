@@ -23,6 +23,7 @@
 #include <qstorageinfo.h>
 #include <qthread.h>
 #include <qthreadpool.h>
+#include <qtimer.h>
 #include <qurl.h>
 
 #include <cerrno>
@@ -1555,53 +1556,230 @@ void PlacesModel::formatDrive(const QString& dbusObjectPath, const QString& fsTy
         }
     };
 
-    auto doFormat = [this, dbusObjectPath, normFs, label, fullErase, finishFmtJob]() {
-        auto bus = QDBusConnection::systemBus();
-        QVariantMap opts;
-        QString cleanLabel = label.trimmed();
-        if (normFs == QLatin1String("vfat"))
-            cleanLabel = sanitizeVfatLabel(cleanLabel);
-        if (!cleanLabel.isEmpty())
-            opts.insert(QStringLiteral("label"), cleanLabel);
-        opts.insert(QStringLiteral("update-partition-type"), true);
-        if (fullErase)
-            opts.insert(QStringLiteral("erase"), QStringLiteral("zero"));
-        if (normFs == QLatin1String("ext4"))
-            opts.insert(QStringLiteral("take-ownership"), true);
+    QString driveObjPath;
+    QString wholeDiskObjPath = dbusObjectPath;
+    quint64 wholeDiskSize = 0;
+    QStringList mountedChildren;
+    bool needsRepartition = false;
 
-        QDBusMessage fmtMsg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"), dbusObjectPath,
+    {
+        auto bus = QDBusConnection::systemBus();
+        if (bus.isConnected()) {
+            QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"),
+                QStringLiteral("/org/freedesktop/UDisks2"), QStringLiteral("org.freedesktop.DBus.ObjectManager"),
+                QStringLiteral("GetManagedObjects"));
+            QDBusMessage reply = bus.call(call, QDBus::Block, 800);
+            if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+                const auto objects = qdbus_cast<UDisksObjectMap>(reply.arguments().at(0));
+                const QDBusObjectPath targetObj(dbusObjectPath);
+                if (objects.contains(targetObj)) {
+                    const UDisksInterfaceMap& targetIfaces = objects.value(targetObj);
+                    const QVariantMap blk = targetIfaces.value(QStringLiteral("org.freedesktop.UDisks2.Block"));
+                    driveObjPath = blk.value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
+                    const QByteArray fsType = blk.value(QStringLiteral("IdType")).toByteArray();
+                    const bool isOpticalFs = (fsType.compare("iso9660", Qt::CaseInsensitive) == 0
+                        || fsType.compare("udf", Qt::CaseInsensitive) == 0);
+
+                    if (targetIfaces.contains(QStringLiteral("org.freedesktop.UDisks2.Partition"))) {
+                        const QVariantMap part = targetIfaces.value(QStringLiteral("org.freedesktop.UDisks2.Partition"));
+                        const QString tbl = part.value(QStringLiteral("Table")).value<QDBusObjectPath>().path();
+                        if (!tbl.isEmpty() && tbl != QLatin1String("/"))
+                            wholeDiskObjPath = tbl;
+                        if (part.value(QStringLiteral("Offset")).toULongLong() == 0ULL)
+                            needsRepartition = true;
+                    }
+                    if (targetIfaces.contains(QStringLiteral("org.freedesktop.UDisks2.PartitionTable")) || isOpticalFs)
+                        needsRepartition = true;
+
+                    const QDBusObjectPath wholeObj(wholeDiskObjPath);
+                    if (objects.contains(wholeObj)) {
+                        wholeDiskSize = objects.value(wholeObj)
+                            .value(QStringLiteral("org.freedesktop.UDisks2.Block"))
+                            .value(QStringLiteral("Size")).toULongLong();
+                    }
+                }
+
+                for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) {
+                    const UDisksInterfaceMap& ifaces = it.value();
+                    if (!ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Filesystem")) ||
+                        !ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Block"))) {
+                        continue;
+                    }
+                    const QString objPath = it.key().path();
+                    const QString blkDrive = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Block"))
+                        .value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
+                    const bool sameDrive = !driveObjPath.isEmpty() && driveObjPath != QLatin1String("/")
+                        && blkDrive == driveObjPath;
+                    if (objPath != dbusObjectPath && objPath != wholeDiskObjPath && !sameDrive)
+                        continue;
+                    const QByteArrayList mps = qdbus_cast<QByteArrayList>(
+                        ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Filesystem")).value(QStringLiteral("MountPoints")));
+                    if (!mps.isEmpty())
+                        mountedChildren.append(objPath);
+                }
+            }
+        }
+    }
+    if (isMounted && !mountedChildren.contains(dbusObjectPath))
+        mountedChildren.prepend(dbusObjectPath);
+
+    QVariantMap fmtOpts;
+    QString cleanLabel = label.trimmed();
+    if (normFs == QLatin1String("vfat"))
+        cleanLabel = sanitizeVfatLabel(cleanLabel);
+    if (!cleanLabel.isEmpty())
+        fmtOpts.insert(QStringLiteral("label"), cleanLabel);
+    fmtOpts.insert(QStringLiteral("update-partition-type"), true);
+    if (normFs == QLatin1String("ext4"))
+        fmtOpts.insert(QStringLiteral("take-ownership"), true);
+
+    auto doRepartitionAndFormat = std::make_shared<std::function<void()>>();
+    *doRepartitionAndFormat = [this, wholeDiskObjPath, wholeDiskSize, normFs, fmtOpts, fullErase, finishFmtJob]() {
+        m_formatTargetObj = wholeDiskObjPath;
+        auto bus = QDBusConnection::systemBus();
+        const QString tableType = (wholeDiskSize > (2ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL))
+            ? QStringLiteral("gpt")
+            : QStringLiteral("dos");
+
+        QVariantMap tableOpts;
+        tableOpts.insert(QStringLiteral("tear-down"), true);
+        if (fullErase)
+            tableOpts.insert(QStringLiteral("erase"), QStringLiteral("zero"));
+
+        QDBusMessage tblMsg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"), wholeDiskObjPath,
             QStringLiteral("org.freedesktop.UDisks2.Block"), QStringLiteral("Format"));
-        fmtMsg << normFs << opts;
-        auto* w = new QDBusPendingCallWatcher(bus.asyncCall(fmtMsg, fullErase ? 3600000 : 300000), this);
-        connect(w, &QDBusPendingCallWatcher::finished, this, [this, w, finishFmtJob](QDBusPendingCallWatcher*) {
-            w->deleteLater();
-            QDBusPendingReply<> reply = *w;
-            const bool cancelled = m_formatCancelRequested;
-            finishFmtJob(cancelled || reply.isError());
-            refreshDrives();
-            if (reply.isError()) {
-                if (cancelled || isUserCancelledAuthError(reply.error().name(), reply.error().message())) {
+        tblMsg << tableType << tableOpts;
+        auto* wTbl = new QDBusPendingCallWatcher(bus.asyncCall(tblMsg, fullErase ? 3600000 : 300000), this);
+        connect(wTbl, &QDBusPendingCallWatcher::finished, this,
+            [this, wTbl, wholeDiskObjPath, normFs, fmtOpts, finishFmtJob](QDBusPendingCallWatcher*) {
+                wTbl->deleteLater();
+                QDBusPendingReply<> tblReply = *wTbl;
+                const bool cancelled = m_formatCancelRequested;
+                if (tblReply.isError()) {
+                    finishFmtJob(true);
+                    refreshDrives();
+                    if (cancelled || isUserCancelledAuthError(tblReply.error().name(), tblReply.error().message())) {
+                        emit formatFinished(false, QString());
+                        return;
+                    }
+                    const QString err = tblReply.error().message();
+                    emit formatFinished(false, err);
+                    emit driveError(err);
+                    return;
+                }
+                if (cancelled) {
+                    finishFmtJob(true);
+                    refreshDrives();
                     emit formatFinished(false, QString());
                     return;
                 }
-                const QString err = reply.error().message();
-                emit formatFinished(false, err);
-                emit driveError(err);
-                return;
-            }
-            const QString okMsg = I18n::instance()->tr(QStringLiteral("toast_format_done"));
-            emit formatFinished(true, okMsg);
-            emit toastMessage(okMsg);
-        });
+
+                QPointer<PlacesModel> self(this);
+                QTimer::singleShot(250, this, [self, wholeDiskObjPath, normFs, fmtOpts, finishFmtJob]() {
+                    if (!self)
+                        return;
+                    auto bus2 = QDBusConnection::systemBus();
+                    QDBusMessage partMsg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"),
+                        wholeDiskObjPath, QStringLiteral("org.freedesktop.UDisks2.PartitionTable"),
+                        QStringLiteral("CreatePartitionAndFormat"));
+                    partMsg << quint64(1048576) << quint64(0) << QString() << QString()
+                            << QVariantMap{} << normFs << fmtOpts;
+                    auto* wPart = new QDBusPendingCallWatcher(bus2.asyncCall(partMsg, 300000), self);
+                    connect(wPart, &QDBusPendingCallWatcher::finished, self,
+                        [self, wPart, finishFmtJob](QDBusPendingCallWatcher*) {
+                            wPart->deleteLater();
+                            if (!self)
+                                return;
+                            QDBusPendingReply<QDBusObjectPath> pReply = *wPart;
+                            const bool c = self->m_formatCancelRequested;
+                            finishFmtJob(c || pReply.isError());
+                            self->refreshDrives();
+                            if (pReply.isError()) {
+                                if (c || isUserCancelledAuthError(pReply.error().name(), pReply.error().message())) {
+                                    emit self->formatFinished(false, QString());
+                                    return;
+                                }
+                                const QString err = pReply.error().message();
+                                emit self->formatFinished(false, err);
+                                emit self->driveError(err);
+                                return;
+                            }
+                            const QString okMsg = I18n::instance()->tr(QStringLiteral("toast_format_done"));
+                            emit self->formatFinished(true, okMsg);
+                            emit self->toastMessage(okMsg);
+                        });
+                });
+            });
     };
 
-    if (isMounted) {
+    auto doDirectFormat = [this, dbusObjectPath, wholeDiskObjPath, normFs, fmtOpts, fullErase,
+                              finishFmtJob, doRepartitionAndFormat]() {
         auto bus = QDBusConnection::systemBus();
-        QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"), dbusObjectPath,
+        QVariantMap directOpts = fmtOpts;
+        if (fullErase)
+            directOpts.insert(QStringLiteral("erase"), QStringLiteral("zero"));
+
+        QDBusMessage fmtMsg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"), dbusObjectPath,
+            QStringLiteral("org.freedesktop.UDisks2.Block"), QStringLiteral("Format"));
+        fmtMsg << normFs << directOpts;
+        auto* w = new QDBusPendingCallWatcher(bus.asyncCall(fmtMsg, fullErase ? 3600000 : 300000), this);
+        connect(w, &QDBusPendingCallWatcher::finished, this,
+            [this, w, wholeDiskObjPath, finishFmtJob, doRepartitionAndFormat](QDBusPendingCallWatcher*) {
+                w->deleteLater();
+                QDBusPendingReply<> reply = *w;
+                const bool cancelled = m_formatCancelRequested;
+                if (reply.isError()) {
+                    const QString err = reply.error().message();
+                    if (!cancelled && !wholeDiskObjPath.isEmpty() &&
+                        (err.contains(QLatin1String("partition table"), Qt::CaseInsensitive) ||
+                         err.contains(QLatin1String("reinitialize"), Qt::CaseInsensitive))) {
+                        (*doRepartitionAndFormat)();
+                        return;
+                    }
+                    finishFmtJob(true);
+                    refreshDrives();
+                    if (cancelled || isUserCancelledAuthError(reply.error().name(), err)) {
+                        emit formatFinished(false, QString());
+                        return;
+                    }
+                    emit formatFinished(false, err);
+                    emit driveError(err);
+                    return;
+                }
+                finishFmtJob(cancelled);
+                refreshDrives();
+                const QString okMsg = I18n::instance()->tr(QStringLiteral("toast_format_done"));
+                emit formatFinished(true, okMsg);
+                emit toastMessage(okMsg);
+            });
+    };
+
+    auto runFormat = [needsRepartition, doRepartitionAndFormat, doDirectFormat]() {
+        if (needsRepartition)
+            (*doRepartitionAndFormat)();
+        else
+            doDirectFormat();
+    };
+
+    if (mountedChildren.isEmpty()) {
+        runFormat();
+        return;
+    }
+
+    auto remaining = std::make_shared<QStringList>(mountedChildren);
+    auto unmountNext = std::make_shared<std::function<void()>>();
+    *unmountNext = [this, remaining, unmountNext, runFormat, finishFmtJob]() mutable {
+        if (remaining->isEmpty()) {
+            runFormat();
+            return;
+        }
+        const QString obj = remaining->takeFirst();
+        auto bus = QDBusConnection::systemBus();
+        QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"), obj,
             QStringLiteral("org.freedesktop.UDisks2.Filesystem"), QStringLiteral("Unmount"));
         msg << QVariantMap{};
         auto* w = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
-        connect(w, &QDBusPendingCallWatcher::finished, this, [this, w, doFormat, finishFmtJob](QDBusPendingCallWatcher*) {
+        connect(w, &QDBusPendingCallWatcher::finished, this, [this, w, unmountNext, finishFmtJob](QDBusPendingCallWatcher*) {
             w->deleteLater();
             QDBusPendingReply<> reply = *w;
             if (reply.isError() &&
@@ -1617,12 +1795,10 @@ void PlacesModel::formatDrive(const QString& dbusObjectPath, const QString& fsTy
                 }
                 return;
             }
-            doFormat();
+            (*unmountNext)();
         });
-        return;
-    }
-
-    doFormat();
+    };
+    (*unmountNext)();
 }
 
 QVariantList PlacesModel::removableWriteTargets() const {
