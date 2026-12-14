@@ -72,6 +72,9 @@ public:
     Q_INVOKABLE QString createFolder(const QString& parentDir, const QString& name);
     Q_INVOKABLE QString createFile(const QString& parentDir, const QString& name);
     Q_INVOKABLE QString renameItem(const QString& path, const QString& newName);
+    Q_INVOKABLE bool batchRename(const QVariantList& renamePairs);
+    Q_INVOKABLE QString createSymlink(const QString& targetPath, const QString& destDir = QString());
+    Q_INVOKABLE int createSymlinks(const QStringList& targetPaths, const QString& destDir);
 
     Q_INVOKABLE void undo();
     Q_INVOKABLE void redo();
@@ -163,9 +166,10 @@ private:
     int startExtractJob(const QString& archivePath, const QString& destDir, const QString& password,
         const QString& innerSubPath, const QStringList& innerPaths);
     bool copyFileStreamed(const std::shared_ptr<JobState>& job, const QString& src, const QString& dst,
-        qint64& bytesDone, qint64 totalBytes, qint64 startMs, QString* errorOut);
+        qint64& bytesDone, qint64 totalBytes, qint64 startMs, QString* errorOut, int* outErrno = nullptr);
     bool transferItems(const std::shared_ptr<JobState>& job, const QStringList& sources, const QString& destDir,
-        bool isMove, QStringList& createdPaths, QString* errorOut, QList<UndoPair>* transferredPairs = nullptr);
+        bool isMove, QStringList& createdPaths, QString* errorOut, QList<UndoPair>* transferredPairs = nullptr,
+        bool* outPkexecCancelled = nullptr);
     void pushUndo(UndoEntry entry);
     static bool movePathAtomicOrCopy(const QString& src, const QString& dst, QString* errorOut);
     static QString undoActionLabel(UndoKind kind);

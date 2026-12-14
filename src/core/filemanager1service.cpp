@@ -103,10 +103,37 @@ void FileManager1Service::showFolders(const QStringList& uriList, const QString&
     bumpIdleTimer();
     const QStringList rawPaths = normalizeLocalPaths(uriList);
     QStringList dirs;
+    QStringList revealFiles;
     for (const QString& p : rawPaths) {
         const QFileInfo fi(p);
-        dirs.append(fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath());
+        if (fi.isDir())
+            dirs.append(fi.absoluteFilePath());
+        else
+            revealFiles.append(fi.absoluteFilePath());
     }
+    if (!revealFiles.isEmpty()) {
+        QStringList ipcPayload;
+        ipcPayload.reserve(revealFiles.size() + dirs.size());
+        for (const QString& f : std::as_const(revealFiles))
+            ipcPayload.append(QStringLiteral("__REVEAL__:") + f);
+        for (const QString& d : std::as_const(dirs))
+            ipcPayload.append(d);
+
+        if (AppController::readSavedWindowMode() == QLatin1String("single") &&
+            AppController::trySendToExistingInstance(ipcPayload)) {
+            return;
+        }
+
+        QStringList args;
+        for (const QString& f : std::as_const(revealFiles)) {
+            args.append(QStringLiteral("--reveal"));
+            args.append(f);
+        }
+        args.append(dirs);
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), args);
+        return;
+    }
+
     if (dirs.isEmpty())
         dirs.append(QDir::homePath());
 

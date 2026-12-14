@@ -11,6 +11,7 @@ Item {
     property bool open: false
     property bool detailsExpanded: false
     property bool permissionsExpanded: false
+    property bool hashesExpanded: false
 
     PropertiesHelper {
         id: props
@@ -19,6 +20,8 @@ Item {
     function openForPaths(paths: var): void {
         detailsExpanded = false;
         permissionsExpanded = false;
+        hashesExpanded = false;
+        verifyHashField.text = "";
         props.inspect(paths);
         open = true;
     }
@@ -404,6 +407,161 @@ Item {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Collapsible Section 3: Checksums (SHA-256 & MD5 + Verification)
+                        ColumnLayout {
+                            visible: props.singleFile && !props.isDir && !props.isSymlink
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            SectionToggleButton {
+                                icon: "fingerprint"
+                                title: Tr.empty + Tr.tr("prop_checksums_title")
+                                expanded: root.hashesExpanded
+                                onToggled: root.hashesExpanded = !root.hashesExpanded
+                            }
+
+                            ColumnLayout {
+                                visible: root.hashesExpanded
+                                Layout.fillWidth: true
+                                Layout.topMargin: Tokens.spacing.extraSmall
+                                spacing: Tokens.spacing.small
+
+                                IconTextButton {
+                                    visible: !props.hashesCalculated && !props.hashesLoading
+                                    Layout.fillWidth: true
+                                    icon: "fingerprint"
+                                    text: Tr.empty + Tr.tr("prop_calc_checksums")
+                                    type: IconTextButton.Tonal
+                                    isRound: true
+                                    onClicked: props.calculateHashes()
+                                }
+
+                                StyledRect {
+                                    visible: props.hashesLoading
+                                    Layout.fillWidth: true
+                                    implicitHeight: Tokens.dp(42)
+                                    radius: Tokens.rounding.large
+                                    color: Colours.layer(Colours.palette.m3surfaceContainer, 1)
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: Tokens.padding.medium
+                                        anchors.rightMargin: Tokens.padding.medium
+                                        spacing: Tokens.spacing.small
+
+                                        CircularIndicator {
+                                            running: props.hashesLoading
+                                            implicitSize: 18
+                                            strokeWidth: 2
+                                        }
+
+                                        StyledText {
+                                            Layout.fillWidth: true
+                                            text: Tr.empty + Tr.tr("prop_calculating_hashes")
+                                            font: Tokens.font.body.small
+                                            color: Colours.palette.m3onSurfaceVariant
+                                        }
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    visible: props.hashesCalculated
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    Repeater {
+                                        model: props.hashesCalculated ? [
+                                            { label: "SHA-256", val: props.sha256Hash },
+                                            { label: "MD5", val: props.md5Hash }
+                                        ] : []
+
+                                        StyledRect {
+                                            id: hashCard
+
+                                            required property var modelData
+                                            required property int index
+
+                                            Layout.fillWidth: true
+                                            implicitHeight: Tokens.dp(50)
+                                            color: Colours.layer(Colours.palette.m3surfaceContainer, 1)
+                                            topLeftRadius: index === 0 ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                                            topRightRadius: index === 0 ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                                            bottomLeftRadius: index === 1 ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                                            bottomRightRadius: index === 1 ? Tokens.rounding.large : Tokens.rounding.extraSmall
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: Tokens.padding.medium
+                                                anchors.rightMargin: Tokens.padding.extraSmall
+                                                spacing: Tokens.spacing.small
+
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 1
+
+                                                    StyledText {
+                                                        text: String(hashCard.modelData.label || "")
+                                                        font: Tokens.font.label.small
+                                                        color: Colours.palette.m3onSurfaceVariant
+                                                    }
+
+                                                    StyledText {
+                                                        Layout.fillWidth: true
+                                                        text: String(hashCard.modelData.val || "")
+                                                        font.family: Tokens.font.family.mono
+                                                        font.pixelSize: Tokens.font.body.small.pixelSize
+                                                        color: Colours.palette.m3onSurface
+                                                        elide: Text.ElideMiddle
+                                                    }
+                                                }
+
+                                                IconButton {
+                                                    icon: "content_copy"
+                                                    type: IconButton.Text
+                                                    isRound: true
+                                                    onClicked: AppController.copyTextToClipboard(String(hashCard.modelData.val || ""))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                StyledTextField {
+                                    id: verifyHashField
+
+                                    visible: props.hashesCalculated
+                                    Layout.fillWidth: true
+                                    implicitHeight: Tokens.dp(42)
+                                    placeholderText: Tr.empty + Tr.tr("prop_verify_hash_placeholder")
+                                }
+
+                                RowLayout {
+                                    readonly property string cleanedInput: verifyHashField.text.trim().toLowerCase()
+                                    readonly property bool hasInput: cleanedInput.length > 0 && props.hashesCalculated
+                                    readonly property bool isMatch: hasInput && (cleanedInput === props.sha256Hash.toLowerCase()
+                                        || cleanedInput === props.md5Hash.toLowerCase())
+
+                                    visible: hasInput
+                                    Layout.fillWidth: true
+                                    spacing: Tokens.spacing.extraSmall
+
+                                    MaterialIcon {
+                                        text: parent.isMatch ? "check_circle" : "cancel"
+                                        fill: 1
+                                        fontStyle: Tokens.font.icon.small
+                                        color: parent.isMatch ? Colours.palette.m3primary : Colours.palette.m3error
+                                    }
+
+                                    StyledText {
+                                        Layout.fillWidth: true
+                                        text: Tr.empty + (parent.isMatch ? Tr.tr("prop_hash_match") : Tr.tr("prop_hash_mismatch"))
+                                        font: Tokens.font.label.medium
+                                        color: parent.isMatch ? Colours.palette.m3primary : Colours.palette.m3error
                                     }
                                 }
                             }

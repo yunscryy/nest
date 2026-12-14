@@ -9,6 +9,7 @@ Item {
     id: root
 
     property real topRightReserve: 0
+    property bool showBackButton: true
     property string recordingActionId: ""
     property var definitions: []
 
@@ -115,6 +116,7 @@ Item {
             spacing: Tokens.spacing.small
 
             IconButton {
+                visible: root.showBackButton
                 implicitWidth: Tokens.dp(36)
                 implicitHeight: Tokens.dp(36)
                 padding: 0
@@ -211,7 +213,7 @@ Item {
                                 last: index === grpCol.rows.length - 1
                                 Layout.fillWidth: true
                                 implicitHeight: rowLay.implicitHeight + Tokens.padding.small * 2
-                                color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                                color: Colours.tPalette.m3surfaceContainer
 
                                 RowLayout {
                                     id: rowLay

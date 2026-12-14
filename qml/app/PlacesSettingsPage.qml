@@ -9,6 +9,7 @@ Item {
     id: root
 
     property real topRightReserve: 0
+    property bool showBackButton: true
 
     readonly property var missingPlaces: {
         const all = AppController.availableSidebarPlaces();
@@ -32,6 +33,7 @@ Item {
             spacing: Tokens.spacing.small
 
             IconButton {
+                visible: root.showBackButton
                 implicitWidth: Tokens.dp(36)
                 implicitHeight: Tokens.dp(36)
                 padding: 0
@@ -77,20 +79,50 @@ Item {
                 width: Math.min(scrollArea.width - Tokens.padding.large * 2, Tokens.dp(660))
                 spacing: Tokens.spacing.extraSmall / 2
 
-                ToggleRow {
-                    id: sidebarSettingsBtnToggle
+                SelectRow {
+                    id: sidebarModeRow
 
                     first: true
-                    last: true
-                    Layout.bottomMargin: Tokens.spacing.medium
-                    text: Tr.empty + Tr.tr("settings_show_sidebar_settings")
-                    subtext: Tr.empty + Tr.tr("settings_show_sidebar_settings_sub")
-                    onToggled: AppController.showSidebarSettingsButton = checked
+                    menuOnTop: false
+                    label: Tr.empty + Tr.tr("settings_sidebar_mode")
+                    subtext: Tr.empty + Tr.tr("settings_sidebar_mode_sub")
+                    menuItems: [
+                        MenuItem { id: sbFixedItem; value: "fixed"; text: Tr.empty + Tr.tr("sidebar_mode_fixed"); activeIcon: "dock_to_left"; icon: AppController.sidebarMode !== "auto_hide" ? "check" : "" },
+                        MenuItem { id: sbAutoHideItem; value: "auto_hide"; text: Tr.empty + Tr.tr("sidebar_mode_auto_hide"); activeIcon: "left_panel_close"; icon: AppController.sidebarMode === "auto_hide" ? "check" : "" }
+                    ]
+                    onSelected: item => {
+                        if (item && item.value !== undefined)
+                            AppController.sidebarMode = String(item.value);
+                    }
 
                     Binding {
-                        target: sidebarSettingsBtnToggle
-                        property: "checked"
-                        value: AppController.showSidebarSettingsButton
+                        target: sidebarModeRow
+                        property: "active"
+                        value: AppController.sidebarMode === "auto_hide" ? sbAutoHideItem : sbFixedItem
+                    }
+                }
+
+                SelectRow {
+                    id: btnPosRow
+
+                    last: true
+                    menuOnTop: false
+                    Layout.bottomMargin: Tokens.spacing.medium
+                    label: Tr.empty + Tr.tr("settings_btn_pos")
+                    subtext: Tr.empty + Tr.tr("settings_btn_pos_sub")
+                    menuItems: [
+                        MenuItem { id: btnPosTopItem; value: "top"; text: Tr.empty + Tr.tr("settings_btn_pos_top"); activeIcon: "vertical_align_top"; icon: AppController.sidebarSettingsPosition === "top" ? "check" : "" },
+                        MenuItem { id: btnPosBottomItem; value: "bottom"; text: Tr.empty + Tr.tr("settings_btn_pos_bottom"); activeIcon: "vertical_align_bottom"; icon: AppController.sidebarSettingsPosition !== "top" ? "check" : "" }
+                    ]
+                    onSelected: item => {
+                        if (item && item.value !== undefined)
+                            AppController.sidebarSettingsPosition = String(item.value);
+                    }
+
+                    Binding {
+                        target: btnPosRow
+                        property: "active"
+                        value: AppController.sidebarSettingsPosition === "top" ? btnPosTopItem : btnPosBottomItem
                     }
                 }
 

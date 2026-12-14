@@ -1,6 +1,7 @@
 #include "propertieshelper.hpp"
 
 #include <QtConcurrent/QtConcurrent>
+#include <qcryptographichash.h>
 #include <qdir.h>
 #include <qendian.h>
 #include <qfile.h>
@@ -705,6 +706,7 @@ PropertiesHelper::~PropertiesHelper() {
 void PropertiesHelper::cancel() {
     ++m_generation;
     ++m_metaGen;
+    ++m_hashGen;
     if (m_cancelFlag)
         m_cancelFlag->store(true);
     if (m_calculating) {
@@ -714,6 +716,13 @@ void PropertiesHelper::cancel() {
     if (m_metadataLoading) {
         m_metadataLoading = false;
         emit metadataChanged();
+    }
+    if (m_hashesLoading || m_hashesCalculated || !m_sha256Hash.isEmpty() || !m_md5Hash.isEmpty()) {
+        m_hashesLoading = false;
+        m_hashesCalculated = false;
+        m_sha256Hash.clear();
+        m_md5Hash.clear();
+        emit hashesChanged();
     }
 }
 
@@ -1034,6 +1043,71 @@ bool PropertiesHelper::setExecutable(bool exec) {
     refreshPermissionsFromStat();
     emit changed();
     return true;
+}
+
+void PropertiesHelper::calculateHashes() {
+    if (!m_singleFile || m_isDir || m_isSymlink || m_targetPath.isEmpty())
+        return;
+    if (m_hashesLoading || m_hashesCalculated)
+        return;
+
+    const quint64 gen = ++m_hashGen;
+    if (!m_cancelFlag)
+        m_cancelFlag = std::make_shared<std::atomic_bool>(false);
+    else
+        m_cancelFlag->store(false);
+    auto cancelFlag = m_cancelFlag;
+    const QString path = m_targetPath;
+
+    m_hashesLoading = true;
+    m_hashesCalculated = false;
+    m_sha256Hash.clear();
+    m_md5Hash.clear();
+    emit hashesChanged();
+
+    QThreadPool::globalInstance()->start([this, path, cancelFlag, gen]() {
+        QFile f(path);
+        QString shaHex;
+        QString md5Hex;
+        bool ok = false;
+        if (f.open(QIODevice::ReadOnly)) {
+            QCryptographicHash sha(QCryptographicHash::Sha256);
+            QCryptographicHash md5(QCryptographicHash::Md5);
+            QByteArray buf(1024 * 1024, Qt::Uninitialized);
+            ok = true;
+            while (!f.atEnd()) {
+                if (cancelFlag->load()) {
+                    ok = false;
+                    break;
+                }
+                const qint64 n = f.read(buf.data(), buf.size());
+                if (n < 0) {
+                    ok = false;
+                    break;
+                }
+                if (n == 0)
+                    break;
+                const QByteArrayView view(buf.constData(), n);
+                sha.addData(view);
+                md5.addData(view);
+            }
+            if (ok && !cancelFlag->load()) {
+                shaHex = QString::fromLatin1(sha.result().toHex());
+                md5Hex = QString::fromLatin1(md5.result().toHex());
+            } else {
+                ok = false;
+            }
+        }
+        QMetaObject::invokeMethod(this, [this, gen, ok, shaHex, md5Hex]() {
+            if (gen != m_hashGen)
+                return;
+            m_hashesLoading = false;
+            m_hashesCalculated = ok;
+            m_sha256Hash = ok ? shaHex : QString();
+            m_md5Hash = ok ? md5Hex : QString();
+            emit hashesChanged();
+        }, Qt::QueuedConnection);
+    });
 }
 
 } // namespace nest::core

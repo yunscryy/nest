@@ -133,7 +133,7 @@ int main(int argc, char* argv[]) {
         QCoreApplication coreApp(argc, argv);
         coreApp.setApplicationName(QStringLiteral("nest"));
         coreApp.setOrganizationName(QStringLiteral("nest"));
-        coreApp.setApplicationVersion(QStringLiteral("1.0.0"));
+        coreApp.setApplicationVersion(QStringLiteral("1.1.0"));
         if (isPortalDaemon) {
             nest::core::PortalService portal;
             if (!portal.start())
@@ -289,8 +289,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const bool explicitRevealOrProps = !revealPaths.isEmpty() || !propsPaths.isEmpty();
     QString mediaPath;
-    if (parsedOk && !isPicker && parser.isSet(mediaOpt)) {
+    if (parsedOk && !isPicker && !explicitRevealOrProps && parser.isSet(mediaOpt)) {
         QString p = parser.value(mediaOpt);
         if (p.startsWith(QLatin1String("file://")))
             p = QUrl(p).toLocalFile();
@@ -300,7 +301,7 @@ int main(int argc, char* argv[]) {
     }
 
     QString textPath;
-    if (parsedOk && !isPicker && parser.isSet(textOpt) && mediaPath.isEmpty()) {
+    if (parsedOk && !isPicker && !explicitRevealOrProps && parser.isSet(textOpt) && mediaPath.isEmpty()) {
         QString p = parser.value(textOpt);
         if (p.startsWith(QLatin1String("file://")))
             p = QUrl(p).toLocalFile();
@@ -311,7 +312,7 @@ int main(int argc, char* argv[]) {
 
     QString audioPath;
     bool audioStandalone = false;
-    if (parsedOk && !isPicker && parser.isSet(audioOpt) && mediaPath.isEmpty() && textPath.isEmpty()) {
+    if (parsedOk && !isPicker && !explicitRevealOrProps && parser.isSet(audioOpt) && mediaPath.isEmpty() && textPath.isEmpty()) {
         QString p = parser.value(audioOpt);
         if (p.startsWith(QLatin1String("file://")))
             p = QUrl(p).toLocalFile();
@@ -329,7 +330,7 @@ int main(int argc, char* argv[]) {
             startupTabState = stDoc.object().toVariantMap();
     }
 
-    QString pluginViewerKey = (parsedOk && !isPicker) ? parser.value(pluginViewerOpt).trimmed() : QString();
+    QString pluginViewerKey = (parsedOk && !isPicker && !explicitRevealOrProps) ? parser.value(pluginViewerOpt).trimmed() : QString();
     QString pluginFilePath;
     QString pluginPageUri = (parsedOk && !isPicker) ? parser.value(pluginPageOpt).trimmed() : QString();
     bool pluginStandalone = parsedOk && !isPicker && parser.isSet(standaloneOpt) && !pluginPageUri.isEmpty();
@@ -353,7 +354,7 @@ int main(int argc, char* argv[]) {
                 startPaths.append(QStringLiteral("recent:///"));
                 continue;
             }
-            if (nest::core::ArchiveHelper::isArchiveUri(arg)) {
+            if (!explicitRevealOrProps && nest::core::ArchiveHelper::isArchiveUri(arg)) {
                 startPaths.append(arg);
                 continue;
             }
@@ -363,6 +364,8 @@ int main(int argc, char* argv[]) {
             const QFileInfo fi(p);
             if (fi.exists()) {
                 if (isPicker) {
+                    startPaths.append(fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath());
+                } else if (explicitRevealOrProps) {
                     startPaths.append(fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath());
                 } else if (!pluginViewerKey.isEmpty() && posArgs.size() == 1 && !fi.isDir()) {
                     pluginFilePath = fi.absoluteFilePath();
@@ -399,9 +402,14 @@ int main(int argc, char* argv[]) {
                     } else if (isBuiltinText) {
                         textPath = abs;
                         openedExternalMediaFile = true;
+                    } else {
+                        // Unsupported file opened externally: open parent folder and select/highlight the file
+                        revealPaths.append(abs);
                     }
                     startPaths.append(fi.absolutePath());
                 } else {
+                    if (!fi.isDir())
+                        revealPaths.append(fi.absoluteFilePath());
                     startPaths.append(fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath());
                 }
             }
@@ -593,7 +601,7 @@ int main(int argc, char* argv[]) {
     QPixmapCache::setCacheLimit(2048);
     app.setApplicationName(QStringLiteral("nest"));
     app.setOrganizationName(QStringLiteral("nest"));
-    app.setApplicationVersion(QStringLiteral("1.0.0"));
+    app.setApplicationVersion(QStringLiteral("1.1.0"));
     app.setDesktopFileName(QStringLiteral("dev.nest.FileManager"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/dev.nest.FileManager.svg")));
     if (!customWinIcon.isEmpty()) {
@@ -634,6 +642,7 @@ int main(int argc, char* argv[]) {
     };
     loadBundledFont(QStringLiteral("MaterialSymbolsRounded.ttf"));
     loadBundledFont(QStringLiteral("MaterialSymbolsRoundedFilled.ttf"));
+    loadBundledFont(QStringLiteral("Nunito-ExtraBold.ttf"));
 
     // Initialize singletons after QGuiApplication exists (safe QFontDatabase, D-Bus & QStyleHints)
     Q_UNUSED(nest::core::I18n::instance());
@@ -731,6 +740,8 @@ int main(int argc, char* argv[]) {
                 }
             });
         } else {
+            if (!cfg->isPickerMode())
+                rootWin->resize(appCtrl->windowWidth(), appCtrl->windowHeight());
             rootWin->show();
         }
 

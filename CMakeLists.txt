@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(nest VERSION 1.0.0 LANGUAGES CXX)
+project(nest VERSION 1.1.0 LANGUAGES CXX)
 
 option(NEST_INSTALL_OFFICIAL_PLUGINS "Install official example plugins during cmake --install" OFF)
 
@@ -186,6 +186,8 @@ qt_add_qml_module(nest_core
         src/core/filemanager1service.cpp
         src/core/audiospectrum.hpp
         src/core/audiospectrum.cpp
+        src/core/radialequalizeritem.hpp
+        src/core/radialequalizeritem.cpp
         src/core/windowlaunchconfig.hpp
         src/core/windowlaunchconfig.cpp
         src/core/pluginprocess.hpp
@@ -350,6 +352,7 @@ set(NEST_APP_QMLS
     qml/app/SettingsPage.qml
     qml/app/IconThemeSettingsPage.qml
     qml/app/PlacesSettingsPage.qml
+    qml/app/ListColumnsSettingsPage.qml
     qml/app/ShortcutsSettingsPage.qml
     qml/app/PluginsSettingsPage.qml
     qml/app/PluginSettingsHost.qml
@@ -358,6 +361,7 @@ set(NEST_APP_QMLS
     qml/app/ConflictDialog.qml
     qml/app/CompressDialog.qml
     qml/app/FormatDriveDialog.qml
+    qml/app/WriteImageDialog.qml
     qml/app/PropertiesDialog.qml
     qml/app/OpenWithDialog.qml
 )
@@ -441,6 +445,7 @@ install(FILES data/icons/dev.nest.FileManager.svg DESTINATION ${CMAKE_INSTALL_DA
 install(FILES
     data/fonts/MaterialSymbolsRounded.ttf
     data/fonts/MaterialSymbolsRoundedFilled.ttf
+    data/fonts/Nunito-ExtraBold.ttf
     DESTINATION ${CMAKE_INSTALL_DATADIR}/nest/fonts)
 install(DIRECTORY data/icon-theme/Nest DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
 install(FILES data/nest.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)

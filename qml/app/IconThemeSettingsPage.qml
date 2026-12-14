@@ -9,6 +9,7 @@ Item {
     id: root
 
     property real topRightReserve: 0
+    property bool showBackButton: true
     property bool previewDark: !Colours.light
 
     signal backRequested()
@@ -69,6 +70,7 @@ Item {
             spacing: Tokens.spacing.small
 
             IconButton {
+                visible: root.showBackButton
                 implicitWidth: Tokens.dp(36)
                 implicitHeight: Tokens.dp(36)
                 padding: 0
@@ -215,7 +217,7 @@ Item {
                             last: index === 2
                             Layout.fillWidth: true
                             implicitHeight: scopeRow.implicitHeight + Tokens.padding.small * 2
-                            color: selected ? Colours.palette.m3secondaryContainer : Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                            color: selected ? Colours.palette.m3secondaryContainer : Colours.tPalette.m3surfaceContainer
 
                             StateLayer {
                                 onClicked: AppController.applyNestIconThemeScope(scopeCard.modelData.scope)

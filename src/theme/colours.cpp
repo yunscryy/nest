@@ -8,6 +8,7 @@
 #include <qdbuspendingcall.h>
 #include <qdbuspendingreply.h>
 #include <qcryptographichash.h>
+#include <qdatetime.h>
 #include <qdir.h>
 #include <qfile.h>
 #include <qfileinfo.h>
@@ -208,10 +209,13 @@ Colours::Colours(QObject* parent)
         if (!m_wallWatcher.future().isResultReadyAt(0))
             return;
         const qreal lum = m_wallWatcher.result();
-        if (lum >= 0.0 && !qFuzzyCompare(m_wallLuminance + 1.0, lum + 1.0)) {
-            m_wallLuminance = lum;
-            emit wallLuminanceChanged();
-            syncTPalette();
+        if (lum >= 0.0) {
+            m_computedWallLuminance = lum;
+            if (!qFuzzyCompare(m_wallLuminance + 1.0, lum + 1.0)) {
+                m_wallLuminance = lum;
+                emit wallLuminanceChanged();
+                syncTPalette();
+            }
         }
     });
 
@@ -260,6 +264,9 @@ void Colours::setupWatchers() {
         m_watcher.addPath(m_caelestiaSchemeFile);
     if (QFileInfo::exists(m_caelestiaWallDir))
         m_watcher.addPath(m_caelestiaWallDir);
+    const QString wallPathFile = m_caelestiaWallDir + QStringLiteral("/path.txt");
+    if (QFileInfo::exists(wallPathFile))
+        m_watcher.addPath(wallPathFile);
     const QString wallThumb = m_caelestiaWallDir + QStringLiteral("/thumbnail.jpg");
     if (QFileInfo::exists(wallThumb))
         m_watcher.addPath(wallThumb);
@@ -318,21 +325,80 @@ void Colours::onPortalSettingChanged(const QString& ns, const QString& key, cons
 }
 
 void Colours::scheduleWallpaperAnalysis() {
+    auto isStaticImagePath = [](const QString& p) {
+        const QString low = p.toLower();
+        return low.endsWith(QLatin1String(".png")) || low.endsWith(QLatin1String(".jpg")) ||
+               low.endsWith(QLatin1String(".jpeg")) || low.endsWith(QLatin1String(".webp")) ||
+               low.endsWith(QLatin1String(".bmp")) || low.endsWith(QLatin1String(".avif")) ||
+               low.endsWith(QLatin1String(".gif"));
+    };
+
     QString wallPath;
-    const QString thumb = m_caelestiaWallDir + QStringLiteral("/thumbnail.jpg");
-    const QString current = m_caelestiaWallDir + QStringLiteral("/current");
-    if (QFileInfo::exists(thumb)) {
-        wallPath = thumb;
-    } else if (QFileInfo::exists(current)) {
-        const QString target = QFileInfo(current).canonicalFilePath();
-        const QString low = target.toLower();
-        if (low.endsWith(QLatin1String(".png")) || low.endsWith(QLatin1String(".jpg")) ||
-            low.endsWith(QLatin1String(".jpeg")) || low.endsWith(QLatin1String(".webp"))) {
-            wallPath = target;
+    bool explicitlyNonImage = false;
+    QString nonImageKey;
+
+    const QString pathTxt = m_caelestiaWallDir + QStringLiteral("/path.txt");
+    QFile pathFile(pathTxt);
+    if (pathFile.exists() && pathFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QString rawPath = QString::fromUtf8(pathFile.readAll()).trimmed();
+        if (!rawPath.isEmpty()) {
+            if (isStaticImagePath(rawPath) && QFileInfo::exists(rawPath)) {
+                wallPath = rawPath;
+            } else {
+                // Live wallpapers (e.g. .mp4/.webm/.mkv/.mov) make Caelestia's ImageAnalyser stay at luminance 0.0.
+                // Do NOT fall back to thumbnail.jpg here, otherwise layer/bezel colours diverge from Caelestia.
+                explicitlyNonImage = true;
+                nonImageKey = QStringLiteral("nonimage:") + rawPath;
+            }
         }
     }
-    if (wallPath.isEmpty() || wallPath == m_lastWallPath)
+
+    if (!explicitlyNonImage && wallPath.isEmpty()) {
+        const QString current = m_caelestiaWallDir + QStringLiteral("/current");
+        const QString thumb = m_caelestiaWallDir + QStringLiteral("/thumbnail.jpg");
+        if (QFileInfo::exists(current)) {
+            const QString target = QFileInfo(current).canonicalFilePath();
+            if (isStaticImagePath(target)) {
+                wallPath = target;
+            } else if (!target.isEmpty()) {
+                explicitlyNonImage = true;
+                nonImageKey = QStringLiteral("nonimage:") + target;
+            }
+        } else if (QFileInfo::exists(thumb)) {
+            wallPath = thumb;
+        }
+    }
+
+    if (explicitlyNonImage) {
+        m_lastWallKey = nonImageKey;
+        m_computedWallLuminance = 0.0;
+        if (!qFuzzyCompare(m_wallLuminance + 1.0, 1.0)) {
+            m_wallLuminance = 0.0;
+            emit wallLuminanceChanged();
+            syncTPalette();
+        }
         return;
+    }
+
+    if (wallPath.isEmpty())
+        return;
+
+    const QFileInfo wallInfo(wallPath);
+    QString canonical = wallInfo.canonicalFilePath();
+    if (canonical.isEmpty())
+        canonical = wallPath;
+    const QString wallKey = canonical + QLatin1Char('|') +
+        QString::number(wallInfo.lastModified().toMSecsSinceEpoch()) + QLatin1Char('|') +
+        QString::number(wallInfo.size());
+    if (wallKey == m_lastWallKey) {
+        if (m_computedWallLuminance >= 0.0 && !qFuzzyCompare(m_wallLuminance + 1.0, m_computedWallLuminance + 1.0)) {
+            m_wallLuminance = m_computedWallLuminance;
+            emit wallLuminanceChanged();
+            syncTPalette();
+        }
+        return;
+    }
+    m_lastWallKey = wallKey;
     m_lastWallPath = wallPath;
     if (m_wallWatcher.isRunning())
         return;
@@ -650,7 +716,7 @@ void Colours::reloadTheme() {
             scheduleWallpaperAnalysis();
     }
 
-    syncTPalette();
+    syncTPaletteImpl(false);
     m_palette->notifyAllChanged();
 
     if (m_light != prevLight)
@@ -660,7 +726,8 @@ void Colours::reloadTheme() {
 
 void Colours::applyGeneratedM3Palette(const QColor& seedAccent, bool light, const QString& variant, bool hardFlavour) {
     m_light = light;
-    m_wallLuminance = light ? 0.72 : 0.16;
+    const qreal fallbackLum = 0.0;
+    m_wallLuminance = (m_computedWallLuminance >= 0.0) ? m_computedWallLuminance : fallbackLum;
 
     const M3SchemeColors generated = generateM3Scheme(seedAccent, !light, variant, hardFlavour);
     writeRoleMapToPalette(m_palette, generated.roles);
@@ -668,7 +735,8 @@ void Colours::applyGeneratedM3Palette(const QColor& seedAccent, bool light, cons
 
 void Colours::applyCustomPalette(const CustomPaletteDef& def, bool light, const QColor& seedAccent) {
     m_light = light;
-    m_wallLuminance = light ? 0.72 : 0.16;
+    const qreal fallbackLum = 0.0;
+    m_wallLuminance = (m_computedWallLuminance >= 0.0) ? m_computedWallLuminance : fallbackLum;
 
     const QHash<QString, QColor>& srcRoles = light
         ? (def.lightRoles.isEmpty() ? def.darkRoles : def.lightRoles)
@@ -810,6 +878,10 @@ bool Colours::tryLoadCaelestiaScheme(QColor* outPrimarySeed, QString* outMode,
 }
 
 void Colours::syncTPalette() {
+    syncTPaletteImpl(true);
+}
+
+void Colours::syncTPaletteImpl(bool notifyBase) {
     const QMetaObject* meta = m_palette->metaObject();
     for (int i = meta->propertyOffset(); i < meta->propertyCount(); ++i) {
         const QMetaProperty prop = meta->property(i);
@@ -821,6 +893,8 @@ void Colours::syncTPalette() {
         prop.write(m_tPalette, layered);
     }
     m_tPalette->notifyAllChanged();
+    if (notifyBase)
+        m_palette->notifyAllChanged();
 }
 
 qreal Colours::getLuminance(const QColor& c) {

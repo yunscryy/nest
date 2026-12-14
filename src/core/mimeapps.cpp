@@ -5,9 +5,13 @@
 #include <qdiriterator.h>
 #include <qfile.h>
 #include <qfileinfo.h>
+#include <qjsondocument.h>
+#include <qjsonobject.h>
 #include <qmimedatabase.h>
 #include <qprocess.h>
+#include <qregularexpression.h>
 #include <qset.h>
+#include <qsettings.h>
 #include <qstandardpaths.h>
 #include <qurl.h>
 
@@ -216,16 +220,224 @@ LinuxExecKind classifyLinuxExecutable(const QFileInfo& fi, const QString& mime) 
     return LinuxExecKind::None;
 }
 
+QString resolveTerminalCandidate(const QString& rawCandidate) {
+    const QString trimmed = rawCandidate.trimmed();
+    if (trimmed.isEmpty())
+        return {};
+    const QStringList tokens = splitCommandLine(trimmed);
+    const QString first = tokens.isEmpty() ? trimmed : tokens.first();
+    if (first.isEmpty())
+        return {};
+    if (first.endsWith(QLatin1String(".desktop"), Qt::CaseInsensitive)) {
+        const QStringList appDirs = QStandardPaths::standardLocations(QStandardPaths::ApplicationsLocation);
+        for (const QString& dir : appDirs) {
+            const QString dp = dir + QLatin1Char('/') + first;
+            if (!QFileInfo::exists(dp))
+                continue;
+            const DesktopApp app = parseDesktopFile(dp, first);
+            const QStringList execTokens = splitCommandLine(app.exec);
+            if (!execTokens.isEmpty()) {
+                const QString resolved = resolveTerminalCandidate(execTokens.first());
+                if (!resolved.isEmpty())
+                    return resolved;
+            }
+        }
+        return {};
+    }
+    const QFileInfo fi(first);
+    if (fi.isAbsolute())
+        return (fi.exists() && fi.isExecutable()) ? fi.absoluteFilePath() : QString();
+    return QStandardPaths::findExecutable(first);
+}
+
+QString detectHyprCaelestiaTerminal() {
+    QString cfgHome = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (cfgHome.isEmpty())
+        cfgHome = QDir::homePath() + QStringLiteral("/.config");
+
+    const QString varsLua = cfgHome + QStringLiteral("/hypr/variables.lua");
+    if (QFileInfo::exists(varsLua)) {
+        QFile f(varsLua);
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QString content = QString::fromUtf8(f.read(65536));
+            static const QRegularExpression reLua(QStringLiteral(R"((?:^|[\s,{])terminal\s*=\s*["']([^"']+)["'])"));
+            const QRegularExpressionMatch m = reLua.match(content);
+            if (m.hasMatch()) {
+                const QString exe = resolveTerminalCandidate(m.captured(1));
+                if (!exe.isEmpty())
+                    return exe;
+            }
+        }
+    }
+
+    QStringList hyprFiles;
+    hyprFiles.append(cfgHome + QStringLiteral("/hypr/hyprland.conf"));
+    for (const QString& sub : { QStringLiteral("/hypr/hyprland"), QStringLiteral("/hypr/config") }) {
+        const QDir d(cfgHome + sub);
+        if (d.exists()) {
+            const QStringList entries = d.entryList({ QStringLiteral("*.conf") }, QDir::Files, QDir::Name);
+            for (const QString& name : entries)
+                hyprFiles.append(d.filePath(name));
+        }
+    }
+    static const QRegularExpression reHyprTerm(QStringLiteral(R"(^\s*\$terminal\s*=\s*(.+)$)"));
+    for (const QString& hf : std::as_const(hyprFiles)) {
+        QFile f(hf);
+        if (!f.exists() || !f.open(QIODevice::ReadOnly | QIODevice::Text))
+            continue;
+        while (!f.atEnd()) {
+            const QString line = QString::fromUtf8(f.readLine()).trimmed();
+            if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                continue;
+            const QRegularExpressionMatch m = reHyprTerm.match(line);
+            if (m.hasMatch()) {
+                QString val = m.captured(1).section(QLatin1Char('#'), 0, 0).trimmed();
+                if ((val.startsWith(QLatin1Char('"')) && val.endsWith(QLatin1Char('"'))) ||
+                    (val.startsWith(QLatin1Char('\'')) && val.endsWith(QLatin1Char('\'')))) {
+                    val = val.mid(1, val.size() - 2);
+                }
+                const QString exe = resolveTerminalCandidate(val);
+                if (!exe.isEmpty())
+                    return exe;
+            }
+        }
+    }
+
+    const QString caelestiaShell = cfgHome + QStringLiteral("/caelestia/shell.json");
+    if (QFileInfo::exists(caelestiaShell)) {
+        QFile f(caelestiaShell);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            if (doc.isObject()) {
+                const QJsonObject root = doc.object();
+                const QStringList candidates = {
+                    root.value(QStringLiteral("apps")).toObject().value(QStringLiteral("terminal")).toString(),
+                    root.value(QStringLiteral("general")).toObject().value(QStringLiteral("apps")).toObject().value(QStringLiteral("terminal")).toString(),
+                    root.value(QStringLiteral("terminal")).toString(),
+                };
+                for (const QString& c : candidates) {
+                    const QString exe = resolveTerminalCandidate(c);
+                    if (!exe.isEmpty())
+                        return exe;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+QString detectXdgTerminalsList() {
+    QString cfgHome = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (cfgHome.isEmpty())
+        cfgHome = QDir::homePath() + QStringLiteral("/.config");
+
+    const QStringList desktops = qEnvironmentVariable("XDG_CURRENT_DESKTOP")
+        .split(QLatin1Char(':'), Qt::SkipEmptyParts);
+
+    QStringList listPaths;
+    for (const QString& de : desktops) {
+        const QString lowDe = de.trimmed().toLower();
+        if (!lowDe.isEmpty())
+            listPaths.append(cfgHome + QLatin1Char('/') + lowDe + QStringLiteral("-xdg-terminals.list"));
+    }
+    listPaths.append(cfgHome + QStringLiteral("/xdg-terminals.list"));
+    for (const QString& de : desktops) {
+        const QString lowDe = de.trimmed().toLower();
+        if (!lowDe.isEmpty())
+            listPaths.append(QStringLiteral("/etc/xdg/") + lowDe + QStringLiteral("-xdg-terminals.list"));
+    }
+    listPaths.append(QStringLiteral("/etc/xdg/xdg-terminals.list"));
+    listPaths.append(QStringLiteral("/usr/share/xdg-terminals/xdg-terminals.list"));
+
+    for (const QString& lp : std::as_const(listPaths)) {
+        QFile f(lp);
+        if (!f.exists() || !f.open(QIODevice::ReadOnly | QIODevice::Text))
+            continue;
+        while (!f.atEnd()) {
+            const QString line = QString::fromUtf8(f.readLine()).trimmed();
+            if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                continue;
+            const QString exe = resolveTerminalCandidate(line);
+            if (!exe.isEmpty())
+                return exe;
+        }
+    }
+    return {};
+}
+
 QString findPreferredTerminal() {
-    QStringList candidates;
-    const QString envTerm = qEnvironmentVariable("TERMINAL").trimmed();
+    // 1. xdg-terminal-exec
+    const QString xte = QStandardPaths::findExecutable(QStringLiteral("xdg-terminal-exec"));
+    if (!xte.isEmpty())
+        return xte;
+
+    // 2. $TERMINAL
+    const QString envTerm = resolveTerminalCandidate(qEnvironmentVariable("TERMINAL"));
     if (!envTerm.isEmpty())
-        candidates.append(envTerm);
-    candidates << QStringLiteral("kitty") << QStringLiteral("foot") << QStringLiteral("alacritty")
-               << QStringLiteral("wezterm") << QStringLiteral("ghostty") << QStringLiteral("konsole")
-               << QStringLiteral("gnome-terminal") << QStringLiteral("kgx") << QStringLiteral("xfce4-terminal")
-               << QStringLiteral("xterm");
-    for (const QString& term : candidates) {
+        return envTerm;
+
+    // 3. Caelestia / Hyprland configs
+    const QString hyprTerm = detectHyprCaelestiaTerminal();
+    if (!hyprTerm.isEmpty())
+        return hyprTerm;
+
+    // 4. xdg-terminals.list
+    const QString xdgListTerm = detectXdgTerminalsList();
+    if (!xdgListTerm.isEmpty())
+        return xdgListTerm;
+
+    // 5. KDE kdeglobals
+    QString cfgHome = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (cfgHome.isEmpty())
+        cfgHome = QDir::homePath() + QStringLiteral("/.config");
+    const QString kdeGlobals = cfgHome + QStringLiteral("/kdeglobals");
+    if (QFileInfo::exists(kdeGlobals)) {
+        QSettings kde(kdeGlobals, QSettings::IniFormat);
+        const QString kdeTerm = resolveTerminalCandidate(kde.value(QStringLiteral("General/TerminalApplication")).toString());
+        if (!kdeTerm.isEmpty())
+            return kdeTerm;
+    }
+
+    // 6. GNOME gsettings
+    const QString gsettings = QStandardPaths::findExecutable(QStringLiteral("gsettings"));
+    if (!gsettings.isEmpty()) {
+        QProcess proc;
+        proc.start(gsettings, { QStringLiteral("get"), QStringLiteral("org.gnome.desktop.default-applications.terminal"),
+                                QStringLiteral("exec") });
+        if (proc.waitForFinished(400) && proc.exitCode() == 0) {
+            QString val = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+            if ((val.startsWith(QLatin1Char('\'')) && val.endsWith(QLatin1Char('\''))) ||
+                (val.startsWith(QLatin1Char('"')) && val.endsWith(QLatin1Char('"')))) {
+                val = val.mid(1, val.size() - 2);
+            }
+            const QString gTerm = resolveTerminalCandidate(val);
+            if (!gTerm.isEmpty())
+                return gTerm;
+        }
+    }
+
+    // 7. Generic fallback list without hardcoding kitty first
+    static const QStringList kFallbacks = {
+        QStringLiteral("foot"),
+        QStringLiteral("alacritty"),
+        QStringLiteral("ghostty"),
+        QStringLiteral("wezterm"),
+        QStringLiteral("konsole"),
+        QStringLiteral("gnome-terminal"),
+        QStringLiteral("kgx"),
+        QStringLiteral("ptyxis"),
+        QStringLiteral("xfce4-terminal"),
+        QStringLiteral("kitty"),
+        QStringLiteral("mate-terminal"),
+        QStringLiteral("lxterminal"),
+        QStringLiteral("qterminal"),
+        QStringLiteral("tilix"),
+        QStringLiteral("terminator"),
+        QStringLiteral("urxvt"),
+        QStringLiteral("st"),
+        QStringLiteral("xterm"),
+    };
+    for (const QString& term : kFallbacks) {
         const QString exe = QStandardPaths::findExecutable(term);
         if (!exe.isEmpty())
             return exe;
@@ -238,7 +450,9 @@ bool launchCommandInTerminal(const QString& termExe, const QStringList& cmd, con
         return false;
     QStringList tArgs;
     const QString base = QFileInfo(termExe).baseName().toLower();
-    if (base == QLatin1String("wezterm")) {
+    if (base == QLatin1String("xdg-terminal-exec")) {
+        tArgs << QStringLiteral("--dir=") + workDir << QStringLiteral("--");
+    } else if (base == QLatin1String("wezterm")) {
         tArgs << QStringLiteral("start") << QStringLiteral("--cwd") << workDir << QStringLiteral("--");
     } else if (base == QLatin1String("gnome-terminal") || base == QLatin1String("mate-terminal")) {
         tArgs << QStringLiteral("--working-directory=") + workDir << QStringLiteral("--");
@@ -712,42 +926,37 @@ bool MimeApps::openWith(const QString& desktopId, const QStringList& paths) {
 
 bool MimeApps::openTerminal(const QString& dirPath) {
     const QString workDir = QFileInfo(dirPath).isDir() ? dirPath : QDir::homePath();
-
-    QStringList candidates;
-    const QString envTerm = qEnvironmentVariable("TERMINAL").trimmed();
-    if (!envTerm.isEmpty())
-        candidates.append(envTerm);
-
-    candidates << QStringLiteral("kitty") << QStringLiteral("foot") << QStringLiteral("alacritty")
-               << QStringLiteral("wezterm") << QStringLiteral("ghostty") << QStringLiteral("ptyxis")
-               << QStringLiteral("konsole") << QStringLiteral("gnome-terminal") << QStringLiteral("kgx")
-               << QStringLiteral("xfce4-terminal") << QStringLiteral("mate-terminal")
-               << QStringLiteral("lxterminal") << QStringLiteral("qterminal")
-               << QStringLiteral("tilix") << QStringLiteral("terminator")
-               << QStringLiteral("urxvt") << QStringLiteral("st") << QStringLiteral("xterm");
-
-    for (const QString& term : candidates) {
-        const QString exe = QStandardPaths::findExecutable(term);
-        if (exe.isEmpty())
-            continue;
-        QStringList args;
-        if (term == QLatin1String("wezterm"))
-            args << QStringLiteral("start") << QStringLiteral("--cwd") << workDir;
-        else if (term == QLatin1String("kitty"))
-            args << QStringLiteral("--directory") << workDir;
-        else if (term == QLatin1String("qterminal") || term == QLatin1String("tilix"))
-            args << QStringLiteral("-w") << workDir;
-        else if (term == QLatin1String("lxterminal"))
-            args << (QStringLiteral("--working-directory=") + workDir);
-        else if (term == QLatin1String("konsole") || term == QLatin1String("alacritty") ||
-                 term == QLatin1String("ptyxis") || term == QLatin1String("gnome-terminal") ||
-                 term == QLatin1String("xfce4-terminal") || term == QLatin1String("mate-terminal") ||
-                 term == QLatin1String("terminator"))
-            args << QStringLiteral("--working-directory") << workDir;
-
-        if (QProcess::startDetached(exe, args, workDir))
-            return true;
+    const QString exe = findPreferredTerminal();
+    if (exe.isEmpty()) {
+        emit errorMessage(QStringLiteral("No terminal emulator found on PATH"));
+        return false;
     }
+
+    const QString base = QFileInfo(exe).baseName().toLower();
+    QStringList args;
+    if (base == QLatin1String("xdg-terminal-exec"))
+        args << (QStringLiteral("--dir=") + workDir);
+    else if (base == QLatin1String("wezterm"))
+        args << QStringLiteral("start") << QStringLiteral("--cwd") << workDir;
+    else if (base == QLatin1String("kitty"))
+        args << QStringLiteral("--directory") << workDir;
+    else if (base == QLatin1String("qterminal") || base == QLatin1String("tilix"))
+        args << QStringLiteral("-w") << workDir;
+    else if (base == QLatin1String("lxterminal") || base == QLatin1String("foot") ||
+             base == QLatin1String("ghostty"))
+        args << (QStringLiteral("--working-directory=") + workDir);
+    else if (base == QLatin1String("konsole"))
+        args << QStringLiteral("--workdir") << workDir;
+    else if (base == QLatin1String("alacritty") || base == QLatin1String("ptyxis") ||
+             base == QLatin1String("gnome-terminal") || base == QLatin1String("xfce4-terminal") ||
+             base == QLatin1String("mate-terminal") || base == QLatin1String("terminator"))
+        args << QStringLiteral("--working-directory") << workDir;
+
+    if (QProcess::startDetached(exe, args, workDir))
+        return true;
+
+    if (!args.isEmpty() && QProcess::startDetached(exe, {}, workDir))
+        return true;
 
     emit errorMessage(QStringLiteral("No terminal emulator found on PATH"));
     return false;

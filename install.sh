@@ -12,7 +12,7 @@ ACTION="install"
 
 usage() {
     cat <<'EOF'
-nest v1.0.0 installer
+nest v1.1.0 installer
 
 Usage:
   ./install.sh [options]
@@ -336,7 +336,7 @@ fi
 refresh_desktop_caches
 
 echo ""
-echo "nest v1.0.0 installed successfully to ${PREFIX}/bin/nest"
+echo "nest v1.1.0 installed successfully to ${PREFIX}/bin/nest"
 if [[ ":${PATH}:" != *":${PREFIX}/bin:"* ]]; then
     echo "Note: add ${PREFIX}/bin to your PATH to launch 'nest' directly from any shell."
 fi

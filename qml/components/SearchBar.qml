@@ -6,10 +6,13 @@ TextFieldBase {
 
     readonly property alias bg: bg
     readonly property alias searchIcon: searchIcon
+    readonly property alias clearIcon: clearIcon
 
-    implicitHeight: 38
+    property bool autoHeight: false
+
+    implicitHeight: autoHeight ? (contentHeight + topPadding + bottomPadding) : 38
     leftPadding: searchIcon.implicitWidth + searchIcon.anchors.leftMargin + Tokens.spacing.small
-    rightPadding: Tokens.padding.medium
+    rightPadding: autoHeight ? (clearIcon.width + clearIcon.anchors.rightMargin + Tokens.spacing.medium) : Tokens.padding.medium
     topPadding: 0
     bottomPadding: 0
     verticalAlignment: TextInput.AlignVCenter
@@ -23,7 +26,7 @@ TextFieldBase {
         id: bg
 
         anchors.fill: parent
-        color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+        color: Colours.tPalette.m3surfaceContainer
         radius: Tokens.rounding.full
         border.width: 0
 
@@ -69,7 +72,31 @@ TextFieldBase {
 
         text: "search"
         color: Colours.palette.m3onSurfaceVariant
-        fontStyle: Tokens.font.icon.size(18).build()
+        fontStyle: Tokens.font.icon.size(18 * Tokens.uiScale).build()
+    }
+
+    IconButton {
+        id: clearIcon
+
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.rightMargin: Tokens.padding.medium
+
+        icon: "clear"
+        type: IconButton.Text
+        radius: Tokens.rounding.full
+        radiusMorph: false
+        enabled: root.text.length > 0
+        stateLayer.hoverEnabled: enabled
+        onClicked: root.clear()
+
+        opacity: root.text.length > 0 ? 1 : 0
+
+        Behavior on opacity {
+            Anim {
+                type: Anim.DefaultEffects
+            }
+        }
     }
 
     TapHandler {

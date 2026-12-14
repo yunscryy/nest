@@ -17,6 +17,7 @@
 #include <qxmlstream.h>
 
 #include <algorithm>
+#include <dirent.h>
 
 #include "appcontroller.hpp"
 #include "archivehelper.hpp"
@@ -28,6 +29,32 @@
 namespace nest::core {
 
 namespace {
+
+uint8_t probeDirChildren(const QString& path) {
+    if (path == QLatin1String("/proc") || path.startsWith(QLatin1String("/proc/")) ||
+        path == QLatin1String("/sys") || path.startsWith(QLatin1String("/sys/")) ||
+        path == QLatin1String("/dev") || path.startsWith(QLatin1String("/dev/"))) {
+        return 0x01;
+    }
+    const QByteArray encoded = QFile::encodeName(path);
+    DIR* dir = ::opendir(encoded.constData());
+    if (!dir)
+        return 0;
+    uint8_t flags = 0;
+    while (const struct dirent* ent = ::readdir(dir)) {
+        const char* dname = ent->d_name;
+        if (dname[0] == '.') {
+            if (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0'))
+                continue;
+            flags |= 0x02;
+        } else {
+            flags |= 0x01;
+            break;
+        }
+    }
+    ::closedir(dir);
+    return flags;
+}
 
 bool isVisualMediaEntry(const QString& mime, const QString& suffix) {
     if (mime.startsWith(QLatin1String("image/")) || mime.startsWith(QLatin1String("video/")))
@@ -124,17 +151,24 @@ FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb, bool isTr
             e.iconName = QStringLiteral("inode-directory");
         }
         e.isThumbnailable = false;
+        e.childFlags = isTrashEntry ? 0 : probeDirChildren(fi.filePath());
     } else {
         static const QSet<QString> kDownloadPartExts = {
             QStringLiteral("part"), QStringLiteral("crdownload"), QStringLiteral("tmp"),
             QStringLiteral("download"), QStringLiteral("aria2"),
         };
-        const QString lowSuffix = e.suffix.toLower();
+        const QFileInfo mimeFi = (e.isSymlink && !e.symlinkTarget.isEmpty() && QFileInfo::exists(e.symlinkTarget))
+            ? QFileInfo(e.symlinkTarget)
+            : fi;
+        const QString targetSuffix = mimeFi.suffix();
+        const QString lowSuffix = (e.suffix.isEmpty() ? targetSuffix : e.suffix).toLower();
         QMimeType mt;
-        if (!lowSuffix.isEmpty())
+        if (!e.suffix.isEmpty())
             mt = mimeDb.mimeTypeForFile(e.name, QMimeDatabase::MatchExtension);
-        if ((!mt.isValid() || mt.isDefault()) && !kDownloadPartExts.contains(lowSuffix) && !e.isSymlink)
-            mt = mimeDb.mimeTypeForFile(fi, QMimeDatabase::MatchDefault);
+        if ((!mt.isValid() || mt.isDefault()) && !targetSuffix.isEmpty())
+            mt = mimeDb.mimeTypeForFile(mimeFi.fileName(), QMimeDatabase::MatchExtension);
+        if ((!mt.isValid() || mt.isDefault()) && !kDownloadPartExts.contains(lowSuffix))
+            mt = mimeDb.mimeTypeForFile(mimeFi, QMimeDatabase::MatchDefault);
         if (!mt.isValid())
             mt = mimeDb.mimeTypeForName(QStringLiteral("application/octet-stream"));
         e.mimeType = mt.name();
@@ -144,7 +178,7 @@ FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb, bool isTr
             e.iconName = mt.genericIconName();
         if (e.iconName.isEmpty())
             e.iconName = QStringLiteral("application-x-generic");
-        e.isThumbnailable = !isTrashEntry && isMimeThumbnailable(e.mimeType, e.suffix);
+        e.isThumbnailable = !isTrashEntry && isMimeThumbnailable(e.mimeType, lowSuffix);
     }
     return e;
 }
@@ -358,7 +392,8 @@ bool fileEntriesEqual(const FileEntry& a, const FileEntry& b) {
         && a.isExecutable == b.isExecutable && a.isEncrypted == b.isEncrypted
         && a.mimeType == b.mimeType && a.mimeDescription == b.mimeDescription
         && a.iconName == b.iconName && a.isThumbnailable == b.isThumbnailable
-        && a.originalPath == b.originalPath && a.trashName == b.trashName;
+        && a.originalPath == b.originalPath && a.trashName == b.trashName
+        && a.treeDepth == b.treeDepth;
 }
 
 } // namespace
@@ -473,6 +508,39 @@ QVariant FileModel::data(const QModelIndex& index, int role) const {
         return e.trashName;
     case IsEncryptedRole:
         return e.isEncrypted;
+    case TreeDepthRole:
+        return e.treeDepth;
+    case IsExpandedRole:
+        return e.isDir && m_expandedPaths.contains(e.path);
+    case HasChildrenRole:
+        return e.isDir && !isTrash() && !isRecent() && !isArchive() &&
+               (m_expandedPaths.contains(e.path) ||
+                (m_showHidden ? (e.childFlags != 0) : ((e.childFlags & 0x01) != 0)));
+    case GroupFirstRole: {
+        const int row = index.row();
+        if (row <= 0)
+            return true;
+        if (!m_treeEnabled || isTrash() || isArchive())
+            return false;
+        const FileEntry& prev = m_visible.at(row - 1);
+        const bool prevExpanded = prev.isDir && m_expandedPaths.contains(prev.path);
+        if (prevExpanded)
+            return true;
+        return e.treeDepth != prev.treeDepth;
+    }
+    case GroupLastRole: {
+        const int row = index.row();
+        const int last = static_cast<int>(m_visible.size()) - 1;
+        if (row >= last)
+            return true;
+        if (!m_treeEnabled || isTrash() || isArchive())
+            return false;
+        const bool curExpanded = e.isDir && m_expandedPaths.contains(e.path);
+        if (curExpanded)
+            return true;
+        const FileEntry& next = m_visible.at(row + 1);
+        return e.treeDepth != next.treeDepth;
+    }
     default:
         return {};
     }
@@ -503,6 +571,11 @@ QHash<int, QByteArray> FileModel::roleNames() const {
         { OriginalPathRole, "originalPath" },
         { TrashNameRole, "trashName" },
         { IsEncryptedRole, "isEncrypted" },
+        { TreeDepthRole, "treeDepth" },
+        { IsExpandedRole, "isExpanded" },
+        { HasChildrenRole, "hasChildren" },
+        { GroupFirstRole, "isGroupFirst" },
+        { GroupLastRole, "isGroupLast" },
     };
 }
 
@@ -571,6 +644,11 @@ void FileModel::setPath(const QString& path) {
     m_anchorIndex = -1;
     m_trashTotalSize = 0;
     m_dirSizeCache.clear();
+    m_dirItemCountCache.clear();
+    m_expandedPaths.clear();
+    m_treeChildren.clear();
+    m_treeLoadingPaths.clear();
+    ++m_treeGen;
     if (m_dirSizeCancel)
         m_dirSizeCancel->store(true);
     ++m_dirSizeGen;
@@ -613,8 +691,13 @@ void FileModel::setShowHidden(bool showHidden) {
     if (m_showHidden == showHidden)
         return;
     m_showHidden = showHidden;
+    m_dirItemCountCache.clear();
     emit showHiddenChanged();
     applyFilterAndSort();
+    if (!m_visible.isEmpty()) {
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_visible.size()) - 1, 0), { HasChildrenRole });
+    }
+    scheduleDirSizesIfNeeded();
 }
 
 void FileModel::setFoldersFirst(bool foldersFirst) {
@@ -669,6 +752,11 @@ void FileModel::setRecursiveSearch(bool recursive) {
 void FileModel::refresh() {
     m_incrementalReload = m_hasLoadedOnce && !m_visible.isEmpty();
     startLoad();
+    if (m_treeEnabled && !m_expandedPaths.isEmpty()) {
+        const QStringList exp = m_expandedPaths.values();
+        for (const QString& p : exp)
+            loadTreeChildren(p);
+    }
 }
 
 void FileModel::updateWatcher() {
@@ -713,6 +801,11 @@ void FileModel::startLoad(bool clearImmediately) {
         m_incrementalReload = false;
         m_reloadPending = false;
         m_dirSizeCache.clear();
+        m_dirItemCountCache.clear();
+        m_expandedPaths.clear();
+        m_treeChildren.clear();
+        m_treeLoadingPaths.clear();
+        ++m_treeGen;
         if (m_dirSizeCancel)
             m_dirSizeCancel->store(true);
         ++m_dirSizeGen;
@@ -891,22 +984,8 @@ void FileModel::startLoad(bool clearImmediately) {
     });
 }
 
-void FileModel::applyFilterAndSort(bool allowIncremental) {
+QList<FileEntry> FileModel::buildFilteredSortedLevel(const QList<FileEntry>& src, int depth) const {
     const QString query = m_filterQuery.trimmed();
-    QList<FileEntry> filtered;
-    filtered.reserve(m_allEntries.size());
-
-    for (const FileEntry& e : std::as_const(m_allEntries)) {
-        if (m_pendingDeletedPaths.contains(e.path))
-            continue;
-        if (!m_showHidden && e.isHidden)
-            continue;
-        if (!query.isEmpty() && !e.name.contains(query, Qt::CaseInsensitive))
-            continue;
-        if (!m_filterExtensions.isEmpty() && !entryMatchesFilterExtensions(e, m_filterExtensions))
-            continue;
-        filtered.append(e);
-    }
 
     QCollator collator;
     collator.setNumericMode(true);
@@ -916,7 +995,21 @@ void FileModel::applyFilterAndSort(bool allowIncremental) {
     const bool foldersFirst = m_foldersFirst;
     const SortField field = m_sortField;
 
-    std::sort(filtered.begin(), filtered.end(), [&](const FileEntry& a, const FileEntry& b) {
+    QList<FileEntry> out;
+    out.reserve(src.size());
+    for (FileEntry e : src) {
+        if (m_pendingDeletedPaths.contains(e.path))
+            continue;
+        if (!m_showHidden && e.isHidden)
+            continue;
+        if (!query.isEmpty() && !e.name.contains(query, Qt::CaseInsensitive))
+            continue;
+        if (!m_filterExtensions.isEmpty() && !entryMatchesFilterExtensions(e, m_filterExtensions))
+            continue;
+        e.treeDepth = depth;
+        out.append(std::move(e));
+    }
+    std::sort(out.begin(), out.end(), [&](const FileEntry& a, const FileEntry& b) {
         if (foldersFirst && a.isDir != b.isDir)
             return a.isDir;
 
@@ -945,6 +1038,38 @@ void FileModel::applyFilterAndSort(bool allowIncremental) {
         }
         return asc ? (cmp < 0) : (cmp > 0);
     });
+    return out;
+}
+
+void FileModel::applyFilterAndSort(bool allowIncremental) {
+    const QString query = m_filterQuery.trimmed();
+
+    QList<FileEntry> topFiltered = buildFilteredSortedLevel(m_allEntries, 0);
+    QList<FileEntry> filtered;
+
+    const bool canExpandTree = m_treeEnabled && query.isEmpty() && m_filterExtensions.isEmpty()
+        && !isTrash() && !isRecent() && !isArchive() && !m_expandedPaths.isEmpty();
+
+    if (!canExpandTree) {
+        filtered = std::move(topFiltered);
+    } else {
+        filtered.reserve(topFiltered.size() + 64);
+        QSet<QString> visited;
+        auto appendTree = [&](auto& self, const QList<FileEntry>& list, int depth) -> void {
+            for (const FileEntry& e : list) {
+                filtered.append(e);
+                if (e.isDir && depth < 12 && m_expandedPaths.contains(e.path) && !visited.contains(e.path)) {
+                    auto it = m_treeChildren.constFind(e.path);
+                    if (it != m_treeChildren.constEnd()) {
+                        visited.insert(e.path);
+                        QList<FileEntry> kids = buildFilteredSortedLevel(it.value(), depth + 1);
+                        self(self, kids, depth + 1);
+                    }
+                }
+            }
+        };
+        appendTree(appendTree, topFiltered, 0);
+    }
 
     if (allowIncremental && !m_visible.isEmpty() && !filtered.isEmpty()) {
         QHash<QString, int> newIndexByPath;
@@ -1270,6 +1395,13 @@ QVariantMap FileModel::get(int index) const {
         { QStringLiteral("selected"), m_selectedPaths.contains(e.path) },
         { QStringLiteral("originalPath"), e.originalPath },
         { QStringLiteral("trashName"), e.trashName },
+        { QStringLiteral("treeDepth"), e.treeDepth },
+        { QStringLiteral("isExpanded"), e.isDir && m_expandedPaths.contains(e.path) },
+        { QStringLiteral("hasChildren"), e.isDir && !isTrash() && !isRecent() && !isArchive() &&
+                                             (m_expandedPaths.contains(e.path) ||
+                                              (m_showHidden ? (e.childFlags != 0) : ((e.childFlags & 0x01) != 0))) },
+        { QStringLiteral("isGroupFirst"), data(this->index(index, 0), GroupFirstRole).toBool() },
+        { QStringLiteral("isGroupLast"), data(this->index(index, 0), GroupLastRole).toBool() },
     };
 }
 
@@ -1318,8 +1450,10 @@ void FileModel::scheduleDirSizesIfNeeded() {
 
     QStringList missingDirs;
     for (const FileEntry& e : std::as_const(m_visible)) {
-        if (e.isDir && m_selectedPaths.contains(e.path) && !m_dirSizeCache.contains(e.path))
+        if (e.isDir && m_selectedPaths.contains(e.path) &&
+            (!m_dirSizeCache.contains(e.path) || !m_dirItemCountCache.contains(e.path))) {
             missingDirs.append(e.path);
+        }
     }
     if (missingDirs.isEmpty())
         return;
@@ -1329,15 +1463,36 @@ void FileModel::scheduleDirSizesIfNeeded() {
     m_dirSizeCancel = std::make_shared<std::atomic_bool>(false);
     const auto cancelFlag = m_dirSizeCancel;
     const quint64 gen = ++m_dirSizeGen;
+    const bool includeHidden = m_showHidden;
     QPointer<FileModel> self(this);
 
-    QThreadPool::globalInstance()->start([self, missingDirs, cancelFlag, gen]() {
-        QHash<QString, qint64> computed;
+    QThreadPool::globalInstance()->start([self, missingDirs, cancelFlag, gen, includeHidden]() {
+        struct DirStats {
+            qint64 bytes = 0;
+            int directCount = 0;
+        };
+        QHash<QString, DirStats> computed;
         for (const QString& dirPath : missingDirs) {
             if (cancelFlag->load())
                 return;
-            qint64 bytes = 0;
-            QDirIterator it(dirPath, QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+            const QString cleanDir = QDir::cleanPath(dirPath);
+            if (cleanDir == QLatin1String("/proc") || cleanDir.startsWith(QLatin1String("/proc/")) ||
+                cleanDir == QLatin1String("/sys") || cleanDir.startsWith(QLatin1String("/sys/")) ||
+                cleanDir == QLatin1String("/dev") || cleanDir.startsWith(QLatin1String("/dev/"))) {
+                continue;
+            }
+            DirStats st;
+            const QDir::Filters directFilter = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System |
+                                               (includeHidden ? QDir::Hidden : QDir::Filters());
+            QDirIterator directIt(cleanDir, directFilter);
+            while (directIt.hasNext()) {
+                if (cancelFlag->load())
+                    return;
+                directIt.next();
+                ++st.directCount;
+            }
+            qint64 seenSub = 0;
+            QDirIterator it(cleanDir, QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
                 QDirIterator::Subdirectories);
             while (it.hasNext()) {
                 if (cancelFlag->load())
@@ -1345,9 +1500,11 @@ void FileModel::scheduleDirSizesIfNeeded() {
                 it.next();
                 const QFileInfo fi = it.fileInfo();
                 if (!fi.isSymLink())
-                    bytes += std::max<qint64>(0, fi.size());
+                    st.bytes += std::max<qint64>(0, fi.size());
+                if (++seenSub >= 250000)
+                    break;
             }
-            computed.insert(dirPath, bytes);
+            computed.insert(dirPath, st);
         }
         if (cancelFlag->load() || !self)
             return;
@@ -1356,8 +1513,12 @@ void FileModel::scheduleDirSizesIfNeeded() {
                 return;
             if (self->m_dirSizeCache.size() > 512)
                 self->m_dirSizeCache.clear();
-            for (auto it = computed.constBegin(); it != computed.constEnd(); ++it)
-                self->m_dirSizeCache.insert(it.key(), it.value());
+            if (self->m_dirItemCountCache.size() > 512)
+                self->m_dirItemCountCache.clear();
+            for (auto it = computed.constBegin(); it != computed.constEnd(); ++it) {
+                self->m_dirSizeCache.insert(it.key(), it.value().bytes);
+                self->m_dirItemCountCache.insert(it.key(), it.value().directCount);
+            }
             emit self->selectionChanged();
         }, Qt::QueuedConnection);
     });
@@ -1404,7 +1565,16 @@ QString FileModel::selectionSummary() const {
                     const QString shown = m_showFileExtensions ? e.name : stripExtension(e.name, e.isDir);
                     if (!e.isDir)
                         return QStringLiteral("«%1» · %2").arg(shown, e.formattedSize);
-                    if (m_dirSizeCache.contains(e.path))
+                    const bool hasCount = m_dirItemCountCache.contains(e.path);
+                    const bool hasSize = m_dirSizeCache.contains(e.path);
+                    if (hasCount && hasSize) {
+                        return QStringLiteral("«%1» · %2 · %3")
+                            .arg(shown, t->pluralItems(m_dirItemCountCache.value(e.path)),
+                                formatBytes(m_dirSizeCache.value(e.path)));
+                    }
+                    if (hasCount)
+                        return QStringLiteral("«%1» · %2").arg(shown, t->pluralItems(m_dirItemCountCache.value(e.path)));
+                    if (hasSize)
                         return QStringLiteral("«%1» · %2").arg(shown, formatBytes(m_dirSizeCache.value(e.path)));
                     return QStringLiteral("«%1»").arg(shown);
                 }
@@ -1438,9 +1608,215 @@ QString FileModel::stripExtension(const QString& name, bool isDir) {
             return name.left(name.size() - sfx.size());
     }
     const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
-    if (dot > 0)
-        return name.left(dot);
+    if (dot > 0) {
+        const QString ext = name.mid(dot + 1);
+        const bool hasLetter = std::any_of(ext.cbegin(), ext.cend(), [](QChar ch) { return ch.isLetter(); });
+        if (!ext.isEmpty() && ext.size() <= 12 && !ext.contains(QLatin1Char(' ')) &&
+            ext.at(0).isLetterOrNumber() && hasLetter) {
+            return name.left(dot);
+        }
+    }
     return name;
+}
+
+void FileModel::setTreeEnabled(bool enabled) {
+    if (m_treeEnabled == enabled)
+        return;
+    m_treeEnabled = enabled;
+    if (!enabled) {
+        m_expandedPaths.clear();
+        m_treeChildren.clear();
+        m_treeLoadingPaths.clear();
+        ++m_treeGen;
+    }
+    emit treeEnabledChanged();
+    applyFilterAndSort(true);
+}
+
+void FileModel::toggleExpanded(int index) {
+    if (!m_treeEnabled || index < 0 || index >= m_visible.size())
+        return;
+    const FileEntry& e = m_visible.at(index);
+    if (!e.isDir)
+        return;
+    if (m_expandedPaths.contains(e.path))
+        collapseFolder(index);
+    else
+        expandFolder(index);
+}
+
+void FileModel::insertTreeChildrenIncremental(const QString& dirPath) {
+    if (!m_treeEnabled || !m_expandedPaths.contains(dirPath) || !m_treeChildren.contains(dirPath))
+        return;
+    const int parentIdx = indexOfPath(dirPath);
+    if (parentIdx < 0 || parentIdx >= m_visible.size())
+        return;
+    const int parentDepth = m_visible.at(parentIdx).treeDepth;
+    if (parentDepth >= 12)
+        return;
+    if (parentIdx + 1 < m_visible.size() && m_visible.at(parentIdx + 1).treeDepth > parentDepth)
+        return;
+
+    const QList<FileEntry> kids = buildFilteredSortedLevel(m_treeChildren.value(dirPath), parentDepth + 1);
+    if (kids.isEmpty()) {
+        m_expandedPaths.remove(dirPath);
+        const QModelIndex pmi = this->index(parentIdx, 0);
+        emit dataChanged(pmi, pmi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+        if (parentIdx > 0) {
+            const QModelIndex prevMi = this->index(parentIdx - 1, 0);
+            emit dataChanged(prevMi, prevMi, { GroupLastRole });
+        }
+        return;
+    }
+
+    const int inserted = static_cast<int>(kids.size());
+    beginInsertRows(QModelIndex(), parentIdx + 1, parentIdx + inserted);
+    for (int i = 0; i < inserted; ++i)
+        m_visible.insert(parentIdx + 1 + i, kids.at(i));
+    if (m_anchorIndex > parentIdx)
+        m_anchorIndex += inserted;
+    endInsertRows();
+    emit countChanged();
+
+    const QModelIndex pmi = this->index(parentIdx, 0);
+    emit dataChanged(pmi, pmi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+    if (parentIdx > 0) {
+        const QModelIndex prevMi = this->index(parentIdx - 1, 0);
+        emit dataChanged(prevMi, prevMi, { GroupLastRole });
+    }
+    const int afterIdx = parentIdx + inserted + 1;
+    if (afterIdx < m_visible.size()) {
+        const QModelIndex afterMi = this->index(afterIdx, 0);
+        emit dataChanged(afterMi, afterMi, { GroupFirstRole });
+    }
+}
+
+void FileModel::expandFolder(int index) {
+    if (!m_treeEnabled || index < 0 || index >= m_visible.size())
+        return;
+    const FileEntry& e = m_visible.at(index);
+    const bool hasKids = m_showHidden ? (e.childFlags != 0) : ((e.childFlags & 0x01) != 0);
+    if (!e.isDir || !hasKids || isTrash() || isRecent() || isArchive() || e.treeDepth >= 12)
+        return;
+    const QString targetPath = e.path;
+    if (m_expandedPaths.contains(targetPath))
+        return;
+    m_expandedPaths.insert(targetPath);
+    const QModelIndex mi = this->index(index, 0);
+    emit dataChanged(mi, mi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+    if (index > 0) {
+        const QModelIndex prevMi = this->index(index - 1, 0);
+        emit dataChanged(prevMi, prevMi, { GroupLastRole });
+    }
+    if (index + 1 < m_visible.size()) {
+        const QModelIndex nextMi = this->index(index + 1, 0);
+        emit dataChanged(nextMi, nextMi, { GroupFirstRole });
+    }
+    if (m_treeChildren.contains(targetPath)) {
+        insertTreeChildrenIncremental(targetPath);
+        return;
+    }
+    loadTreeChildren(targetPath);
+}
+
+void FileModel::collapseFolder(int index) {
+    if (index < 0 || index >= m_visible.size())
+        return;
+    const FileEntry e = m_visible.at(index);
+    if (!e.isDir || !m_expandedPaths.contains(e.path))
+        return;
+
+    const int parentDepth = e.treeDepth;
+    const QString prefix = e.path + QLatin1Char('/');
+    for (auto it = m_expandedPaths.begin(); it != m_expandedPaths.end();) {
+        if (*it == e.path || it->startsWith(prefix))
+            it = m_expandedPaths.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = m_treeChildren.begin(); it != m_treeChildren.end();) {
+        if (it.key() == e.path || it.key().startsWith(prefix))
+            it = m_treeChildren.erase(it);
+        else
+            ++it;
+    }
+
+    int removeEnd = index;
+    while (removeEnd + 1 < m_visible.size() && m_visible.at(removeEnd + 1).treeDepth > parentDepth)
+        ++removeEnd;
+
+    bool selChanged = false;
+    if (removeEnd > index) {
+        const int removeCount = removeEnd - index;
+        for (int j = index + 1; j <= removeEnd; ++j) {
+            if (m_selectedPaths.remove(m_visible.at(j).path))
+                selChanged = true;
+        }
+        if (m_anchorIndex > index && m_anchorIndex <= removeEnd)
+            m_anchorIndex = index;
+        else if (m_anchorIndex > removeEnd)
+            m_anchorIndex -= removeCount;
+
+        beginRemoveRows(QModelIndex(), index + 1, removeEnd);
+        m_visible.remove(index + 1, removeCount);
+        endRemoveRows();
+        emit countChanged();
+    }
+
+    const QModelIndex mi = this->index(index, 0);
+    emit dataChanged(mi, mi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+    if (index > 0) {
+        const QModelIndex prevMi = this->index(index - 1, 0);
+        emit dataChanged(prevMi, prevMi, { GroupLastRole });
+    }
+    if (index + 1 < m_visible.size()) {
+        const QModelIndex nextMi = this->index(index + 1, 0);
+        emit dataChanged(nextMi, nextMi, { GroupFirstRole });
+    }
+    if (selChanged)
+        notifySelectionChanged();
+}
+
+void FileModel::collapseAll() {
+    if (m_expandedPaths.isEmpty())
+        return;
+    m_expandedPaths.clear();
+    m_treeChildren.clear();
+    m_treeLoadingPaths.clear();
+    ++m_treeGen;
+    applyFilterAndSort(true);
+}
+
+void FileModel::loadTreeChildren(const QString& dirPath) {
+    if (dirPath.isEmpty() || m_treeLoadingPaths.contains(dirPath))
+        return;
+    m_treeLoadingPaths.insert(dirPath);
+    const quint64 treeGen = m_treeGen;
+    QPointer<FileModel> self(this);
+
+    QThreadPool::globalInstance()->start([self, dirPath, treeGen]() {
+        QMimeDatabase mimeDb;
+        QList<FileEntry> entries;
+        const QDir dir(dirPath);
+        if (dir.exists()) {
+            const QFileInfoList list = dir.entryInfoList(
+                QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+            entries.reserve(list.size());
+            for (const QFileInfo& fi : list)
+                entries.append(buildEntry(fi, mimeDb));
+        }
+        if (!self)
+            return;
+        QMetaObject::invokeMethod(self, [self, dirPath, treeGen, entries = std::move(entries)]() mutable {
+            if (!self)
+                return;
+            self->m_treeLoadingPaths.remove(dirPath);
+            if (treeGen != self->m_treeGen || !self->m_treeEnabled || !self->m_expandedPaths.contains(dirPath))
+                return;
+            self->m_treeChildren.insert(dirPath, std::move(entries));
+            self->insertTreeChildrenIncremental(dirPath);
+        }, Qt::QueuedConnection);
+    });
 }
 
 void FileModel::setShowFileExtensions(bool show) {

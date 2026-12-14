@@ -65,8 +65,8 @@ Item {
     readonly property bool videoOwnsMpris: mediaViewer !== null && mediaViewer.open && mediaViewer.isVideo
 
     readonly property bool opsVisible: fileOps !== null && fileOps.count > 0 && !fullscreenMode
-    readonly property bool mediaControlsVisible: mediaViewer !== null && mediaViewer.open && !settingsOpen && !(textViewer !== null && textViewer.open) && !pluginViewerOpen && !pluginPageOpen
-    readonly property bool textControlsVisible: textViewer !== null && textViewer.open && !settingsOpen && !(mediaViewer !== null && mediaViewer.open) && !pluginViewerOpen && !pluginPageOpen
+    readonly property bool mediaControlsVisible: mediaViewer !== null && mediaViewer.open && mediaViewer.visible && !settingsOpen && !(textViewer !== null && textViewer.open) && !pluginViewerOpen && !pluginPageOpen
+    readonly property bool textControlsVisible: textViewer !== null && textViewer.open && !settingsOpen && !(mediaViewer !== null && mediaViewer.open && mediaViewer.visible) && !pluginViewerOpen && !pluginPageOpen
     readonly property bool pluginStageDockVisible: (pluginViewerOpen || pluginPageOpen) && !settingsOpen && !fullscreenMode && pluginStageDockUrl.length > 0
     readonly property bool videoControlsVisible: mediaControlsVisible && mediaViewer.isVideo
     readonly property bool photoControlsVisible: mediaControlsVisible && !mediaViewer.isVideo
@@ -156,8 +156,10 @@ Item {
     signal deleteSelectedTrashRequested()
     signal musicPlaybackStarted()
     signal pasteClipboardRequested()
+    signal pasteAsLinkRequested()
     signal revealFileRequested(string filePath)
     signal extractArchiveRequested()
+    signal writeDiskImageRequested(string imagePath)
     signal pickerConfirmRequested(string textValue)
     signal pickerCancelRequested()
     signal pickerFilterChanged(var extensions)
@@ -1175,11 +1177,20 @@ Item {
 
                         IconTextButton {
                             visible: root.isDiskImage
-                            icon: "link"
+                            icon: "album"
                             text: Tr.empty + Tr.tr("ctx_mount_image")
                             type: IconTextButton.Tonal
                             isRound: true
                             onClicked: if (root.activeModel) AppController.mountDiskImage(root.activeModel.archiveFilePath)
+                        }
+
+                        IconTextButton {
+                            visible: root.isDiskImage
+                            icon: "usb"
+                            text: Tr.empty + Tr.tr("btn_write_image")
+                            type: IconTextButton.Tonal
+                            isRound: true
+                            onClicked: if (root.activeModel) root.writeDiskImageRequested(root.activeModel.archiveFilePath)
                         }
 
                         IconTextButton {
@@ -1233,7 +1244,7 @@ Item {
                         implicitWidth: Tokens.dp(34)
                         implicitHeight: Tokens.dp(34)
                         radius: Tokens.rounding.full
-                        color: Qt.alpha(Colours.palette.m3error, Colours.light ? 0.12 : 0.16)
+                        color: Colours.palette.m3secondaryContainer
 
                         MaterialIcon {
                             anchors.centerIn: parent
@@ -1241,7 +1252,7 @@ Item {
                             fill: 1
                             fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
                             grade: 25
-                            color: Colours.palette.m3error
+                            color: Colours.palette.m3onSecondaryContainer
                         }
                     }
 
@@ -1387,6 +1398,15 @@ Item {
                             onClicked: root.pasteClipboardRequested()
                         }
 
+                        IconTextButton {
+                            visible: AppController.hasClipboardFiles
+                            icon: "link"
+                            text: Tr.empty + Tr.tr("ctx_paste_as_link")
+                            type: IconTextButton.Tonal
+                            isRound: true
+                            onClicked: root.pasteAsLinkRequested()
+                        }
+
                         TextButton {
                             text: Tr.empty + Tr.tr("btn_cancel")
                             type: TextButton.Text
@@ -1423,188 +1443,67 @@ Item {
                 anchors.top: parent.top
                 height: root.rowHeight
 
-                ColumnLayout {
-                    id: photoControlsLayer
+                RowLayout {
+                    id: mediaControlsRow
 
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    spacing: 0
-                    visible: opacity > 0.01
-                    opacity: root.photoControlsVisible ? 1 : 0
-                    enabled: root.photoControlsVisible
+                    anchors.fill: parent
+                    anchors.leftMargin: Tokens.padding.extraSmall
+                    anchors.rightMargin: Tokens.padding.extraSmall
+                    spacing: Tokens.spacing.small
 
-                    transform: Translate {
-                        y: root.photoControlsVisible ? 0 : -8
+                    ButtonRow {
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: Tokens.spacing.extraSmall
 
-                        Behavior on y {
-                            Anim {
-                                type: Anim.FastSpatial
-                            }
-                        }
-                    }
-
-                    Behavior on opacity {
-                        Anim {
-                            type: Anim.FastEffects
-                        }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: root.rowHeight
-                        Layout.minimumHeight: root.rowHeight
-                        Layout.maximumHeight: root.rowHeight
-                        Layout.leftMargin: Tokens.padding.extraSmall
-                        Layout.rightMargin: Tokens.padding.extraSmall
-                        spacing: Tokens.spacing.medium
-
-                        ButtonRow {
-                            Layout.alignment: Qt.AlignVCenter
+                        IconButton {
                             visible: root.mediaViewer && root.mediaViewer.playlistCount > 1
-                            spacing: Tokens.spacing.extraSmall
+                            type: IconButton.Tonal
+                            icon: "skip_previous"
+                            isRound: false
+                            defaultRadius: Tokens.dp(10)
+                            shapeMorph: true
+                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            label.grade: 25
+                            padding: Tokens.dp(7)
+                            onClicked: if (root.mediaViewer) root.mediaViewer.prev()
+                        }
 
-                            IconButton {
-                                type: IconButton.Tonal
-                                icon: "skip_previous"
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.prev()
-                            }
-
-                            IconButton {
-                                type: IconButton.Tonal
-                                icon: "skip_next"
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.next()
-                            }
+                        IconButton {
+                            visible: root.mediaViewer && root.mediaViewer.playlistCount > 1
+                            type: IconButton.Tonal
+                            icon: "skip_next"
+                            isRound: false
+                            defaultRadius: Tokens.dp(10)
+                            shapeMorph: true
+                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            label.grade: 25
+                            padding: Tokens.dp(7)
+                            onClicked: if (root.mediaViewer) root.mediaViewer.next()
                         }
 
                         Item {
-                            Layout.fillWidth: true
-                        }
+                            id: vidPlayWrap
 
-                        RowLayout {
+                            visible: Layout.preferredWidth > 0.5
                             Layout.alignment: Qt.AlignVCenter
-                            spacing: Tokens.spacing.extraSmall
+                            Layout.preferredWidth: root.videoControlsVisible ? vidPlayBtn.implicitWidth : 0
+                            Layout.preferredHeight: vidPlayBtn.implicitHeight
+                            clip: true
+                            opacity: root.videoControlsVisible ? 1 : 0
+                            enabled: root.videoControlsVisible
 
-                            IconButton {
-                                visible: !root.fullscreenMode && !root.winCfg.isPickerMode
-                                    && AppController.windowMode !== "multi"
-                                    && (AppController.windowMode === "single" || root.standaloneMode || AppController.windowMode === "balanced")
-                                type: IconButton.Tonal
-                                icon: root.standaloneMode
-                                    ? "folder"
-                                    : (AppController.windowMode === "single" ? "visibility_off" : "open_in_new")
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                label.fill: root.standaloneMode ? 1 : 0
-                                padding: Tokens.dp(7)
-                                onClicked: {
-                                    if (!root.mediaViewer)
-                                        return;
-                                    if (root.standaloneMode || AppController.windowMode === "single")
-                                        root.toggleMediaStandaloneRequested();
-                                    else
-                                        root.detachPhotoRequested();
-                                }
+                            Behavior on Layout.preferredWidth {
+                                enabled: Tokens.animationsEnabled
+                                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on opacity {
+                                Anim { type: Anim.FastEffects }
                             }
 
                             IconButton {
-                                visible: !root.winCfg.isPickerMode
-                                type: IconButton.Tonal
-                                icon: (root.mediaViewer && root.mediaViewer.isFullscreen) ? "close_fullscreen" : "open_in_full"
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.toggleFullscreen()
-                            }
-                        }
-                    }
-                }
+                                id: vidPlayBtn
 
-                ColumnLayout {
-                    id: videoControlsLayer
-
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    spacing: 0
-                    visible: opacity > 0.01
-                    opacity: root.videoControlsVisible ? 1 : 0
-                    enabled: root.videoControlsVisible
-
-                    transform: Translate {
-                        y: root.videoControlsVisible ? 0 : 8
-
-                        Behavior on y {
-                            Anim {
-                                type: Anim.FastSpatial
-                            }
-                        }
-                    }
-
-                    Behavior on opacity {
-                        Anim {
-                            type: Anim.FastEffects
-                        }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: root.rowHeight
-                        Layout.minimumHeight: root.rowHeight
-                        Layout.maximumHeight: root.rowHeight
-                        Layout.leftMargin: Tokens.padding.extraSmall
-                        Layout.rightMargin: Tokens.padding.small
-                        spacing: Tokens.spacing.small
-
-                        ButtonRow {
-                            Layout.alignment: Qt.AlignVCenter
-                            spacing: Tokens.spacing.extraSmall
-
-                            IconButton {
-                                visible: root.mediaViewer && root.mediaViewer.playlistCount > 1
-                                type: IconButton.Tonal
-                                icon: "skip_previous"
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.prev()
-                            }
-
-                            IconButton {
-                                visible: root.mediaViewer && root.mediaViewer.playlistCount > 1
-                                type: IconButton.Tonal
-                                icon: "skip_next"
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.next()
-                            }
-
-                            IconButton {
+                                anchors.verticalCenter: parent.verticalCenter
                                 type: IconButton.Filled
                                 icon: (root.mediaViewer && root.mediaViewer.videoPlaying) ? "pause" : "play_arrow"
                                 isRound: true
@@ -1616,12 +1515,33 @@ Item {
                                 onClicked: if (root.mediaViewer) root.mediaViewer.toggleVideoPlayPause()
                             }
                         }
+                    }
+
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.minimumWidth: root.videoControlsVisible ? Tokens.dp(120) : 0
+                        Layout.alignment: Qt.AlignVCenter
 
                         RowLayout {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: Tokens.dp(120)
-                            Layout.alignment: Qt.AlignVCenter
+                            id: vidTimelineRow
+
+                            anchors.fill: parent
                             spacing: Tokens.spacing.small
+                            opacity: root.videoControlsVisible ? 1 : 0
+                            enabled: root.videoControlsVisible
+
+                            transform: Translate {
+                                y: root.videoControlsVisible ? 0 : 6
+
+                                Behavior on y {
+                                    Anim { type: Anim.FastSpatial }
+                                }
+                            }
+
+                            Behavior on opacity {
+                                Anim { type: Anim.FastEffects }
+                            }
 
                             TextMetrics {
                                 id: vidTimeMetrics
@@ -1634,6 +1554,7 @@ Item {
                             StyledText {
                                 id: vidPosLbl
 
+                                visible: root.videoControlsVisible || vidTimelineRow.opacity > 0.01
                                 Layout.preferredWidth: vidTimeMetrics.width + 2
                                 Layout.alignment: Qt.AlignVCenter
                                 text: root.mediaViewer ? root.formatMs(Math.round(root.smoothVideoPosMs)) : "0:00"
@@ -1645,6 +1566,7 @@ Item {
                             StyledSlider {
                                 id: vidSlider
 
+                                visible: root.videoControlsVisible || vidTimelineRow.opacity > 0.01
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: Tokens.dp(56)
                                 Layout.alignment: Qt.AlignVCenter
@@ -1699,6 +1621,7 @@ Item {
                             }
 
                             StyledText {
+                                visible: root.videoControlsVisible || vidTimelineRow.opacity > 0.01
                                 Layout.preferredWidth: vidTimeMetrics.width + 2
                                 Layout.alignment: Qt.AlignVCenter
                                 text: (root.mediaViewer && root.mediaViewer.videoDuration > 0)
@@ -1708,14 +1631,36 @@ Item {
                                 horizontalAlignment: Text.AlignHCenter
                             }
                         }
+                    }
 
-                        RowLayout {
+                    RowLayout {
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: Tokens.spacing.extraSmall
+
+                        Item {
+                            id: vidSettingsWrap
+
+                            visible: Layout.preferredWidth > 0.5
                             Layout.alignment: Qt.AlignVCenter
-                            spacing: Tokens.spacing.small
+                            Layout.preferredWidth: root.videoControlsVisible ? (videoSettingsBtn.implicitWidth + Tokens.spacing.extraSmall) : 0
+                            Layout.preferredHeight: videoSettingsBtn.implicitHeight
+                            clip: true
+                            opacity: root.videoControlsVisible ? 1 : 0
+                            enabled: root.videoControlsVisible
+
+                            Behavior on Layout.preferredWidth {
+                                enabled: Tokens.animationsEnabled
+                                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on opacity {
+                                Anim { type: Anim.FastEffects }
+                            }
 
                             IconButton {
                                 id: videoSettingsBtn
 
+                                anchors.left: parent.left
+                                anchors.verticalCenter: parent.verticalCenter
                                 type: IconButton.Text
                                 icon: "tune"
                                 isRound: true
@@ -1727,44 +1672,46 @@ Item {
                                 activeOnColour: Colours.palette.m3primary
                                 onClicked: root.videoPopoverOpen = !root.videoPopoverOpen
                             }
+                        }
 
-                            IconButton {
-                                visible: !root.fullscreenMode && !root.winCfg.isPickerMode
-                                    && AppController.windowMode !== "multi"
-                                    && (AppController.windowMode === "single" || root.standaloneMode || AppController.windowMode === "balanced")
-                                type: IconButton.Tonal
-                                icon: root.standaloneMode
-                                    ? "folder"
-                                    : (AppController.windowMode === "single" ? "visibility_off" : "open_in_new")
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                label.fill: root.standaloneMode ? 1 : 0
-                                padding: Tokens.dp(7)
-                                onClicked: {
-                                    if (!root.mediaViewer)
-                                        return;
-                                    if (root.standaloneMode || AppController.windowMode === "single")
-                                        root.toggleMediaStandaloneRequested();
-                                    else
-                                        root.detachVideoRequested();
-                                }
+                        IconButton {
+                            visible: !root.fullscreenMode && !root.winCfg.isPickerMode
+                                && AppController.windowMode !== "multi"
+                                && (AppController.windowMode === "single" || root.standaloneMode || AppController.windowMode === "balanced")
+                            type: IconButton.Tonal
+                            icon: root.standaloneMode
+                                ? "folder"
+                                : (AppController.windowMode === "single" ? "visibility_off" : "open_in_new")
+                            isRound: false
+                            defaultRadius: Tokens.dp(10)
+                            shapeMorph: true
+                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            label.grade: 25
+                            label.fill: root.standaloneMode ? 1 : 0
+                            padding: Tokens.dp(7)
+                            onClicked: {
+                                if (!root.mediaViewer)
+                                    return;
+                                if (root.standaloneMode || AppController.windowMode === "single")
+                                    root.toggleMediaStandaloneRequested();
+                                else if (root.mediaViewer.isVideo)
+                                    root.detachVideoRequested();
+                                else
+                                    root.detachPhotoRequested();
                             }
+                        }
 
-                            IconButton {
-                                visible: !root.winCfg.isPickerMode
-                                type: IconButton.Tonal
-                                icon: (root.mediaViewer && root.mediaViewer.isFullscreen) ? "close_fullscreen" : "open_in_full"
-                                isRound: false
-                                defaultRadius: Tokens.dp(10)
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.toggleFullscreen()
-                            }
+                        IconButton {
+                            visible: !root.winCfg.isPickerMode
+                            type: IconButton.Tonal
+                            icon: (root.mediaViewer && root.mediaViewer.isFullscreen) ? "close_fullscreen" : "open_in_full"
+                            isRound: false
+                            defaultRadius: Tokens.dp(10)
+                            shapeMorph: true
+                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            label.grade: 25
+                            padding: Tokens.dp(7)
+                            onClicked: if (root.mediaViewer) root.mediaViewer.toggleFullscreen()
                         }
                     }
                 }
@@ -1811,18 +1758,18 @@ Item {
 
                         IconTextButton {
                             visible: !root.winCfg.isPickerMode && root.textViewer !== null && !root.textViewer.editing
-                            icon: "edit"
+                            icon: (root.textViewer && root.textViewer.readOnlyFile && AppController.hasPkexec) ? "admin_panel_settings" : "edit"
                             text: Tr.empty + Tr.tr("text_edit")
                             type: IconTextButton.Tonal
                             isRound: true
-                            disabled: root.textViewer === null || root.textViewer.readOnlyFile || root.textViewer.loadError.length > 0
+                            disabled: root.textViewer === null || (root.textViewer.readOnlyFile && !AppController.hasPkexec) || root.textViewer.loadError.length > 0
                             onClicked: if (root.textViewer) root.textViewer.startEditing()
                         }
 
                         IconTextButton {
                             visible: !root.winCfg.isPickerMode && root.textViewer !== null && root.textViewer.editing
-                            icon: "save"
-                            text: Tr.empty + Tr.tr("text_save")
+                            icon: (root.textViewer && root.textViewer.readOnlyFile && AppController.hasPkexec) ? "admin_panel_settings" : "save"
+                            text: Tr.empty + ((root.textViewer && root.textViewer.readOnlyFile && AppController.hasPkexec) ? Tr.tr("text_admin_save") : Tr.tr("text_save"))
                             type: IconTextButton.Filled
                             isRound: true
                             disabled: root.textViewer === null || !root.textViewer.isDirty
@@ -2072,6 +2019,14 @@ Item {
             Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
             Behavior on opacity { Anim { type: Anim.FastEffects } }
 
+            MouseArea {
+                anchors.fill: parent
+                z: -1
+                acceptedButtons: Qt.RightButton
+                enabled: root.musicRowVisible
+                onClicked: root.audioPopoverOpen = !root.audioPopoverOpen
+            }
+
             ColumnLayout {
                 visible: parent.height > 0.5
                 anchors.left: parent.left
@@ -2095,12 +2050,18 @@ Item {
                         id: musicMetaBtn
 
                         readonly property bool hasCover: coverImg.status === Image.Ready
-
-                        visible: !root.standaloneAudioMode && !root.fullAudioStage
-                        Layout.fillWidth: false
-                        Layout.preferredWidth: Math.min(root.musicMetaMaxW,
+                        readonly property bool showMeta: !root.standaloneAudioMode && !root.fullAudioStage
+                        readonly property real naturalMetaW: Math.min(root.musicMetaMaxW,
                             (hasCover ? (Tokens.dp(38) + Tokens.spacing.small) : 0)
                             + Math.max(titleMeasure.width, artistMeasure.width) + Tokens.padding.small * 2)
+
+                        visible: Layout.preferredWidth > 0.5 || opacity > 0.01
+                        enabled: showMeta
+                        clip: true
+                        opacity: showMeta ? 1 : 0
+                        Layout.fillWidth: false
+                        Layout.preferredWidth: showMeta ? naturalMetaW : 0
+                        Layout.rightMargin: showMeta ? 0 : -musicRow.spacing
                         Layout.maximumWidth: root.musicMetaMaxW
                         Layout.preferredHeight: Tokens.dp(44)
                         Layout.alignment: Qt.AlignVCenter
@@ -2108,8 +2069,16 @@ Item {
                         color: "transparent"
 
                         Behavior on Layout.preferredWidth {
+                            enabled: Tokens.animationsEnabled
+                            NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+                        }
+                        Behavior on Layout.rightMargin {
+                            enabled: Tokens.animationsEnabled
+                            NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+                        }
+                        Behavior on opacity {
                             Anim {
-                                type: Anim.DefaultSpatial
+                                type: Anim.FastEffects
                             }
                         }
 
@@ -2982,18 +2951,14 @@ Item {
         }
 
         Rectangle {
-            visible: !root.winCfg.isPickerMode && (!root.standaloneMode || root.standaloneAudioMode)
-                && AppController.windowMode !== "multi"
-                && (AppController.windowMode === "single" || root.standaloneAudioMode || AppController.windowMode === "balanced")
+            visible: !root.winCfg.isPickerMode && (root.standaloneAudioMode || (AppController.windowMode === "single" && !root.standaloneMode))
             Layout.fillWidth: true
             height: 1
             color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
         }
 
         StyledRect {
-            visible: !root.winCfg.isPickerMode && (!root.standaloneMode || root.standaloneAudioMode)
-                && AppController.windowMode !== "multi"
-                && (AppController.windowMode === "single" || root.standaloneAudioMode || AppController.windowMode === "balanced")
+            visible: !root.winCfg.isPickerMode && (root.standaloneAudioMode || (AppController.windowMode === "single" && !root.standaloneMode))
             Layout.fillWidth: true
             implicitHeight: Tokens.dp(34)
             radius: Tokens.rounding.medium

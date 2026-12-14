@@ -9,8 +9,10 @@
 #include <qdbuspendingcall.h>
 #include <qdbuspendingreply.h>
 #include <qdbusreply.h>
+#include <qdbusunixfiledescriptor.h>
 #include <qdir.h>
 #include <qdiriterator.h>
+#include <qelapsedtimer.h>
 #include <qfile.h>
 #include <qfileinfo.h>
 #include <qpointer.h>
@@ -19,9 +21,13 @@
 #include <qset.h>
 #include <qstandardpaths.h>
 #include <qstorageinfo.h>
+#include <qthread.h>
 #include <qthreadpool.h>
 #include <qurl.h>
 
+#include <cerrno>
+#include <cstring>
+#include <functional>
 #include <unistd.h>
 #include <memory>
 
@@ -39,6 +45,15 @@ Q_DECLARE_METATYPE(UDisksObjectMap)
 namespace nest::core {
 
 namespace {
+
+bool isUserCancelledAuthError(const QString& name, const QString& message) {
+    const QString combined = (name + QLatin1Char(' ') + message).toLower();
+    return combined.contains(QLatin1String("notauthorizeddismissed")) ||
+           combined.contains(QLatin1String("dismissed")) ||
+           combined.contains(QLatin1String("cancelled")) ||
+           combined.contains(QLatin1String("canceled")) ||
+           (combined.contains(QLatin1String("not authorized")) && combined.contains(QLatin1String("dialog")));
+}
 
 QString gvfsRootDir() {
     QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
@@ -753,7 +768,7 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             !mountPoint.isEmpty()
                 ? ((isLoop || isReadOnly)
                     ? formatBytes(bytesTotal)
-                    : t->arg2(QStringLiteral("drive_free_of"), formatBytes(std::max<qint64>(0, bytesTotal - bytesUsed)),
+                    : t->arg2(QStringLiteral("drive_free_of"), formatBytes(bytesUsed),
                           formatBytes(bytesTotal)))
                 : t->arg1(QStringLiteral("drive_click_mount"), formatBytes(bytesTotal));
 
@@ -845,7 +860,7 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             { QStringLiteral("bytesUsed"), used },
             { QStringLiteral("usageRatio"), ratio },
             { QStringLiteral("formattedUsage"), (isLoop || isReadOnly) ? formatBytes(total)
-                : t->arg2(QStringLiteral("drive_free_of"), formatBytes(avail), formatBytes(total)) },
+                : t->arg2(QStringLiteral("drive_free_of"), formatBytes(used), formatBytes(total)) },
             { QStringLiteral("icon"), (isLoop || isOpticalFs) ? QStringLiteral("album") : QStringLiteral("hard_drive") },
         });
     }
@@ -887,7 +902,7 @@ void PlacesModel::queryGvfsDrives(QVariantList& outDrives) {
             const qint64 used = std::max<qint64>(0, total - avail);
             const qreal ratio = total > 0 ? static_cast<qreal>(used) / static_cast<qreal>(total) : 0.0;
             const QString usage = total > 0
-                ? t->arg2(QStringLiteral("drive_free_of"), formatBytes(avail), formatBytes(total))
+                ? t->arg2(QStringLiteral("drive_free_of"), formatBytes(used), formatBytes(total))
                 : disp;
 
             outDrives.append(QVariantMap{
@@ -1068,7 +1083,7 @@ void PlacesModel::refreshDrives() {
                 { QStringLiteral("bytesTotal"), total },
                 { QStringLiteral("bytesUsed"), used },
                 { QStringLiteral("usageRatio"), total > 0 ? static_cast<qreal>(used) / static_cast<qreal>(total) : 0.0 },
-                { QStringLiteral("formattedUsage"), t->arg2(QStringLiteral("drive_free_of"), formatBytes(avail), formatBytes(total)) },
+                { QStringLiteral("formattedUsage"), t->arg2(QStringLiteral("drive_free_of"), formatBytes(used), formatBytes(total)) },
                 { QStringLiteral("icon"), QStringLiteral("hard_drive") },
             });
         }
@@ -1137,7 +1152,8 @@ void PlacesModel::mountDrive(const QString& dbusObjectPath) {
             proc->deleteLater();
             if (exitCode != 0) {
                 const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
-                emit driveError(err.isEmpty() ? I18n::instance()->tr(QStringLiteral("toast_drive_error")) : err);
+                if (!isUserCancelledAuthError(QString(), err))
+                    emit driveError(err.isEmpty() ? I18n::instance()->tr(QStringLiteral("toast_drive_error")) : err);
                 return;
             }
             m_gioUnmountedPhones.clear();
@@ -1174,7 +1190,8 @@ void PlacesModel::mountDrive(const QString& dbusObjectPath) {
         watcher->deleteLater();
         QDBusPendingReply<QString> reply = *watcher;
         if (reply.isError()) {
-            emit driveError(reply.error().message());
+            if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
+                emit driveError(reply.error().message());
             return;
         }
         const QString mp = reply.value();
@@ -1200,7 +1217,8 @@ void PlacesModel::unmountDrive(const QString& dbusObjectPath) {
             proc->deleteLater();
             if (exitCode != 0) {
                 const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
-                emit driveError(err.isEmpty() ? I18n::instance()->tr(QStringLiteral("toast_drive_error")) : err);
+                if (!isUserCancelledAuthError(QString(), err))
+                    emit driveError(err.isEmpty() ? I18n::instance()->tr(QStringLiteral("toast_drive_error")) : err);
                 return;
             }
             refreshDrives();
@@ -1222,7 +1240,8 @@ void PlacesModel::unmountDrive(const QString& dbusObjectPath) {
         watcher->deleteLater();
         QDBusPendingReply<> reply = *watcher;
         if (reply.isError()) {
-            emit driveError(reply.error().message());
+            if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
+                emit driveError(reply.error().message());
             return;
         }
         refreshDrives();
@@ -1279,7 +1298,8 @@ void PlacesModel::unlockEncryptedDrive(const QString& dbusObjectPath, const QStr
         watcher->deleteLater();
         QDBusPendingReply<QDBusObjectPath> reply = *watcher;
         if (reply.isError()) {
-            emit driveError(reply.error().message());
+            if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
+                emit driveError(reply.error().message());
             return;
         }
         const QString unlockedObj = reply.value().path();
@@ -1382,7 +1402,8 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
                     !reply.error().name().contains(QLatin1String("NotMounted"), Qt::CaseInsensitive)) {
                     clearSuppressed();
                     refreshDrives();
-                    emit driveError(reply.error().message());
+                    if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
+                        emit driveError(reply.error().message());
                     return;
                 }
                 (*runStep)();
@@ -1402,7 +1423,8 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
                 if (reply.isError()) {
                     clearSuppressed();
                     refreshDrives();
-                    emit driveError(reply.error().message());
+                    if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
+                        emit driveError(reply.error().message());
                     return;
                 }
                 (*runStep)();
@@ -1424,7 +1446,8 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
                 clearSuppressed();
                 refreshDrives();
                 if (reply.isError()) {
-                    emit driveError(reply.error().message());
+                    if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
+                        emit driveError(reply.error().message());
                     return;
                 }
                 emit toastMessage(I18n::instance()->tr(QStringLiteral("toast_drive_ejected")));
@@ -1547,7 +1570,7 @@ void PlacesModel::formatDrive(const QString& dbusObjectPath, const QString& fsTy
             finishFmtJob(cancelled || reply.isError());
             refreshDrives();
             if (reply.isError()) {
-                if (cancelled) {
+                if (cancelled || isUserCancelledAuthError(reply.error().name(), reply.error().message())) {
                     emit formatFinished(false, QString());
                     return;
                 }
@@ -1576,8 +1599,12 @@ void PlacesModel::formatDrive(const QString& dbusObjectPath, const QString& fsTy
                 const QString err = reply.error().message();
                 finishFmtJob(true);
                 refreshDrives();
-                emit formatFinished(false, err);
-                emit driveError(err);
+                if (isUserCancelledAuthError(reply.error().name(), err)) {
+                    emit formatFinished(false, QString());
+                } else {
+                    emit formatFinished(false, err);
+                    emit driveError(err);
+                }
                 return;
             }
             doFormat();
@@ -1586,6 +1613,381 @@ void PlacesModel::formatDrive(const QString& dbusObjectPath, const QString& fsTy
     }
 
     doFormat();
+}
+
+QVariantList PlacesModel::removableWriteTargets() const {
+    QVariantList out;
+    auto bus = QDBusConnection::systemBus();
+    if (!bus.isConnected())
+        return out;
+
+    QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"),
+        QStringLiteral("/org/freedesktop/UDisks2"), QStringLiteral("org.freedesktop.DBus.ObjectManager"),
+        QStringLiteral("GetManagedObjects"));
+    QDBusMessage reply = bus.call(call, QDBus::Block, 800);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+        return out;
+
+    const auto objects = qdbus_cast<UDisksObjectMap>(reply.arguments().at(0));
+
+    struct DrvInfo {
+        QString label;
+        bool removable = false;
+        bool optical = false;
+    };
+    QHash<QString, DrvInfo> drives;
+    for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) {
+        const UDisksInterfaceMap& ifaces = it.value();
+        if (!ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Drive")))
+            continue;
+        const QVariantMap drv = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Drive"));
+        const QString busType = drv.value(QStringLiteral("ConnectionBus")).toString().toLower();
+        const bool isRemovable = drv.value(QStringLiteral("Removable")).toBool() ||
+                                 drv.value(QStringLiteral("MediaRemovable")).toBool() ||
+                                 busType == QLatin1String("usb") ||
+                                 busType == QLatin1String("sdio") ||
+                                 busType == QLatin1String("mmc");
+        const QString media = drv.value(QStringLiteral("Media")).toString().toLower();
+        const bool isOptical = drv.value(QStringLiteral("Optical")).toBool() || media.contains(QLatin1String("optical"));
+        const QString vendorModel = (drv.value(QStringLiteral("Vendor")).toString() + QLatin1Char(' ') +
+                                     drv.value(QStringLiteral("Model")).toString()).simplified();
+        drives.insert(it.key().path(), DrvInfo{ vendorModel, isRemovable, isOptical });
+    }
+
+    for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) {
+        const UDisksInterfaceMap& ifaces = it.value();
+        if (!ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Block")) ||
+            ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Partition")) ||
+            ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Loop"))) {
+            continue;
+        }
+        const QVariantMap block = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Block"));
+        if (block.value(QStringLiteral("ReadOnly")).toBool())
+            continue;
+        const quint64 sizeBytes = block.value(QStringLiteral("Size")).toULongLong();
+        if (sizeBytes == 0)
+            continue;
+        const QString driveObj = block.value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
+        if (driveObj.isEmpty() || driveObj == QLatin1String("/") || !drives.contains(driveObj))
+            continue;
+        const DrvInfo di = drives.value(driveObj);
+        if (!di.removable || di.optical)
+            continue;
+
+        QString devPath = QFile::decodeName(block.value(QStringLiteral("Device")).toByteArray());
+        while (devPath.endsWith(QLatin1Char('\0')))
+            devPath.chop(1);
+        if (devPath.isEmpty() || devPath.startsWith(QLatin1String("/dev/loop")) || devPath.startsWith(QLatin1String("/dev/sr")))
+            continue;
+
+        const QString name = di.label.isEmpty() ? devPath : QStringLiteral("%1 (%2)").arg(di.label, devPath);
+        out.append(QVariantMap{
+            { QStringLiteral("blockObjPath"), it.key().path() },
+            { QStringLiteral("driveObjPath"), driveObj },
+            { QStringLiteral("devicePath"), devPath },
+            { QStringLiteral("name"), name },
+            { QStringLiteral("sizeBytes"), static_cast<qint64>(sizeBytes) },
+            { QStringLiteral("formattedSize"), formatBytes(static_cast<qint64>(sizeBytes)) },
+        });
+    }
+    return out;
+}
+
+void PlacesModel::cancelImageWrite() {
+    if (m_writeCancelFlag)
+        m_writeCancelFlag->store(true);
+}
+
+void PlacesModel::writeImageToDrive(const QString& imagePath, const QString& blockObjectPath,
+    const QString& driveName) {
+    if (m_imageWriteActive || imagePath.isEmpty() || blockObjectPath.isEmpty())
+        return;
+
+    const QFileInfo imgInfo(imagePath);
+    if (!imgInfo.exists() || !imgInfo.isFile() || imgInfo.size() <= 0) {
+        const QString err = I18n::instance()->tr(QStringLiteral("toast_write_img_failed"));
+        emit imageWriteFinished(false, err);
+        emit driveError(err);
+        return;
+    }
+
+    auto bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        const QString err = I18n::instance()->tr(QStringLiteral("toast_write_img_failed"));
+        emit imageWriteFinished(false, err);
+        emit driveError(err);
+        return;
+    }
+
+    // Find target drive & block capacity + mounted filesystems to unmount first
+    QString driveObjPath;
+    quint64 blockSize = 0;
+    QStringList mountedChildren;
+    {
+        QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"),
+            QStringLiteral("/org/freedesktop/UDisks2"), QStringLiteral("org.freedesktop.DBus.ObjectManager"),
+            QStringLiteral("GetManagedObjects"));
+        QDBusMessage reply = bus.call(call, QDBus::Block, 800);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            const auto objects = qdbus_cast<UDisksObjectMap>(reply.arguments().at(0));
+            const QDBusObjectPath targetObj(blockObjectPath);
+            if (objects.contains(targetObj)) {
+                const QVariantMap blk = objects.value(targetObj).value(QStringLiteral("org.freedesktop.UDisks2.Block"));
+                driveObjPath = blk.value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
+                blockSize = blk.value(QStringLiteral("Size")).toULongLong();
+            }
+            for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) {
+                const UDisksInterfaceMap& ifaces = it.value();
+                if (!ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Filesystem")) ||
+                    !ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Block"))) {
+                    continue;
+                }
+                const QString objPath = it.key().path();
+                const QString blkDrive = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Block"))
+                    .value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
+                if (objPath != blockObjectPath && (driveObjPath.isEmpty() || blkDrive != driveObjPath))
+                    continue;
+                const QByteArrayList mps = qdbus_cast<QByteArrayList>(
+                    ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Filesystem")).value(QStringLiteral("MountPoints")));
+                if (!mps.isEmpty())
+                    mountedChildren.append(objPath);
+            }
+        }
+    }
+
+    const qint64 imgBytes = imgInfo.size();
+    if (blockSize > 0 && static_cast<quint64>(imgBytes) > blockSize) {
+        const QString err = I18n::instance()->tr(QStringLiteral("toast_write_img_too_large"));
+        emit imageWriteFinished(false, err);
+        emit driveError(err);
+        return;
+    }
+
+    const QString targetLabel = !driveName.isEmpty() ? driveName : QFileInfo(blockObjectPath).fileName();
+    m_imageWriteActive = true;
+    m_imageWriteProgress = 0.0;
+    m_imageWriteSpeed.clear();
+    m_imageWriteTargetName = targetLabel;
+    m_imageWriteStatus = I18n::instance()->tr(QStringLiteral("dlg_write_img_preparing"));
+    if (!m_writeCancelFlag)
+        m_writeCancelFlag = std::make_shared<std::atomic_bool>(false);
+    else
+        m_writeCancelFlag->store(false);
+    auto cancelFlag = m_writeCancelFlag;
+
+    const int jobId = m_fileOps
+        ? m_fileOps->beginExternalJob(
+              I18n::instance()->arg1(QStringLiteral("job_writing_image"), targetLabel),
+              imgInfo.fileName(),
+              true,
+              [this]() { cancelImageWrite(); })
+        : -1;
+    m_imageWriteJobId = jobId;
+    emit imageWriteStateChanged();
+
+    auto finishWrite = [this, jobId](bool ok, bool cancelled, const QString& errMsg) {
+        if (jobId > 0 && m_fileOps)
+            m_fileOps->finishExternalJob(jobId, !ok || cancelled);
+        m_imageWriteActive = false;
+        m_imageWriteJobId = -1;
+        m_imageWriteProgress = ok ? 1.0 : 0.0;
+        m_imageWriteSpeed.clear();
+        m_imageWriteStatus.clear();
+        emit imageWriteStateChanged();
+        refreshDrives();
+        if (ok) {
+            const QString doneMsg = I18n::instance()->tr(QStringLiteral("toast_write_img_done"));
+            emit imageWriteFinished(true, doneMsg);
+            emit toastMessage(doneMsg);
+        } else if (cancelled) {
+            const QString cMsg = I18n::instance()->tr(QStringLiteral("toast_write_img_cancelled"));
+            emit imageWriteFinished(false, cMsg);
+            emit toastMessage(cMsg);
+        } else {
+            emit imageWriteFinished(false, errMsg);
+            if (!errMsg.isEmpty())
+                emit driveError(errMsg);
+        }
+    };
+
+    auto openAndStream = std::make_shared<std::function<void()>>();
+    *openAndStream = [this, bus, imagePath, blockObjectPath, imgBytes, targetLabel, jobId, cancelFlag, finishWrite]() mutable {
+        if (cancelFlag->load()) {
+            finishWrite(false, true, QString());
+            return;
+        }
+        QDBusMessage openMsg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"),
+            blockObjectPath, QStringLiteral("org.freedesktop.UDisks2.Block"), QStringLiteral("OpenForRestore"));
+        openMsg << QVariantMap{};
+        auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(openMsg, 300000), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this, watcher, imagePath, imgBytes, targetLabel, jobId, cancelFlag, finishWrite](QDBusPendingCallWatcher*) {
+                watcher->deleteLater();
+                QDBusPendingReply<QDBusUnixFileDescriptor> reply = *watcher;
+                if (reply.isError()) {
+                    const QString ename = reply.error().name();
+                    const QString emsg = reply.error().message();
+                    if (isUserCancelledAuthError(ename, emsg) || cancelFlag->load())
+                        finishWrite(false, true, QString());
+                    else
+                        finishWrite(false, false, emsg.isEmpty() ? I18n::instance()->tr(QStringLiteral("toast_write_img_failed")) : emsg);
+                    return;
+                }
+
+                const QDBusUnixFileDescriptor dbusFd = reply.value();
+                const int dupFd = dbusFd.isValid() ? ::dup(dbusFd.fileDescriptor()) : -1;
+                if (dupFd < 0) {
+                    finishWrite(false, false, I18n::instance()->tr(QStringLiteral("toast_write_img_failed")));
+                    return;
+                }
+
+                QPointer<PlacesModel> self(this);
+                auto* thread = QThread::create([self, imagePath, dupFd, imgBytes, targetLabel, jobId, cancelFlag, finishWrite]() {
+                    QFile src(imagePath);
+                    if (!src.open(QIODevice::ReadOnly)) {
+                        ::close(dupFd);
+                        if (self) {
+                            QMetaObject::invokeMethod(self, [self, finishWrite]() {
+                                if (self)
+                                    finishWrite(false, false, I18n::instance()->tr(QStringLiteral("toast_write_img_failed")));
+                            }, Qt::QueuedConnection);
+                        }
+                        return;
+                    }
+
+                    constexpr qint64 kChunkBytes = 4 * 1024 * 1024;
+                    QByteArray buf(kChunkBytes, Qt::Uninitialized);
+                    qint64 writtenTotal = 0;
+                    bool ok = true;
+                    bool cancelled = false;
+                    QString errStr;
+
+                    QElapsedTimer totalTimer;
+                    totalTimer.start();
+                    QElapsedTimer uiTimer;
+                    uiTimer.start();
+
+                    while (writtenTotal < imgBytes) {
+                        if (cancelFlag->load()) {
+                            ok = false;
+                            cancelled = true;
+                            break;
+                        }
+                        const qint64 n = src.read(buf.data(), kChunkBytes);
+                        if (n < 0) {
+                            ok = false;
+                            errStr = src.errorString();
+                            break;
+                        }
+                        if (n == 0)
+                            break;
+
+                        qint64 off = 0;
+                        while (off < n) {
+                            if (cancelFlag->load()) {
+                                ok = false;
+                                cancelled = true;
+                                break;
+                            }
+                            const ssize_t w = ::write(dupFd, buf.constData() + off, static_cast<size_t>(n - off));
+                            if (w < 0) {
+                                if (errno == EINTR)
+                                    continue;
+                                ok = false;
+                                errStr = QString::fromLocal8Bit(std::strerror(errno));
+                                break;
+                            }
+                            off += static_cast<qint64>(w);
+                        }
+                        if (!ok)
+                            break;
+
+                        writtenTotal += n;
+                        if (uiTimer.elapsed() >= 150 || writtenTotal >= imgBytes) {
+                            uiTimer.restart();
+                            const qreal frac = imgBytes > 0 ? std::clamp(static_cast<qreal>(writtenTotal) / imgBytes, 0.0, 1.0) : 0.0;
+                            const qint64 ms = std::max<qint64>(1, totalTimer.elapsed());
+                            const qint64 bps = (writtenTotal * 1000) / ms;
+                            const QString speedStr = formatBytes(bps) + QStringLiteral("/s");
+                            const QString detailStr = QStringLiteral("%1 / %2")
+                                .arg(formatBytes(writtenTotal), formatBytes(imgBytes));
+                            if (self) {
+                                QMetaObject::invokeMethod(self, [self, jobId, frac, speedStr, detailStr]() {
+                                    if (!self)
+                                        return;
+                                    self->m_imageWriteProgress = frac;
+                                    self->m_imageWriteSpeed = speedStr;
+                                    self->m_imageWriteStatus = detailStr;
+                                    emit self->imageWriteStateChanged();
+                                    if (jobId > 0 && self->m_fileOps)
+                                        self->m_fileOps->updateExternalJob(jobId, detailStr, frac, speedStr, false);
+                                }, Qt::QueuedConnection);
+                            }
+                        }
+                    }
+
+                    if (ok) {
+                        if (self) {
+                            QMetaObject::invokeMethod(self, [self, jobId]() {
+                                if (!self)
+                                    return;
+                                self->m_imageWriteStatus = I18n::instance()->tr(QStringLiteral("dlg_write_img_syncing"));
+                                self->m_imageWriteProgress = 1.0;
+                                emit self->imageWriteStateChanged();
+                                if (jobId > 0 && self->m_fileOps) {
+                                    self->m_fileOps->updateExternalJob(jobId, self->m_imageWriteStatus, 1.0, QString(), true);
+                                }
+                            }, Qt::QueuedConnection);
+                        }
+                        ::fsync(dupFd);
+                    }
+                    ::close(dupFd);
+
+                    if (self) {
+                        QMetaObject::invokeMethod(self, [self, ok, cancelled, errStr, finishWrite]() {
+                            if (self)
+                                finishWrite(ok, cancelled, errStr);
+                        }, Qt::QueuedConnection);
+                    }
+                });
+                connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+                thread->start();
+            });
+    };
+
+    if (mountedChildren.isEmpty()) {
+        (*openAndStream)();
+        return;
+    }
+
+    auto remaining = std::make_shared<QStringList>(mountedChildren);
+    auto unmountNext = std::make_shared<std::function<void()>>();
+    *unmountNext = [this, bus, remaining, unmountNext, openAndStream, cancelFlag, finishWrite]() mutable {
+        if (cancelFlag->load()) {
+            finishWrite(false, true, QString());
+            return;
+        }
+        if (remaining->isEmpty()) {
+            (*openAndStream)();
+            return;
+        }
+        const QString fsObj = remaining->takeFirst();
+        QDBusMessage umMsg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.UDisks2"),
+            fsObj, QStringLiteral("org.freedesktop.UDisks2.Filesystem"), QStringLiteral("Unmount"));
+        umMsg << QVariantMap{};
+        auto* w = new QDBusPendingCallWatcher(bus.asyncCall(umMsg), this);
+        connect(w, &QDBusPendingCallWatcher::finished, this, [w, unmountNext, finishWrite](QDBusPendingCallWatcher*) {
+            w->deleteLater();
+            QDBusPendingReply<> r = *w;
+            if (r.isError() && !r.error().name().contains(QLatin1String("NotMounted"), Qt::CaseInsensitive)) {
+                const QString emsg = r.error().message();
+                finishWrite(false, isUserCancelledAuthError(r.error().name(), emsg), emsg);
+                return;
+            }
+            (*unmountNext)();
+        });
+    };
+    (*unmountNext)();
 }
 
 } // namespace nest::core

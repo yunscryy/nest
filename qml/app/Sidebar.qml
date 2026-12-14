@@ -14,6 +14,7 @@ ColumnLayout {
     required property PlacesModel placesModel
     required property FileOpsManager fileOps
     property var dragController: null
+    property bool compact: false
     property bool settingsActive: false
     property bool showSettings: true
     property bool hideTrash: false
@@ -197,7 +198,85 @@ ColumnLayout {
 
     spacing: Tokens.spacing.small
 
+    component SettingsBtnCard: StyledRect {
+        Layout.fillWidth: true
+        implicitHeight: Tokens.dp(48)
+
+        color: root.settingsActive ? Colours.palette.m3secondaryContainer : Colours.layer(Colours.palette.m3surfaceContainerHigh, 2)
+        radius: settingsState.pressed ? Tokens.rounding.medium : (root.compact ? Math.round(height * 0.5) : Tokens.rounding.extraLarge)
+
+        Behavior on radius {
+            Anim {
+                type: Anim.FastSpatial
+            }
+        }
+        Behavior on color {
+            CAnim {}
+        }
+
+        StateLayer {
+            id: settingsState
+
+            anchors.fill: parent
+            radius: parent.radius
+            color: root.settingsActive ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+            onClicked: root.settingsClicked()
+        }
+
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: root.compact ? 0 : Tokens.padding.small
+            anchors.rightMargin: root.compact ? 0 : Tokens.padding.medium
+            spacing: root.compact ? 0 : Tokens.spacing.medium
+
+            Item { Layout.fillWidth: true; visible: root.compact }
+
+            StyledRect {
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: Tokens.dp(32)
+                implicitHeight: Tokens.dp(32)
+                radius: Tokens.rounding.full
+                color: root.settingsActive ? Colours.palette.m3primary : Colours.palette.m3secondaryContainer
+
+                MaterialIcon {
+                    anchors.centerIn: parent
+                    text: "settings"
+                    color: root.settingsActive ? Colours.palette.m3onPrimary : Colours.palette.m3onSecondaryContainer
+                    fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                    grade: 25
+                    fill: 1
+                }
+            }
+
+            Item { Layout.fillWidth: true; visible: root.compact }
+
+            TextMetrics {
+                id: settingsTxtMetrics
+                font: Tokens.font.body.medium
+                text: Tr.empty + Tr.tr("settings")
+            }
+
+            StyledText {
+                visible: !root.compact
+                Layout.fillWidth: true
+                text: settingsTxtMetrics.text
+                font: Tokens.font.body.medium
+                color: root.settingsActive ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                elide: Text.ElideRight
+            }
+
+            MaterialIcon {
+                visible: !root.compact && root.width >= (settingsTxtMetrics.width + Tokens.dp(106))
+                text: "chevron_right"
+                fontStyle: Tokens.font.icon.small
+                color: root.settingsActive ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
+            }
+        }
+    }
+
     Item {
+        id: sidebarBody
+
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.topMargin: -Tokens.padding.small
@@ -240,6 +319,28 @@ ColumnLayout {
             anchors.left: parent.left
             anchors.right: parent.right
             spacing: Tokens.spacing.extraSmall
+
+            SettingsBtnCard {
+                id: settingsCardTop
+
+                visible: root.showSettings && AppController.sidebarSettingsPosition === "top"
+            }
+
+            SectionHeader {
+                visible: root.showSettings && AppController.sidebarSettingsPosition === "top" && placesList.count > 0 && !root.compact
+                text: Tr.empty + Tr.tr("section_main_places")
+            }
+
+            Rectangle {
+                visible: root.showSettings && AppController.sidebarSettingsPosition === "top" && placesList.count > 0 && root.compact
+                Layout.fillWidth: true
+                Layout.leftMargin: Tokens.dp(10)
+                Layout.rightMargin: Tokens.dp(10)
+                Layout.topMargin: Tokens.dp(2)
+                Layout.bottomMargin: Tokens.dp(2)
+                implicitHeight: 1
+                color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+            }
 
             // Places (Tall M3E connected stack with concentric 8px icon insets)
             ListView {
@@ -294,12 +395,13 @@ ColumnLayout {
                     readonly property bool isDropTarget: path !== "recent:///"
                         && root.dragController !== null
                         && root.dragController.anyActive
+                        && root.dragController.hoveredTargetZone === "sidebar"
                         && root.dragController.hoveredTargetPath === path
-                    readonly property real stepY: 48 + placesList.spacing
+                    readonly property real stepY: Tokens.dp(48) + placesList.spacing
 
                     width: placesList.width
-                    height: 48
-                    implicitHeight: 48
+                    height: Tokens.dp(48)
+                    implicitHeight: Tokens.dp(48)
                     z: isBeingDragged ? 20 : 0
                     scale: isBeingDragged ? 1.02 : 1.0
 
@@ -339,11 +441,12 @@ ColumnLayout {
                     }
                     border.width: isDropTarget ? 1.5 : 0
                     border.color: Colours.palette.m3primary
+                    readonly property real outerR: root.compact ? Math.round(height * 0.5) : Tokens.rounding.extraLarge
 
-                    topLeftRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isFirst ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    topRightRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isFirst ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    bottomLeftRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isLast ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    bottomRightRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isLast ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
+                    topLeftRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isFirst ? outerR : Tokens.rounding.extraSmall
+                    topRightRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isFirst ? outerR : Tokens.rounding.extraSmall
+                    bottomLeftRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isLast ? outerR : Tokens.rounding.extraSmall
+                    bottomRightRadius: placeState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isLast ? outerR : Tokens.rounding.extraSmall
 
                     RadiusBehavior on topLeftRadius {}
                     RadiusBehavior on topRightRadius {}
@@ -444,14 +547,16 @@ ColumnLayout {
 
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: Tokens.padding.small
-                        anchors.rightMargin: Tokens.padding.medium
-                        spacing: Tokens.spacing.medium
+                        anchors.leftMargin: root.compact ? 0 : Tokens.padding.small
+                        anchors.rightMargin: root.compact ? 0 : Tokens.padding.medium
+                        spacing: root.compact ? 0 : Tokens.spacing.medium
+
+                        Item { Layout.fillWidth: true; visible: root.compact }
 
                         StyledRect {
                             Layout.alignment: Qt.AlignVCenter
-                            implicitWidth: 32
-                            implicitHeight: 32
+                            implicitWidth: Tokens.dp(32)
+                            implicitHeight: Tokens.dp(32)
                             radius: Tokens.rounding.full
                             color: placeCard.isBeingDragged
                                 ? Qt.alpha(Colours.palette.m3onPrimaryContainer, 0.14)
@@ -459,7 +564,6 @@ ColumnLayout {
 
                             MaterialIcon {
                                 anchors.centerIn: parent
-                                anchors.verticalCenterOffset: 0.5
                                 text: placeCard.icon
                                 color: placeCard.isBeingDragged
                                     ? Colours.palette.m3onPrimaryContainer
@@ -470,7 +574,16 @@ ColumnLayout {
                             }
                         }
 
+                        Item { Layout.fillWidth: true; visible: root.compact }
+
+                        TextMetrics {
+                            id: placeTxtMetrics
+                            font: Tokens.font.body.medium
+                            text: placeCard.label
+                        }
+
                         StyledText {
+                            visible: !root.compact
                             Layout.fillWidth: true
                             text: placeCard.label
                             font: Tokens.font.body.medium
@@ -481,9 +594,9 @@ ColumnLayout {
                         }
 
                         StyledRect {
-                            visible: placeCard.badgeCount > 0
-                            implicitHeight: 24
-                            implicitWidth: Math.max(24, badgeLbl.implicitWidth + 12)
+                            visible: !root.compact && placeCard.badgeCount > 0 && root.width >= (placeTxtMetrics.width + Math.max(Tokens.dp(24), badgeLbl.implicitWidth + Tokens.dp(12)) + Tokens.dp(92))
+                            implicitHeight: Tokens.dp(24)
+                            implicitWidth: Math.max(Tokens.dp(24), badgeLbl.implicitWidth + Tokens.dp(12))
                             radius: Tokens.rounding.full
                             color: placeCard.isBeingDragged
                                 ? Colours.palette.m3onPrimaryContainer
@@ -506,8 +619,19 @@ ColumnLayout {
 
             // Bookmarks
             SectionHeader {
-                visible: bmList.count > 0
+                visible: bmList.count > 0 && !root.compact
                 text: Tr.empty + Tr.tr("section_bookmarks")
+            }
+
+            Rectangle {
+                visible: bmList.count > 0 && root.compact
+                Layout.fillWidth: true
+                Layout.leftMargin: Tokens.dp(10)
+                Layout.rightMargin: Tokens.dp(10)
+                Layout.topMargin: Tokens.dp(2)
+                Layout.bottomMargin: Tokens.dp(2)
+                implicitHeight: 1
+                color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
             }
 
             ListView {
@@ -558,12 +682,13 @@ ColumnLayout {
                     readonly property bool isBeingDragged: root.bmDragging && root.bmDragFrom === index
                     readonly property bool isDropTarget: root.dragController !== null
                         && root.dragController.anyActive
+                        && root.dragController.hoveredTargetZone === "sidebar"
                         && root.dragController.hoveredTargetPath === path
-                    readonly property real stepY: 48 + bmList.spacing
+                    readonly property real stepY: Tokens.dp(48) + bmList.spacing
 
                     width: bmList.width
-                    height: 48
-                    implicitHeight: 48
+                    height: Tokens.dp(48)
+                    implicitHeight: Tokens.dp(48)
                     z: isBeingDragged ? 20 : 0
                     scale: isBeingDragged ? 1.02 : 1.0
 
@@ -605,11 +730,12 @@ ColumnLayout {
                     }
                     border.width: isDropTarget ? 1.5 : 0
                     border.color: Colours.palette.m3primary
+                    readonly property real outerR: root.compact ? Math.round(height * 0.5) : Tokens.rounding.extraLarge
 
-                    topLeftRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isFirst ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    topRightRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isFirst ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    bottomLeftRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isLast ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    bottomRightRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? Tokens.rounding.extraLarge : isLast ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
+                    topLeftRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isFirst ? outerR : Tokens.rounding.extraSmall
+                    topRightRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isFirst ? outerR : Tokens.rounding.extraSmall
+                    bottomLeftRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isLast ? outerR : Tokens.rounding.extraSmall
+                    bottomRightRadius: bmState.pressed ? Tokens.rounding.medium : (selected || isBeingDragged) ? outerR : isLast ? outerR : Tokens.rounding.extraSmall
 
                     RadiusBehavior on topLeftRadius {}
                     RadiusBehavior on topRightRadius {}
@@ -699,14 +825,16 @@ ColumnLayout {
 
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: Tokens.padding.small
-                        anchors.rightMargin: Tokens.padding.medium
-                        spacing: Tokens.spacing.medium
+                        anchors.leftMargin: root.compact ? 0 : Tokens.padding.small
+                        anchors.rightMargin: root.compact ? 0 : Tokens.padding.medium
+                        spacing: root.compact ? 0 : Tokens.spacing.medium
+
+                        Item { Layout.fillWidth: true; visible: root.compact }
 
                         StyledRect {
                             Layout.alignment: Qt.AlignVCenter
-                            implicitWidth: 32
-                            implicitHeight: 32
+                            implicitWidth: Tokens.dp(32)
+                            implicitHeight: Tokens.dp(32)
                             radius: Tokens.rounding.full
                             color: bmCard.isBeingDragged
                                 ? Qt.alpha(Colours.palette.m3onPrimaryContainer, 0.14)
@@ -714,6 +842,7 @@ ColumnLayout {
 
                             MaterialIcon {
                                 anchors.centerIn: parent
+                                visible: !root.compact
                                 text: "bookmark"
                                 color: bmCard.isBeingDragged
                                     ? Colours.palette.m3onPrimaryContainer
@@ -722,9 +851,27 @@ ColumnLayout {
                                 grade: 25
                                 fill: 1
                             }
+
+                            StyledText {
+                                anchors.centerIn: parent
+                                visible: root.compact
+                                text: {
+                                    const s = String(bmCard.label || "").trim();
+                                    return s.length > 0 ? s.charAt(0).toUpperCase() : "•";
+                                }
+                                font.family: "Nunito ExtraBold"
+                                font.weight: Font.Normal
+                                font.pixelSize: Math.round(16 * Tokens.uiScale)
+                                color: bmCard.isBeingDragged
+                                    ? Colours.palette.m3onPrimaryContainer
+                                    : (bmCard.selected ? Colours.palette.m3onPrimary : Colours.palette.m3onSecondaryContainer)
+                            }
                         }
 
+                        Item { Layout.fillWidth: true; visible: root.compact }
+
                         StyledText {
+                            visible: !root.compact
                             Layout.fillWidth: true
                             text: bmCard.label
                             font: Tokens.font.body.medium
@@ -737,10 +884,21 @@ ColumnLayout {
                 }
             }
 
-            // Deduplicated Drives with Caelestia Performance-style straight StyledProgressBar
+            // Deduplicated Drives with Caelestia Performance-style straight StyledProgressBar / compact CircularProgress
             SectionHeader {
-                visible: drvList.count > 0
+                visible: drvList.count > 0 && !root.compact
                 text: Tr.empty + Tr.tr("section_drives")
+            }
+
+            Rectangle {
+                visible: drvList.count > 0 && root.compact
+                Layout.fillWidth: true
+                Layout.leftMargin: Tokens.dp(10)
+                Layout.rightMargin: Tokens.dp(10)
+                Layout.topMargin: Tokens.dp(2)
+                Layout.bottomMargin: Tokens.dp(2)
+                implicitHeight: 1
+                color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
             }
 
             ListView {
@@ -837,11 +995,12 @@ ColumnLayout {
                     readonly property bool isDropTarget: isMounted
                         && root.dragController !== null
                         && root.dragController.anyActive
+                        && root.dragController.hoveredTargetZone === "sidebar"
                         && root.dragController.hoveredTargetPath === mountPoint
 
                     width: drvList.width
-                    height: drvCol.implicitHeight + Tokens.padding.medium * 2
-                    implicitHeight: drvCol.implicitHeight + Tokens.padding.medium * 2
+                    height: root.compact ? Tokens.dp(48) : (drvCol.implicitHeight + Tokens.padding.medium * 2)
+                    implicitHeight: height
 
                     color: {
                         if (isDropTarget)
@@ -850,11 +1009,12 @@ ColumnLayout {
                     }
                     border.width: isDropTarget ? 1.5 : 0
                     border.color: Colours.palette.m3primary
+                    readonly property real outerR: root.compact ? Math.round(height * 0.5) : Tokens.rounding.extraLarge
 
-                    topLeftRadius: drvState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.extraLarge : isFirst ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    topRightRadius: drvState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.extraLarge : isFirst ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    bottomLeftRadius: drvState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.extraLarge : isLast ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-                    bottomRightRadius: drvState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.extraLarge : isLast ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
+                    topLeftRadius: drvState.pressed ? Tokens.rounding.medium : selected ? outerR : isFirst ? outerR : Tokens.rounding.extraSmall
+                    topRightRadius: drvState.pressed ? Tokens.rounding.medium : selected ? outerR : isFirst ? outerR : Tokens.rounding.extraSmall
+                    bottomLeftRadius: drvState.pressed ? Tokens.rounding.medium : selected ? outerR : isLast ? outerR : Tokens.rounding.extraSmall
+                    bottomRightRadius: drvState.pressed ? Tokens.rounding.medium : selected ? outerR : isLast ? outerR : Tokens.rounding.extraSmall
 
                     RadiusBehavior on topLeftRadius {}
                     RadiusBehavior on topRightRadius {}
@@ -899,38 +1059,86 @@ ColumnLayout {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: Tokens.padding.medium
-                        anchors.rightMargin: Tokens.padding.medium
-                        spacing: Tokens.spacing.small
+                        anchors.leftMargin: root.compact ? 0 : Tokens.padding.medium
+                        anchors.rightMargin: root.compact ? 0 : Tokens.padding.medium
+                        spacing: root.compact ? 0 : Tokens.spacing.small
 
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: Tokens.spacing.medium
+                            spacing: root.compact ? 0 : Tokens.spacing.medium
 
-                            StyledRect {
+                            Item { Layout.fillWidth: true; visible: root.compact }
+
+                            Item {
+                                readonly property bool showRing: root.compact
+                                    && drvCard.isMounted
+                                    && drvCard.bytesTotal > 0
+                                    && !drvCard.isLoop
+                                    && !drvCard.isReadOnly
+
                                 Layout.alignment: Qt.AlignVCenter
-                                implicitWidth: 32
-                                implicitHeight: 32
-                                radius: Tokens.rounding.full
-                                color: drvCard.selected
-                                    ? Colours.palette.m3primary
-                                    : (drvCard.locked ? Colours.palette.m3tertiaryContainer : Colours.palette.m3secondaryContainer)
+                                implicitWidth: root.compact ? Tokens.dp(38) : Tokens.dp(32)
+                                implicitHeight: implicitWidth
 
-                                MaterialIcon {
+                                CircularProgress {
+                                    anchors.fill: parent
+                                    visible: parent.showRing
+                                    implicitSize: Tokens.dp(38)
+                                    strokeWidth: Tokens.dp(3)
+                                    padding: 0
+                                    spacing: Tokens.dp(2)
+                                    startAngle: -225
+                                    sweepAngle: 270
+                                    wavy: false
+                                    value: parent.showRing ? drvCard.ratio : 0
+                                    fgColour: drvCard.ratio > 0.9 ? Colours.palette.m3error : Colours.palette.m3primary
+                                    bgColour: drvCard.selected
+                                        ? Qt.alpha(Colours.palette.m3onSecondaryContainer, 0.22)
+                                        : Colours.palette.m3secondaryContainer
+                                }
+
+                                StyledRect {
                                     anchors.centerIn: parent
-                                    text: drvCard.icon
+                                    width: parent.showRing ? Tokens.dp(24) : Tokens.dp(32)
+                                    height: width
+                                    radius: Tokens.rounding.full
                                     color: drvCard.selected
-                                        ? Colours.palette.m3onPrimary
-                                        : (drvCard.locked ? Colours.palette.m3onTertiaryContainer : Colours.palette.m3onSecondaryContainer)
-                                    fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                    grade: 25
-                                    fill: 1
+                                        ? Colours.palette.m3primary
+                                        : (drvCard.locked ? Colours.palette.m3tertiaryContainer : Colours.palette.m3secondaryContainer)
+
+                                    MaterialIcon {
+                                        anchors.centerIn: parent
+                                        text: drvCard.icon
+                                        color: drvCard.selected
+                                            ? Colours.palette.m3onPrimary
+                                            : (drvCard.locked ? Colours.palette.m3onTertiaryContainer : Colours.palette.m3onSecondaryContainer)
+                                        fontStyle: parent.parent.showRing
+                                            ? Tokens.font.icon.size(14 * Tokens.uiScale).build()
+                                            : Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                                        grade: 25
+                                        fill: 1
+                                    }
                                 }
                             }
 
+                            Item { Layout.fillWidth: true; visible: root.compact }
+
                             ColumnLayout {
+                                visible: !root.compact
                                 Layout.fillWidth: true
                                 spacing: 0
+
+                                TextMetrics {
+                                    id: drvNameMetrics
+                                    font: Tokens.font.body.medium
+                                    text: drvCard.name
+                                }
+
+                                TextMetrics {
+                                    id: drvUsageMetrics
+                                    font: Tokens.font.label.small
+                                    text: drvCard.formattedUsage
+                                }
 
                                 StyledText {
                                     Layout.fillWidth: true
@@ -952,15 +1160,17 @@ ColumnLayout {
                             IconButton {
                                 readonly property bool isUsbOrCard: drvCard.isUsbOrCard
                                 readonly property bool canUnmount: Boolean(drvCard.isMounted && drvCard.mountPoint !== "/")
-                                visible: drvCard.isMounted
+                                visible: !root.compact
+                                    && drvCard.isMounted
                                     && !drvCard.locked
                                     && (isUsbOrCard || canUnmount)
                                     && drvCard.dbusObjectPath.length > 0
+                                    && root.width >= (Math.max(drvNameMetrics.width, drvUsageMetrics.width) + Tokens.dp(116))
                                 icon: isUsbOrCard ? "eject" : "link_off"
                                 type: IconButton.Text
                                 isRound: true
-                                padding: 4
-                                font: Tokens.font.icon.size(14).build()
+                                padding: Tokens.dp(4)
+                                font: Tokens.font.icon.size(14 * Tokens.uiScale).build()
                                 onClicked: {
                                     if (isUsbOrCard)
                                         root.ejectDriveRequested(drvCard.toDriveObject());
@@ -970,9 +1180,9 @@ ColumnLayout {
                             }
                         }
 
-                        // Official Caelestia Dashboard Performance straight M3E StyledProgressBar
                         StyledProgressBar {
-                            visible: drvCard.isMounted
+                            visible: !root.compact
+                                && drvCard.isMounted
                                 && drvCard.bytesTotal > 0
                                 && !drvCard.isLoop
                                 && !drvCard.isReadOnly
@@ -1006,68 +1216,10 @@ ColumnLayout {
     }
 
     // Pinned M3E Settings button at bottom of Sidebar
-    StyledRect {
+    SettingsBtnCard {
         id: settingsCard
 
-        visible: root.showSettings && AppController.showSidebarSettingsButton
-        Layout.fillWidth: true
-        implicitHeight: Tokens.dp(48)
-
-        color: root.settingsActive ? Colours.palette.m3secondaryContainer : Colours.layer(Colours.palette.m3surfaceContainerHigh, 2)
-        radius: settingsState.pressed ? Tokens.rounding.medium : Tokens.rounding.extraLarge
-
-        Behavior on radius {
-            Anim {
-                type: Anim.FastSpatial
-            }
-        }
-
-        StateLayer {
-            id: settingsState
-
-            anchors.fill: parent
-            radius: parent.radius
-            color: root.settingsActive ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
-            onClicked: root.settingsClicked()
-        }
-
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: Tokens.padding.small
-            anchors.rightMargin: Tokens.padding.medium
-            spacing: Tokens.spacing.medium
-
-            StyledRect {
-                Layout.alignment: Qt.AlignVCenter
-                implicitWidth: Tokens.dp(32)
-                implicitHeight: Tokens.dp(32)
-                radius: Tokens.rounding.full
-                color: root.settingsActive ? Colours.palette.m3primary : Colours.palette.m3secondaryContainer
-
-                MaterialIcon {
-                    anchors.centerIn: parent
-                    text: "settings"
-                    color: root.settingsActive ? Colours.palette.m3onPrimary : Colours.palette.m3onSecondaryContainer
-                    fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                    grade: 25
-                    fill: 1
-                }
-            }
-
-            StyledText {
-                Layout.fillWidth: true
-                text: Tr.empty + Tr.tr("settings")
-                font: Tokens.font.body.medium
-                color: root.settingsActive ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
-                elide: Text.ElideRight
-            }
-
-            MaterialIcon {
-                text: "chevron_right"
-                fontStyle: Tokens.font.icon.small
-                color: root.settingsActive ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
-            }
-        }
+        visible: root.showSettings && AppController.sidebarSettingsPosition !== "top"
     }
 
     component RadiusBehavior: Behavior {

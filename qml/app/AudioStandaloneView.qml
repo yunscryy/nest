@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Effects
+import QtQuick.Window
 import M3Shapes
 import Nest.Core
 import Nest.Components
@@ -14,6 +15,7 @@ Item {
     property real topRightReserve: 0
     property real topHeaderTopMargin: Tokens.padding.medium
     property bool showBackButton: false
+    property bool closeTabMode: false
 
     signal closeRequested()
 
@@ -32,7 +34,6 @@ Item {
     readonly property real counterBarHeight: Tokens.dp(36)
 
     onTrackPathChanged: {
-        barsCanvas.requestPaint();
         if (!trackPath) {
             _lastAnimPath = "";
             return;
@@ -72,24 +73,6 @@ Item {
         }
     }
 
-    Connections {
-        target: root.dock ? root.dock.audioSpectrum : null
-        function onValuesChanged(): void {
-            barsCanvas.requestPaint();
-        }
-    }
-
-    Connections {
-        target: Colours.palette
-        function onColorsChanged(): void {
-            barsCanvas.requestPaint();
-        }
-    }
-
-    onCookieRotChanged: barsCanvas.requestPaint()
-    onVisSizeChanged: barsCanvas.requestPaint()
-    onVisibleChanged: if (visible) barsCanvas.requestPaint()
-
     // Right-click anywhere in standalone audio window opens context menu
     MouseArea {
         anchors.fill: parent
@@ -125,8 +108,218 @@ Item {
             font: Tokens.font.label.medium
             horizontalPadding: Tokens.padding.medium
             verticalPadding: Tokens.padding.extraSmall
-            stateLayer.enabled: false
+            stateLayer.enabled: true
             text: root.dock ? ((root.dock.currentIndex + 1) + " / " + root.dock.tracks.length) : ""
+            onClicked: audioJumpPopover.expanded = !audioJumpPopover.expanded
+
+            MouseArea {
+                id: audioJumpPopover
+
+                property bool expanded: false
+                property int anchorTick: 0
+                property var titleCache: ({})
+
+                function resolveTrackTitle(item: var): string {
+                    if (!item)
+                        return "";
+                    const p = String(item.path || "");
+                    if (p.length > 0) {
+                        if (titleCache[p] !== undefined)
+                            return titleCache[p];
+                        const meta = AppController.readAudioMeta(p);
+                        const metaTitle = meta && meta.title ? String(meta.title).trim() : "";
+                        if (metaTitle.length > 0) {
+                            titleCache[p] = metaTitle;
+                            return metaTitle;
+                        }
+                    }
+                    if (item.baseName && String(item.baseName).length > 0)
+                        return String(item.baseName);
+                    const raw = String(item.displayName || item.name || "");
+                    const dot = raw.lastIndexOf(".");
+                    if (dot > 0) {
+                        const ext = raw.substring(dot + 1);
+                        if (ext.length >= 1 && ext.length <= 12 && !/\s/.test(ext) && /[a-zA-Z]/.test(ext))
+                            return raw.substring(0, dot);
+                    }
+                    return raw;
+                }
+
+                Connections {
+                    target: root.dock
+
+                    function onTracksChanged(): void {
+                        audioJumpPopover.titleCache = ({});
+                    }
+                }
+
+                parent: counterPill.Window.window ? counterPill.Window.window.contentItem : root
+                anchors.fill: parent
+                z: 960
+                enabled: expanded
+                visible: opacity > 0.01
+                opacity: expanded ? 1 : 0
+                acceptedButtons: Qt.AllButtons
+                hoverEnabled: expanded
+                onClicked: expanded = false
+                onExpandedChanged: {
+                    if (expanded) {
+                        anchorTick++;
+                        Qt.callLater(() => {
+                            if (root.dock && root.dock.currentIndex >= 0 && root.dock.currentIndex < audioJumpList.count)
+                                audioJumpList.positionViewAtIndex(root.dock.currentIndex, ListView.Center);
+                        });
+                    }
+                }
+
+                Behavior on opacity {
+                    Anim {
+                        type: Anim.FastEffects
+                    }
+                }
+
+                Elevation {
+                    x: {
+                        const _t = audioJumpPopover.anchorTick;
+                        if (!audioJumpPopover.parent)
+                            return 0;
+                        const raw = counterPill.mapToItem(audioJumpPopover.parent, counterPill.width - width, 0).x;
+                        return Math.max(Tokens.padding.small, Math.min(raw, audioJumpPopover.parent.width - width - Tokens.padding.small));
+                    }
+                    y: {
+                        const _t = audioJumpPopover.anchorTick;
+                        if (!audioJumpPopover.parent)
+                            return 0;
+                        const raw = counterPill.mapToItem(audioJumpPopover.parent, 0, counterPill.height).y + Tokens.spacing.small;
+                        return Math.max(Tokens.padding.small, Math.min(raw, audioJumpPopover.parent.height - height - Tokens.padding.small));
+                    }
+                    radius: Tokens.rounding.large
+                    level: 3
+                    implicitWidth: Tokens.dp(276)
+                    implicitHeight: Math.min(Tokens.dp(320), audioJumpList.contentHeight) + Tokens.padding.small * 2
+
+                    transform: Scale {
+                        yScale: audioJumpPopover.expanded ? 1 : 0.85
+                        origin.y: 0
+
+                        Behavior on yScale {
+                            Anim {
+                                type: Anim.FastSpatial
+                            }
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.AllButtons
+                        onWheel: e => e.accepted = true
+                    }
+
+                    StyledRect {
+                        anchors.fill: parent
+                        radius: parent.radius
+                        color: Colours.palette.m3surfaceContainerLow
+                        border.width: 1
+                        border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+
+                        VerticalFadeListView {
+                            id: audioJumpList
+
+                            anchors.fill: parent
+                            anchors.margins: Tokens.padding.small
+                            spacing: 2
+                            clip: true
+                            model: root.dock ? root.dock.tracks : []
+
+                            SmoothWheelHandler {
+                                flickable: audioJumpList
+                            }
+
+                            StyledScrollBar.vertical: StyledScrollBar {
+                                flickable: audioJumpList
+                            }
+
+                            delegate: StyledRect {
+                                id: audioJumpRow
+
+                                required property int index
+                                required property var modelData
+                                readonly property bool isCurrent: root.dock && index === root.dock.currentIndex
+                                readonly property string trackPath: String((modelData && modelData.path) || "")
+                                readonly property string cleanLabel: audioJumpPopover.resolveTrackTitle(modelData)
+
+                                width: audioJumpList.width
+                                height: Tokens.dp(40)
+                                radius: Tokens.rounding.medium
+                                color: isCurrent ? Colours.palette.m3secondaryContainer : "transparent"
+
+                                StateLayer {
+                                    radius: parent.radius
+                                    color: audioJumpRow.isCurrent ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                                    onClicked: {
+                                        if (root.dock)
+                                            root.dock.loadTrackAt(audioJumpRow.index);
+                                        audioJumpPopover.expanded = false;
+                                    }
+                                }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: Tokens.padding.small
+                                    anchors.rightMargin: Tokens.padding.small
+                                    spacing: Tokens.spacing.small
+
+                                    StyledClippingRect {
+                                        Layout.preferredWidth: Tokens.dp(28)
+                                        Layout.preferredHeight: Tokens.dp(28)
+                                        Layout.alignment: Qt.AlignVCenter
+                                        radius: Tokens.rounding.small
+                                        color: Colours.palette.m3surfaceContainerHighest
+
+                                        MaterialIcon {
+                                            anchors.centerIn: parent
+                                            visible: audioJumpCover.status !== Image.Ready
+                                            text: "music_note"
+                                            fontStyle: Tokens.font.icon.small
+                                            color: audioJumpRow.isCurrent ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                                        }
+
+                                        Image {
+                                            id: audioJumpCover
+
+                                            anchors.fill: parent
+                                            asynchronous: true
+                                            cache: true
+                                            smooth: true
+                                            fillMode: Image.PreserveAspectCrop
+                                            sourceSize.width: 64
+                                            sourceSize.height: 64
+                                            source: audioJumpRow.trackPath.length > 0
+                                                ? ("image://nest-thumb/" + encodeURIComponent(audioJumpRow.trackPath))
+                                                : ""
+                                        }
+                                    }
+
+                                    StyledText {
+                                        Layout.fillWidth: true
+                                        text: audioJumpRow.cleanLabel
+                                        font: audioJumpRow.isCurrent ? Tokens.font.label.medium : Tokens.font.body.small
+                                        color: audioJumpRow.isCurrent ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                                        elide: Text.ElideRight
+                                    }
+
+                                    StyledText {
+                                        text: (audioJumpRow.index + 1)
+                                        font: Tokens.font.mono.small
+                                        color: audioJumpRow.isCurrent ? Colours.palette.m3primary : Colours.palette.m3outline
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -153,6 +346,28 @@ Item {
             implicitHeight: Math.max(root.counterBarHeight, topHeaderRow.implicitHeight)
             height: implicitHeight
 
+            MouseArea {
+                anchors.fill: parent
+                z: -1
+                visible: root.isStandalone && !AppController.nativeTilingWm
+                enabled: root.isStandalone && !AppController.nativeTilingWm
+                acceptedButtons: Qt.LeftButton
+                onPressed: {
+                    const w = root.Window.window;
+                    if (w)
+                        w.startSystemMove();
+                }
+                onDoubleClicked: {
+                    const w = root.Window.window;
+                    if (!w)
+                        return;
+                    if (w.visibility === Window.Maximized)
+                        w.showNormal();
+                    else
+                        w.showMaximized();
+                }
+            }
+
             RowLayout {
                 id: topHeaderRow
 
@@ -168,7 +383,7 @@ Item {
                     implicitHeight: Tokens.dp(36)
                     padding: 0
                     font: Tokens.font.icon.size(20 * Tokens.uiScale).build()
-                    icon: "arrow_back"
+                    icon: root.closeTabMode ? "close" : "arrow_back"
                     type: IconButton.Text
                     isRound: true
                     onClicked: root.closeRequested()
@@ -222,44 +437,18 @@ Item {
                 width: root.visSize
                 height: root.visSize
 
-                Canvas {
-                    id: barsCanvas
+                RadialEqualizerItem {
+                    id: barsEq
 
                     anchors.fill: parent
-                    antialiasing: true
-
-                    onPaint: {
-                        const ctx = getContext("2d");
-                        ctx.clearRect(0, 0, width, height);
-
-                        const cx = width * 0.5;
-                        const cy = height * 0.5;
-                        const bars = root.barCount;
-                        const vals = (root.dock && root.dock.audioSpectrum) ? root.dock.audioSpectrum.values : [];
-                        const barSpacing = Tokens.spacing.medium * root.scaleFactor;
-                        const strokeW = Math.max(2.0, (360.0 / bars - Tokens.spacing.small / 4.0) * root.scaleFactor);
-                        const maxMag = Math.max(8.0, (width - root.coverSize) * 0.5 - barSpacing);
-
-                        ctx.strokeStyle = String(Colours.palette.m3primary);
-                        ctx.lineWidth = strokeW;
-                        ctx.lineCap = Tokens.rounding.scale === 0 ? "butt" : "round";
-
-                        for (let i = 0; i < bars; ++i) {
-                            const rawV = (vals && i < vals.length) ? Number(vals[i]) : 0.01;
-                            const v = Math.max(0.01, Math.min(1.0, rawV));
-                            const angle = i * 2.0 * Math.PI / bars;
-                            const sDist = cookieShape.distanceAtAngle(i * 360.0 / bars + 90.0);
-                            const startR = sDist + barSpacing + strokeW * 0.5;
-                            const endR = startR + v * maxMag;
-                            const c = Math.cos(angle);
-                            const s = Math.sin(angle);
-
-                            ctx.beginPath();
-                            ctx.moveTo(cx + startR * c, cy + startR * s);
-                            ctx.lineTo(cx + endR * c, cy + endR * s);
-                            ctx.stroke();
-                        }
-                    }
+                    spectrum: root.dock ? root.dock.audioSpectrum : null
+                    shapeSource: cookieShape
+                    shapeRotation: root.cookieRot
+                    coverSize: root.coverSize
+                    barSpacing: Tokens.spacing.medium * root.scaleFactor
+                    strokeWidth: Math.max(2.0, (360.0 / root.barCount - Tokens.spacing.small / 4.0) * root.scaleFactor)
+                    color: Colours.palette.m3primary
+                    roundedCaps: Tokens.rounding.scale !== 0
                 }
 
                 // CoverArt clipped to M3Shapes.MaterialShape Cookie9Sided

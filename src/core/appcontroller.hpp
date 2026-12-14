@@ -38,6 +38,8 @@ class AppController : public QObject {
     Q_PROPERTY(int windowWidth READ windowWidth WRITE setWindowWidth NOTIFY settingsChanged)
     Q_PROPERTY(int windowHeight READ windowHeight WRITE setWindowHeight NOTIFY settingsChanged)
     Q_PROPERTY(QString defaultViewMode READ defaultViewMode WRITE setDefaultViewMode NOTIFY settingsChanged)
+    Q_PROPERTY(int defaultSortField READ defaultSortField WRITE setDefaultSortField NOTIFY settingsChanged)
+    Q_PROPERTY(int defaultSortOrder READ defaultSortOrder WRITE setDefaultSortOrder NOTIFY settingsChanged)
     Q_PROPERTY(bool showHidden READ showHidden WRITE setShowHidden NOTIFY settingsChanged)
     Q_PROPERTY(bool foldersFirst READ foldersFirst WRITE setFoldersFirst NOTIFY settingsChanged)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY settingsChanged)
@@ -54,6 +56,7 @@ class AppController : public QObject {
     Q_PROPERTY(QString clipboardImagePasteMode READ clipboardImagePasteMode WRITE setClipboardImagePasteMode NOTIFY settingsChanged)
     Q_PROPERTY(bool showItemBackground READ showItemBackground WRITE setShowItemBackground NOTIFY settingsChanged)
     Q_PROPERTY(bool animationsEnabled READ animationsEnabled WRITE setAnimationsEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(qreal animationSpeed READ animationSpeed WRITE setAnimationSpeed NOTIFY settingsChanged)
     Q_PROPERTY(bool showClipboardBanner READ showClipboardBanner WRITE setShowClipboardBanner NOTIFY settingsChanged)
     Q_PROPERTY(bool compactContextMenu READ compactContextMenu WRITE setCompactContextMenu NOTIFY settingsChanged)
     Q_PROPERTY(bool showPermanentDelete READ showPermanentDelete WRITE setShowPermanentDelete NOTIFY settingsChanged)
@@ -65,9 +68,31 @@ class AppController : public QObject {
     Q_PROPERTY(QString audioPlayerView READ audioPlayerView WRITE setAudioPlayerView NOTIFY settingsChanged)
     Q_PROPERTY(bool builtInTerminalEnabled READ builtInTerminalEnabled WRITE setBuiltInTerminalEnabled NOTIFY settingsChanged)
     Q_PROPERTY(bool showSidebarSettingsButton READ showSidebarSettingsButton WRITE setShowSidebarSettingsButton NOTIFY settingsChanged)
+    Q_PROPERTY(QString sidebarSettingsPosition READ sidebarSettingsPosition WRITE setSidebarSettingsPosition NOTIFY settingsChanged)
+    Q_PROPERTY(QString sidebarMode READ sidebarMode WRITE setSidebarMode NOTIFY settingsChanged)
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY settingsChanged)
     Q_PROPERTY(bool showTabBar READ showTabBar WRITE setShowTabBar NOTIFY settingsChanged)
+    Q_PROPERTY(bool autoHideTabBar READ autoHideTabBar WRITE setAutoHideTabBar NOTIFY settingsChanged)
+    Q_PROPERTY(bool transferTabsOnClose READ transferTabsOnClose WRITE setTransferTabsOnClose NOTIFY settingsChanged)
+    Q_PROPERTY(QString viewerOpenMode READ viewerOpenMode WRITE setViewerOpenMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool pauseMediaOnTabSwitch READ pauseMediaOnTabSwitch WRITE setPauseMediaOnTabSwitch NOTIFY settingsChanged)
+    Q_PROPERTY(bool allowSimultaneousAudio READ allowSimultaneousAudio WRITE setAllowSimultaneousAudio NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap activeTabDrag READ activeTabDrag NOTIFY activeTabDragChanged)
+    Q_PROPERTY(bool showDuplicateAction READ showDuplicateAction WRITE setShowDuplicateAction NOTIFY settingsChanged)
+    Q_PROPERTY(bool hasPkexec READ hasPkexec CONSTANT FINAL)
     Q_PROPERTY(bool ignoreDefaultViewerInExplorer READ ignoreDefaultViewerInExplorer WRITE setIgnoreDefaultViewerInExplorer NOTIFY settingsChanged)
     Q_PROPERTY(qreal scrollSpeed READ scrollSpeed WRITE setScrollSpeed NOTIFY settingsChanged)
+    Q_PROPERTY(QString performanceProfile READ performanceProfile WRITE setPerformanceProfile NOTIFY settingsChanged)
+    Q_PROPERTY(int componentUnloadDelayMs READ componentUnloadDelayMs NOTIFY settingsChanged)
+    Q_PROPERTY(QString folderViewMode READ folderViewMode WRITE setFolderViewMode NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap folderPrefs READ folderPrefs NOTIFY folderPrefsChanged)
+    Q_PROPERTY(QVariantList listColumnsConfig READ listColumnsConfig NOTIFY listColumnsConfigChanged)
+    Q_PROPERTY(bool treeViewEnabled READ treeViewEnabled WRITE setTreeViewEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool singleClickOpen READ singleClickOpen WRITE setSingleClickOpen NOTIFY settingsChanged)
+    Q_PROPERTY(int gridScale READ gridScale WRITE setGridScale NOTIFY settingsChanged)
+    Q_PROPERTY(int listScale READ listScale WRITE setListScale NOTIFY settingsChanged)
+    Q_PROPERTY(bool showMediaBadges READ showMediaBadges WRITE setShowMediaBadges NOTIFY settingsChanged)
+    Q_PROPERTY(bool showThumbnails READ showThumbnails WRITE setShowThumbnails NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap shortcuts READ shortcuts NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantList sidebarPlacesConfig READ sidebarPlacesConfig NOTIFY sidebarPlacesConfigChanged)
     Q_PROPERTY(bool isDefaultFileManager READ isDefaultFileManager NOTIFY defaultFileManagerChanged)
@@ -155,6 +180,7 @@ public:
     Q_INVOKABLE bool notifyHandoffComplete(const QString& targetInstanceId, const QString& kind);
     Q_INVOKABLE void pauseMusicInOtherWindows(const QString& callerInstanceId = QString());
     Q_INVOKABLE void resumeMusicInOtherWindows(const QString& callerInstanceId = QString());
+    Q_INVOKABLE void pauseMediaInOtherWindows(const QString& callerInstanceId = QString());
     Q_INVOKABLE void focusMainWindow(QWindow* window);
     Q_INVOKABLE void openNewExplorerWindow(const QString& path, const QString& viewMode = QString(),
         const QVariantMap& viewerState = QVariantMap());
@@ -220,6 +246,10 @@ public:
     void setWindowHeight(int h);
     [[nodiscard]] QString defaultViewMode() const { return m_defaultViewMode; }
     void setDefaultViewMode(const QString& mode);
+    [[nodiscard]] int defaultSortField() const { return m_defaultSortField; }
+    void setDefaultSortField(int field);
+    [[nodiscard]] int defaultSortOrder() const { return m_defaultSortOrder; }
+    void setDefaultSortOrder(int order);
     [[nodiscard]] bool showHidden() const { return m_showHidden; }
     void setShowHidden(bool v);
     [[nodiscard]] bool foldersFirst() const { return m_foldersFirst; }
@@ -254,6 +284,8 @@ public:
     void setShowItemBackground(bool v);
     [[nodiscard]] bool animationsEnabled() const { return m_animationsEnabled; }
     void setAnimationsEnabled(bool v);
+    [[nodiscard]] qreal animationSpeed() const { return m_animationSpeed; }
+    void setAnimationSpeed(qreal speed);
     [[nodiscard]] bool showClipboardBanner() const { return m_showClipboardBanner; }
     void setShowClipboardBanner(bool v);
     [[nodiscard]] bool compactContextMenu() const { return m_compactContextMenu; }
@@ -276,12 +308,60 @@ public:
     void setBuiltInTerminalEnabled(bool v);
     [[nodiscard]] bool showSidebarSettingsButton() const { return m_showSidebarSettingsButton; }
     void setShowSidebarSettingsButton(bool v);
+    [[nodiscard]] QString sidebarSettingsPosition() const { return m_sidebarSettingsPosition; }
+    void setSidebarSettingsPosition(const QString& pos);
+    [[nodiscard]] QString sidebarMode() const { return m_sidebarMode; }
+    void setSidebarMode(const QString& mode);
+    [[nodiscard]] int sidebarWidth() const { return m_sidebarWidth; }
+    void setSidebarWidth(int w);
     [[nodiscard]] bool showTabBar() const { return m_showTabBar; }
     void setShowTabBar(bool v);
+    [[nodiscard]] bool autoHideTabBar() const { return m_autoHideTabBar; }
+    void setAutoHideTabBar(bool v);
+    [[nodiscard]] bool transferTabsOnClose() const { return m_transferTabsOnClose; }
+    void setTransferTabsOnClose(bool v);
+    [[nodiscard]] QString viewerOpenMode() const { return m_viewerOpenMode; }
+    void setViewerOpenMode(const QString& mode);
+    [[nodiscard]] bool pauseMediaOnTabSwitch() const { return m_pauseMediaOnTabSwitch; }
+    void setPauseMediaOnTabSwitch(bool v);
+    [[nodiscard]] bool allowSimultaneousAudio() const { return m_allowSimultaneousAudio; }
+    void setAllowSimultaneousAudio(bool v);
+    [[nodiscard]] QVariantMap activeTabDrag() const { return m_activeTabDrag; }
+    [[nodiscard]] bool showDuplicateAction() const { return m_showDuplicateAction; }
+    void setShowDuplicateAction(bool v);
+    [[nodiscard]] bool hasPkexec() const;
     [[nodiscard]] bool ignoreDefaultViewerInExplorer() const { return m_ignoreDefaultViewerInExplorer; }
     void setIgnoreDefaultViewerInExplorer(bool v);
     [[nodiscard]] qreal scrollSpeed() const { return m_scrollSpeed; }
     void setScrollSpeed(qreal v);
+    [[nodiscard]] QString performanceProfile() const { return m_performanceProfile; }
+    void setPerformanceProfile(const QString& profile);
+    [[nodiscard]] int componentUnloadDelayMs() const;
+
+    [[nodiscard]] QString folderViewMode() const { return m_folderViewMode; }
+    void setFolderViewMode(const QString& mode);
+    [[nodiscard]] QVariantMap folderPrefs() const { return m_pinnedFolderPrefs; }
+    Q_INVOKABLE bool hasFolderPref(const QString& path, bool perFolderScope = false) const;
+    Q_INVOKABLE QVariantMap folderPref(const QString& path, bool perFolderScope = false) const;
+    Q_INVOKABLE void setFolderPref(const QString& path, const QVariantMap& pref, bool perFolderScope = false);
+    Q_INVOKABLE void removeFolderPref(const QString& path, bool perFolderScope = false);
+
+    [[nodiscard]] QVariantList listColumnsConfig() const;
+    Q_INVOKABLE void moveListColumn(int from, int to);
+    Q_INVOKABLE void setListColumnEnabled(int index, bool enabled);
+
+    [[nodiscard]] bool treeViewEnabled() const { return m_treeViewEnabled; }
+    void setTreeViewEnabled(bool v);
+    [[nodiscard]] bool singleClickOpen() const { return m_singleClickOpen; }
+    void setSingleClickOpen(bool v);
+    [[nodiscard]] int gridScale() const { return m_gridScale; }
+    void setGridScale(int v);
+    [[nodiscard]] int listScale() const { return m_listScale; }
+    void setListScale(int v);
+    [[nodiscard]] bool showMediaBadges() const { return m_showMediaBadges; }
+    void setShowMediaBadges(bool v);
+    [[nodiscard]] bool showThumbnails() const { return m_showThumbnails; }
+    void setShowThumbnails(bool v);
     [[nodiscard]] QVariantMap shortcuts() const;
     Q_INVOKABLE QVariantList shortcutDefinitions() const;
     Q_INVOKABLE QString shortcutFor(const QString& actionId) const;
@@ -325,6 +405,7 @@ public:
 
     Q_INVOKABLE void copyToClipboard(const QStringList& paths, bool isCut);
     Q_INVOKABLE void pasteFromClipboard(const QString& destDir, nest::core::FileOpsManager* ops);
+    Q_INVOKABLE void pasteAsSymlinksFromClipboard(const QString& destDir, nest::core::FileOpsManager* ops);
     Q_INVOKABLE bool savePendingClipboardImage(const QString& destDir, const QString& fileName);
     Q_INVOKABLE void transferOrExtractPaths(const QStringList& paths, const QString& destDir,
         nest::core::FileOpsManager* ops, bool copyMode);
@@ -337,6 +418,10 @@ public:
     Q_INVOKABLE QList<QUrl> pathsToUrls(const QStringList& paths) const;
     Q_INVOKABLE QStringList urlsToLocalPaths(const QList<QUrl>& urls) const;
     Q_INVOKABLE void startExternalDrag(QObject* source, const QStringList& paths);
+    Q_INVOKABLE QString startTabDrag(QObject* source, const QString& sourceInstanceId, int tabIndex,
+        const QVariantMap& tabPayload, qreal tabWidth, qreal grabX, qreal grabY);
+    Q_INVOKABLE void markTabDropAccepted(const QString& targetInstanceId);
+    Q_INVOKABLE QVariantMap parseTabDropData(const QString& rawJson) const;
     Q_INVOKABLE QVariantMap readAudioMeta(const QString& path) const;
     Q_INVOKABLE QVariantMap layoutGridFileName(
         const QString& baseName, const QString& extension, const QFont& font, qreal maxWidth) const;
@@ -369,6 +454,8 @@ public:
 signals:
     void clipboardChanged();
     void settingsChanged();
+    void folderPrefsChanged();
+    void listColumnsConfigChanged();
     void sidebarPlacesConfigChanged();
     void defaultFileManagerChanged();
     void defaultMediaViewerChanged();
@@ -387,6 +474,9 @@ signals:
     void pauseMusicForOtherWindowsRequested(const QString& callerInstanceId);
     void resumeMusicRequested();
     void resumeMusicForOtherWindowsRequested(const QString& callerInstanceId);
+    void pauseMediaRequested();
+    void pauseMediaForOtherWindowsRequested(const QString& callerInstanceId);
+    void activeTabDragChanged();
     void spawnWindowRequested(const QJsonObject& config, QLocalSocket* replySocket);
     void standaloneOpenRequested(const QString& kind, const QString& path, const QVariantMap& extra);
     void extractPickerFinished(const QString& archivePath, const QString& destDir, const QString& innerSubPath);
@@ -430,6 +520,9 @@ private:
     void syncAggregateInstanceRole();
     void removeManagedWindow(QObject* window);
     void updateSettingsWatcher();
+    void updateMimeWatchers();
+    void applyAnimationSpeedState();
+    void applyPerformanceProfile();
     void performTrimMemory();
     QString preferredExplorerInstanceId(const QString& excludeInstanceId = QString()) const;
     bool writeDesktopAndPortalIntegration();
@@ -444,6 +537,7 @@ private:
     QString m_settingsFileOverride;
     QString m_mimeAppsListOverride;
     QFileSystemWatcher* m_settingsWatcher = nullptr;
+    QFileSystemWatcher* m_mimeWatcher = nullptr;
     mutable qint64 m_lastSelfSaveMs = 0;
     bool m_isDefaultFileManager = false;
     bool m_isDefaultMediaViewer = false;
@@ -483,9 +577,11 @@ private:
     QString m_pickerParentWindow;
     QString m_pickerResultFile;
 
-    int m_windowWidth = 1120;
-    int m_windowHeight = 680;
+    int m_windowWidth = 1060;
+    int m_windowHeight = 660;
     QString m_defaultViewMode = QStringLiteral("grid");
+    int m_defaultSortField = 0;
+    int m_defaultSortOrder = 0;
     bool m_showHidden = false;
     bool m_foldersFirst = true;
     QString m_themeMode = QStringLiteral("system");
@@ -507,6 +603,7 @@ private:
     QString m_clipboardImagePasteMode = QStringLiteral("auto");
     bool m_showItemBackground = true;
     bool m_animationsEnabled = true;
+    qreal m_animationSpeed = 1.0;
     bool m_showClipboardBanner = true;
     bool m_compactContextMenu = false;
     bool m_showPermanentDelete = false;
@@ -518,9 +615,35 @@ private:
     QString m_audioPlayerView = QStringLiteral("dock");
     bool m_builtInTerminalEnabled = false;
     bool m_showSidebarSettingsButton = true;
+    QString m_sidebarSettingsPosition = QStringLiteral("bottom");
+    QString m_sidebarMode = QStringLiteral("fixed");
+    int m_sidebarWidth = 245;
     bool m_showTabBar = true;
+    bool m_autoHideTabBar = true;
+    bool m_transferTabsOnClose = false;
+    QString m_viewerOpenMode = QStringLiteral("current_tab");
+    bool m_pauseMediaOnTabSwitch = false;
+    bool m_allowSimultaneousAudio = false;
+    QVariantMap m_activeTabDrag;
+    QString m_tabDragTargetInstanceId;
+    bool m_showDuplicateAction = false;
     bool m_ignoreDefaultViewerInExplorer = false;
     qreal m_scrollSpeed = 1.0;
+    QString m_performanceProfile = QStringLiteral("normal");
+    QString m_folderViewMode = QStringLiteral("global");
+    QVariantMap m_pinnedFolderPrefs;
+    QVariantMap m_perFolderPrefs;
+    struct ListColumnConfig {
+        QString id;
+        bool enabled = true;
+    };
+    QList<ListColumnConfig> m_listColumns;
+    bool m_treeViewEnabled = false;
+    bool m_singleClickOpen = false;
+    int m_gridScale = 100;
+    int m_listScale = 100;
+    bool m_showMediaBadges = true;
+    bool m_showThumbnails = true;
     QHash<QString, QString> m_shortcutOverrides;
     QList<SidebarPlaceConfig> m_sidebarPlaces;
     QHash<QString, QString> m_mimeDefaults;

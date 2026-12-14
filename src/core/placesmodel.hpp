@@ -10,6 +10,9 @@
 #include <qtimer.h>
 #include <qvariant.h>
 
+#include <atomic>
+#include <memory>
+
 namespace nest::core {
 
 class FileOpsManager;
@@ -22,6 +25,11 @@ class PlacesModel : public QObject {
     Q_PROPERTY(QVariantList bookmarks READ bookmarks NOTIFY bookmarksChanged)
     Q_PROPERTY(QVariantList drives READ drives NOTIFY drivesChanged)
     Q_PROPERTY(int trashCount READ trashCount NOTIFY placesChanged)
+    Q_PROPERTY(bool imageWriteActive READ imageWriteActive NOTIFY imageWriteStateChanged)
+    Q_PROPERTY(qreal imageWriteProgress READ imageWriteProgress NOTIFY imageWriteStateChanged)
+    Q_PROPERTY(QString imageWriteSpeed READ imageWriteSpeed NOTIFY imageWriteStateChanged)
+    Q_PROPERTY(QString imageWriteStatus READ imageWriteStatus NOTIFY imageWriteStateChanged)
+    Q_PROPERTY(QString imageWriteTargetName READ imageWriteTargetName NOTIFY imageWriteStateChanged)
 
 public:
     explicit PlacesModel(QObject* parent = nullptr);
@@ -30,6 +38,11 @@ public:
     [[nodiscard]] QVariantList bookmarks() const { return m_bookmarks; }
     [[nodiscard]] QVariantList drives() const { return m_drives; }
     [[nodiscard]] int trashCount() const { return m_trashCount; }
+    [[nodiscard]] bool imageWriteActive() const { return m_imageWriteActive; }
+    [[nodiscard]] qreal imageWriteProgress() const { return m_imageWriteProgress; }
+    [[nodiscard]] QString imageWriteSpeed() const { return m_imageWriteSpeed; }
+    [[nodiscard]] QString imageWriteStatus() const { return m_imageWriteStatus; }
+    [[nodiscard]] QString imageWriteTargetName() const { return m_imageWriteTargetName; }
 
     Q_INVOKABLE void refreshPlaces();
     Q_INVOKABLE void refreshBookmarks();
@@ -50,6 +63,10 @@ public:
     Q_INVOKABLE void safelyRemoveDrive(const QString& dbusObjectPath);
     Q_INVOKABLE void formatDrive(const QString& dbusObjectPath, const QString& fsType,
         const QString& label, bool fullErase);
+    Q_INVOKABLE QVariantList removableWriteTargets() const;
+    Q_INVOKABLE void writeImageToDrive(const QString& imagePath, const QString& blockObjectPath,
+        const QString& driveName);
+    Q_INVOKABLE void cancelImageWrite();
     Q_INVOKABLE void setFileOpsManager(FileOpsManager* ops);
 
     void setBookmarksFileOverride(const QString& filePath);
@@ -62,6 +79,8 @@ signals:
     void driveError(const QString& message);
     void toastMessage(const QString& message);
     void formatFinished(bool ok, const QString& message);
+    void imageWriteStateChanged();
+    void imageWriteFinished(bool ok, const QString& message);
 
 private Q_SLOTS:
     void scheduleDriveRefresh();
@@ -100,6 +119,13 @@ private:
     bool m_formatCancelRequested = false;
     bool m_gioProbeRunning = false;
     bool m_udisksRetryScheduled = false;
+    bool m_imageWriteActive = false;
+    qreal m_imageWriteProgress = 0.0;
+    QString m_imageWriteSpeed;
+    QString m_imageWriteStatus;
+    QString m_imageWriteTargetName;
+    int m_imageWriteJobId = -1;
+    std::shared_ptr<std::atomic_bool> m_writeCancelFlag;
 };
 
 } // namespace nest::core

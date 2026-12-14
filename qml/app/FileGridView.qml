@@ -20,9 +20,20 @@ Item {
     signal renameCommitted(string path, string newName)
     signal renameCancelled()
     signal filesDropped(var paths, string targetDir, bool copyMode)
+    signal scaleNoticeRequested(string text)
 
     property bool alive: false
     readonly property bool dirPickerOnly: winCfg.pickerMode === "open" && winCfg.pickerDirectory
+    readonly property real targetContentScale: AppController.gridScale / 100.0
+    property real contentScale: targetContentScale
+
+    Behavior on contentScale {
+        NumberAnimation {
+            duration: Tokens.animationsEnabled ? 180 : 0
+            easing.type: Easing.OutCubic
+        }
+    }
+    property real _scaleWheelAccum: 0
     property bool restoringScroll: false
     property var lastSavedModel: null
     property bool draggingSelection: false
@@ -32,6 +43,17 @@ Item {
     property real rubberEndY: 0
     property var rubberBaseIndices: []
     property string typeAheadQuery: ""
+    property double _lastArrowRepeatMs: 0
+
+    function canStepArrowRepeat(event: var): bool {
+        if (!event.isAutoRepeat)
+            return true;
+        const now = Date.now();
+        if (now - root._lastArrowRepeatMs < 72)
+            return false;
+        root._lastArrowRepeatMs = now;
+        return true;
+    }
 
     Timer {
         id: typeAheadResetTimer
@@ -90,18 +112,61 @@ Item {
                 continue;
             const nameLow = String(entry.displayName || entry.name || "").toLowerCase();
             if (nameLow.startsWith(q)) {
-                root.selectAndScrollSmooth(i);
+                root.selectAndCenterSmooth(i);
                 return;
             }
             if (subMatch < 0 && nameLow.indexOf(q) >= 0)
                 subMatch = i;
         }
         if (subMatch >= 0)
-            root.selectAndScrollSmooth(subMatch);
+            root.selectAndCenterSmooth(subMatch);
     }
 
-    readonly property int columns: Math.max(1, Math.floor(grid.width / Tokens.dp(118)))
+    readonly property int columns: Math.max(1, Math.floor(grid.width / Tokens.dp(118 * root.targetContentScale)))
     readonly property int itemCellW: Math.floor(grid.width / columns)
+
+    function focusListOrGrid(): void {
+        if (root.renamingPath.length === 0)
+            grid.forceActiveFocus();
+    }
+
+    function handleScaleWheel(angleY: real, pixelY: real): void {
+        const raw = angleY !== 0 ? angleY : pixelY * 2;
+        if (raw === 0)
+            return;
+        root._scaleWheelAccum += raw;
+        if (Math.abs(root._scaleWheelAccum) < 120)
+            return;
+        const stepDir = root._scaleWheelAccum > 0 ? 10 : -10;
+        root._scaleWheelAccum = 0;
+        const cur = AppController.gridScale;
+        const next = Math.max(70, Math.min(160, Math.round((cur + stepDir) / 10) * 10));
+        if (next !== cur)
+            AppController.gridScale = next;
+        root.scaleNoticeRequested(next + "%");
+    }
+
+    function centerIndexSmooth(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        const row = Math.floor(idx / root.columns);
+        const itemTop = grid.originY + row * grid.cellHeight;
+        const centerY = itemTop + grid.cellHeight * 0.5 - grid.height * 0.5;
+        gridSmoothWheel.targetY = gridSmoothWheel.clampY(centerY);
+        gridSmoothWheel.smoothing = true;
+    }
+
+    function selectAndCenterSmooth(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        if (root.dirPickerOnly) {
+            const e = root.fileModel.get(idx);
+            if (!e || !e.isDir)
+                return;
+        }
+        root.fileModel.selectOnly(idx);
+        centerIndexSmooth(idx);
+    }
 
     function scrollToY(offsetY: real): void {
         gridSmoothWheel.smoothing = false;
@@ -434,7 +499,7 @@ Item {
         leftMargin: 0
         rightMargin: 0
         cellWidth: root.itemCellW
-        cellHeight: Tokens.dp(118)
+        cellHeight: Math.round(Tokens.dp(118 * root.contentScale))
         clip: true
         focus: true
         interactive: false
@@ -454,6 +519,7 @@ Item {
         SmoothWheelHandler {
             id: gridSmoothWheel
             flickable: grid
+            onControlWheel: (angleY, pixelY) => root.handleScaleWheel(angleY, pixelY)
         }
 
         // Official Caelestia FolderContents spring transitions
@@ -511,6 +577,8 @@ Item {
             if (event.modifiers !== Qt.NoModifier)
                 return;
             event.accepted = true;
+            if (!root.canStepArrowRepeat(event))
+                return;
             const cur = root.currentNavIndex();
             const next = cur < 0 ? 0 : Math.max(0, cur - 1);
             root.selectAndScrollSmooth(next);
@@ -521,6 +589,8 @@ Item {
             if (event.modifiers !== Qt.NoModifier)
                 return;
             event.accepted = true;
+            if (!root.canStepArrowRepeat(event))
+                return;
             const cur = root.currentNavIndex();
             const next = cur < 0 ? 0 : Math.min(root.fileModel.count - 1, cur + 1);
             root.selectAndScrollSmooth(next);
@@ -531,6 +601,8 @@ Item {
             if (event.modifiers !== Qt.NoModifier)
                 return;
             event.accepted = true;
+            if (!root.canStepArrowRepeat(event))
+                return;
             const cur = root.currentNavIndex();
             const next = cur < 0 ? 0 : Math.max(0, cur - root.columns);
             root.selectAndScrollSmooth(next);
@@ -541,6 +613,8 @@ Item {
             if (event.modifiers !== Qt.NoModifier)
                 return;
             event.accepted = true;
+            if (!root.canStepArrowRepeat(event))
+                return;
             const cur = root.currentNavIndex();
             const next = cur < 0 ? 0 : Math.min(root.fileModel.count - 1, cur + root.columns);
             root.selectAndScrollSmooth(next);
@@ -595,12 +669,13 @@ Item {
             }
             readonly property bool isCut: AppController.hasClipboardFiles && AppController.isPathCut(path)
             readonly property bool isRenaming: root.renamingPath === path
-            readonly property bool isContextTarget: root.contextTargetIndex === index
+            readonly property bool isContextTarget: index >= 0 && root.contextTargetIndex === index
             readonly property bool isDirPickerDisabled: root.dirPickerOnly && !isDir
             readonly property bool isBeingDragged: root.dragController !== null && root.dragController.anyActive
                 && root.dragController.effectivePaths.includes(path)
             readonly property bool isDropTarget: isDir && !root.fileModel.isTrash && !root.fileModel.isArchive && !root.fileModel.isRecent
                 && root.dragController !== null && root.dragController.anyActive
+                && root.dragController.hoveredTargetZone === "folder"
                 && root.dragController.hoveredTargetPath === path
 
             StyledRect {
@@ -615,7 +690,7 @@ Item {
                         return Colours.palette.m3primaryContainer;
                     if (cellHost.selected)
                         return Colours.palette.m3secondaryContainer;
-                    return AppController.showItemBackground ? Colours.layer(Colours.palette.m3surfaceContainerHigh, 1) : "transparent";
+                    return AppController.showItemBackground ? Colours.tPalette.m3surfaceContainer : "transparent";
                 }
                 border.width: (cellHost.isDropTarget || cellHost.isContextTarget) ? 1.5 : 0
                 border.color: cellHost.isDropTarget
@@ -638,7 +713,7 @@ Item {
                     showHoverBackground: !cellHost.isDirPickerDisabled
                     radius: card.radius
                     color: cellHost.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
-                    cursorShape: Qt.ArrowCursor
+                    cursorShape: (AppController.singleClickOpen && !cellHost.isDirPickerDisabled) ? Qt.PointingHandCursor : Qt.ArrowCursor
 
                     property real dragStartX: 0
                     property real dragStartY: 0
@@ -755,7 +830,12 @@ Item {
                         if (!wasSuppressed && mouse.button === Qt.LeftButton) {
                             const ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0;
                             const shift = (mouse.modifiers & Qt.ShiftModifier) !== 0;
-                            root.fileModel.selectItem(cellHost.index, ctrl, shift);
+                            if (AppController.singleClickOpen && !ctrl && !shift && !root.dirPickerOnly) {
+                                root.fileModel.selectOnly(cellHost.index);
+                                root.itemActivated(cellHost.index, root.fileModel.get(cellHost.index));
+                            } else {
+                                root.fileModel.selectItem(cellHost.index, ctrl, shift);
+                            }
                         } else if (mouse.button === Qt.MiddleButton) {
                             root.itemMiddleClicked(cellHost.index, root.fileModel.get(cellHost.index));
                         }
@@ -764,7 +844,7 @@ Item {
                     onDoubleClicked: mouse => {
                         cardDragHoldTimer.stop();
                         pressMode = "idle";
-                        if (cellHost.isDirPickerDisabled)
+                        if (cellHost.isDirPickerDisabled || AppController.singleClickOpen)
                             return;
                         if (mouse.button === Qt.LeftButton)
                             root.itemActivated(cellHost.index, root.fileModel.get(cellHost.index));
@@ -780,15 +860,16 @@ Item {
                 Item {
                     id: visualBox
 
-                    readonly property bool thumbReady: cellHost.isThumbnailable && thumbImg.status === Image.Ready
-                    readonly property bool videoThumbPending: cellHost.isVideo && cellHost.isThumbnailable && cellHost.size > 0
+                    readonly property bool allowThumb: AppController.showThumbnails && cellHost.isThumbnailable && cellHost.size > 0
+                    readonly property bool thumbReady: allowThumb && thumbImg.status === Image.Ready
+                    readonly property bool videoThumbPending: allowThumb && cellHost.isVideo
                         && thumbImg.status !== Image.Ready && thumbImg.status !== Image.Error
 
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.top: parent.top
-                    anchors.topMargin: Tokens.padding.small + 2
-                    width: Tokens.dp(56)
-                    height: Tokens.dp(56)
+                    anchors.topMargin: Math.max(4, Math.round((Tokens.padding.small + 2) * root.contentScale))
+                    width: Math.round(Tokens.dp(56 * root.contentScale))
+                    height: Math.round(Tokens.dp(56 * root.contentScale))
                     opacity: (cellHost.isHidden || cellHost.isDirPickerDisabled) ? 0.52 : 1.0
 
                     Image {
@@ -797,14 +878,14 @@ Item {
                         readonly property bool shouldShow: !visualBox.thumbReady && !visualBox.videoThumbPending && status === Image.Ready
 
                         anchors.centerIn: parent
-                        width: Tokens.dp(52)
-                        height: Tokens.dp(52)
+                        width: Math.round(Tokens.dp(52 * root.contentScale))
+                        height: Math.round(Tokens.dp(52 * root.contentScale))
                         asynchronous: true
                         cache: true
                         smooth: true
                         fillMode: Image.PreserveAspectFit
-                        sourceSize.width: 64
-                        sourceSize.height: 64
+                        sourceSize.width: Math.max(64, Math.round(64 * root.targetContentScale))
+                        sourceSize.height: Math.max(64, Math.round(64 * root.targetContentScale))
                         opacity: shouldShow ? 1 : 0
                         visible: opacity > 0
 
@@ -865,9 +946,9 @@ Item {
                             cache: false
                             smooth: true
                             fillMode: Image.PreserveAspectCrop
-                            sourceSize.width: 128
-                            sourceSize.height: 128
-                            source: (cellHost.isThumbnailable && cellHost.size > 0)
+                            sourceSize.width: Math.max(128, Math.round(128 * root.targetContentScale))
+                            sourceSize.height: Math.max(128, Math.round(128 * root.targetContentScale))
+                            source: visualBox.allowThumb
                                 ? ("image://nest-thumb/" + encodeURIComponent(cellHost.path)
                                    + "?s=" + cellHost.size
                                    + "&m=" + (cellHost.modified ? cellHost.modified.getTime() : 0))
@@ -876,10 +957,10 @@ Item {
 
                         StyledRect {
                             anchors.centerIn: parent
-                            width: Tokens.dp(26)
-                            height: Tokens.dp(26)
+                            width: Math.round(Tokens.dp(26 * Math.max(0.85, root.contentScale)))
+                            height: Math.round(Tokens.dp(26 * Math.max(0.85, root.contentScale)))
                             radius: Tokens.rounding.full
-                            visible: (cellHost.isVideo || cellHost.isAudio) && visualBox.thumbReady
+                            visible: AppController.showMediaBadges && (cellHost.isVideo || cellHost.isAudio) && visualBox.thumbReady
                             color: Qt.alpha("#000000", 0.56)
 
                             MaterialIcon {

@@ -302,6 +302,7 @@ private:
     void queryPortalAppearance();
     void scheduleWallpaperAnalysis();
     void syncTPalette();
+    void syncTPaletteImpl(bool notifyBase);
     void setupWatchers();
 
     static qreal getLuminance(const QColor& c);
@@ -311,7 +312,8 @@ private:
     bool m_caelestiaActive = false;
     bool m_caelestiaDetected = false;
     bool m_systemAccentAvailable = false;
-    qreal m_wallLuminance = 0.2;
+    qreal m_wallLuminance = 0.0;
+    qreal m_computedWallLuminance = -1.0;
     QString m_themeMode = QStringLiteral("system");
     QString m_themeVariant = QStringLiteral("tonalspot");
     QString m_appColorMode = QStringLiteral("system");
@@ -331,6 +333,7 @@ private:
     QString m_caelestiaSchemeFile;
     QString m_caelestiaWallDir;
     QString m_lastWallPath;
+    QString m_lastWallKey;
 };
 
 } // namespace nest::theme

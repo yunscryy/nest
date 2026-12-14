@@ -9,6 +9,8 @@ ListView {
 
     property var values: []
     property bool first: false
+    property bool last: true
+    property bool showRemoveButton: true
     property bool draggingAny: false
 
     signal itemMoved(int from, int to)
@@ -175,7 +177,7 @@ ListView {
         property real lastMoveY: 0
 
         property real topRadius: (root?.first && index === 0) ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
-        property real bottomRadius: (index === root.count - 1) ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
+        property real bottomRadius: (root?.last && index === root.count - 1) ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall
         property real radiusLerpProg: 0
 
         function lerpRadius(a: real, b: real): real {
@@ -417,6 +419,7 @@ ListView {
                 }
 
                 IconButton {
+                    visible: root.showRemoveButton
                     type: IconButton.Text
                     isRound: true
                     icon: "delete"

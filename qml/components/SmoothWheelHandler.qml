@@ -12,6 +12,8 @@ WheelHandler {
     property bool smoothing: false
     property bool _writingContentY: false
 
+    signal controlWheel(real angleY, real pixelY)
+
     function minContentY(): real {
         return flickable ? (flickable.originY - flickable.topMargin) : 0;
     }
@@ -77,6 +79,11 @@ WheelHandler {
     }
 
     onWheel: event => {
+        if ((event.modifiers & Qt.ControlModifier) !== 0) {
+            root.controlWheel(event.angleDelta.y, event.pixelDelta.y);
+            event.accepted = true;
+            return;
+        }
         if (!root.flickable) {
             event.accepted = false;
             return;

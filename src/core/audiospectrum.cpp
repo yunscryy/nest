@@ -108,6 +108,8 @@ AudioSpectrum::AudioSpectrum(QObject* parent)
     , m_fftBuf(kFftSize) {
     m_bars.fill(0.01);
     m_targets.fill(0.01);
+    for (int i = 0; i < kFftSize; ++i)
+        m_hannWindow[static_cast<size_t>(i)] = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * i / (kFftSize - 1)));
 
     m_decayTimer.setInterval(30);
     connect(&m_decayTimer, &QTimer::timeout, this, &AudioSpectrum::onDecayTick);
@@ -167,24 +169,32 @@ void AudioSpectrum::onAudioBufferReceived(const QAudioBuffer& buffer) {
     extractMonoSamples(buffer, m_monoBuf);
 
     for (int i = 0; i < kFftSize; ++i) {
-        const double w = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * i / (kFftSize - 1)));
-        m_fftBuf[static_cast<size_t>(i)] = std::complex<double>(m_monoBuf[static_cast<size_t>(i)] * w, 0.0);
+        const size_t idx = static_cast<size_t>(i);
+        m_fftBuf[idx] = std::complex<double>(m_monoBuf[idx] * m_hannWindow[idx], 0.0);
     }
     fftInPlace(m_fftBuf);
 
     const int sampleRate = std::max(8000, buffer.format().sampleRate());
-    const double binHz = static_cast<double>(sampleRate) / static_cast<double>(kFftSize);
-    const double fMin = 45.0;
-    const double fMax = std::min(14000.0, static_cast<double>(sampleRate) * 0.45);
-    const double logRatio = std::log(fMax / fMin);
+    if (sampleRate != m_cachedSampleRate) {
+        m_cachedSampleRate = sampleRate;
+        const double binHz = static_cast<double>(sampleRate) / static_cast<double>(kFftSize);
+        const double fMin = 45.0;
+        const double fMax = std::min(14000.0, static_cast<double>(sampleRate) * 0.45);
+        const double logRatio = std::log(fMax / fMin);
+        for (int b = 0; b < kBarCount; ++b) {
+            const double t0 = static_cast<double>(b) / kBarCount;
+            const double t1 = static_cast<double>(b + 1) / kBarCount;
+            const double hz0 = fMin * std::exp(t0 * logRatio);
+            const double hz1 = fMin * std::exp(t1 * logRatio);
+            const int bin0 = std::clamp(static_cast<int>(std::floor(hz0 / binHz)), 1, kFftSize / 2 - 1);
+            const int bin1 = std::clamp(static_cast<int>(std::ceil(hz1 / binHz)), bin0, kFftSize / 2 - 1);
+            m_binRanges[static_cast<size_t>(b)] = { bin0, bin1 };
+        }
+    }
 
     for (int b = 0; b < kBarCount; ++b) {
         const double t0 = static_cast<double>(b) / kBarCount;
-        const double t1 = static_cast<double>(b + 1) / kBarCount;
-        const double hz0 = fMin * std::exp(t0 * logRatio);
-        const double hz1 = fMin * std::exp(t1 * logRatio);
-        const int bin0 = std::clamp(static_cast<int>(std::floor(hz0 / binHz)), 1, kFftSize / 2 - 1);
-        const int bin1 = std::clamp(static_cast<int>(std::ceil(hz1 / binHz)), bin0, kFftSize / 2 - 1);
+        const auto [bin0, bin1] = m_binRanges[static_cast<size_t>(b)];
 
         double mag = 0.0;
         for (int k = bin0; k <= bin1; ++k)

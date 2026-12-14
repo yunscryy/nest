@@ -301,8 +301,8 @@ void TransparencyTokens::loadFromCaelestiaConfig() {
                 const QJsonObject tr = app.value(QStringLiteral("transparency")).toObject();
                 if (!tr.isEmpty()) {
                     newEnabled = tr.value(QStringLiteral("enabled")).toBool(false);
-                    newBase = std::clamp(tr.value(QStringLiteral("base")).toDouble(0.85), 0.1, 1.0);
-                    newLayers = std::clamp(tr.value(QStringLiteral("layers")).toDouble(0.40), 0.05, 1.0);
+                    newBase = std::clamp(tr.value(QStringLiteral("base")).toDouble(0.85), 0.0, 1.0);
+                    newLayers = std::clamp(tr.value(QStringLiteral("layers")).toDouble(0.40), 0.0, 1.0);
                 }
             }
         }

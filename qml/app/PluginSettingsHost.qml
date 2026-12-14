@@ -296,7 +296,7 @@ Item {
                                 last: fieldWrap.isLast
                                 Layout.fillWidth: true
                                 implicitHeight: strRow.implicitHeight + Tokens.padding.small * 2
-                                color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                                color: Colours.tPalette.m3surfaceContainer
 
                                 RowLayout {
                                     id: strRow

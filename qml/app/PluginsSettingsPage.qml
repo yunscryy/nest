@@ -9,6 +9,7 @@ Item {
     id: root
 
     property real topRightReserve: 0
+    property bool showBackButton: true
     property var selectedPlugin: null
 
     signal backRequested()
@@ -95,15 +96,16 @@ Item {
         anchors.fill: parent
         anchors.margins: Tokens.padding.medium
         spacing: Tokens.spacing.medium
+        layer.enabled: opacity < 1
         visible: opacity > 0.01
         enabled: root.selectedPlugin === null
         opacity: root.selectedPlugin === null ? 1 : 0
 
         transform: Translate {
-            x: root.selectedPlugin === null ? 0 : -36
+            x: root.selectedPlugin === null ? 0 : -24
             Behavior on x { Anim { type: Anim.FastSpatial } }
         }
-        Behavior on opacity { Anim { type: Anim.SlowEffects } }
+        Behavior on opacity { Anim { type: Anim.DefaultEffects } }
 
         RowLayout {
             Layout.fillWidth: true
@@ -111,6 +113,7 @@ Item {
             spacing: Tokens.spacing.small
 
             IconButton {
+                visible: root.showBackButton
                 implicitWidth: Tokens.dp(36)
                 implicitHeight: Tokens.dp(36)
                 padding: 0
@@ -130,7 +133,7 @@ Item {
             }
         }
 
-        StyledFlickable {
+        VerticalFadeFlickable {
             id: listFlick
 
             Layout.fillWidth: true
@@ -328,15 +331,16 @@ Item {
         anchors.fill: parent
         anchors.margins: Tokens.padding.medium
         spacing: Tokens.spacing.medium
+        layer.enabled: opacity < 1
         visible: opacity > 0.01
         enabled: root.selectedPlugin !== null
         opacity: root.selectedPlugin !== null ? 1 : 0
 
         transform: Translate {
-            x: root.selectedPlugin !== null ? 0 : 36
+            x: root.selectedPlugin !== null ? 0 : 24
             Behavior on x { Anim { type: Anim.FastSpatial } }
         }
-        Behavior on opacity { Anim { type: Anim.SlowEffects } }
+        Behavior on opacity { Anim { type: Anim.DefaultEffects } }
 
         RowLayout {
             Layout.fillWidth: true
@@ -363,7 +367,7 @@ Item {
             }
         }
 
-        StyledFlickable {
+        VerticalFadeFlickable {
             id: settingsFlick
 
             Layout.fillWidth: true

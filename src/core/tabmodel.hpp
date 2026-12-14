@@ -25,9 +25,13 @@ class TabModel : public QAbstractListModel {
     Q_PROPERTY(bool canGoUp READ canGoUp NOTIFY activeStateChanged)
     Q_PROPERTY(QVariantList breadcrumbs READ breadcrumbs NOTIFY activeStateChanged)
     Q_PROPERTY(QString defaultViewMode READ defaultViewMode WRITE setDefaultViewMode NOTIFY defaultViewModeChanged)
+    Q_PROPERTY(int defaultSortField READ defaultSortField WRITE setDefaultSortField NOTIFY defaultSettingsChanged)
+    Q_PROPERTY(int defaultSortOrder READ defaultSortOrder WRITE setDefaultSortOrder NOTIFY defaultSettingsChanged)
     Q_PROPERTY(bool defaultShowHidden READ defaultShowHidden WRITE setDefaultShowHidden NOTIFY defaultSettingsChanged)
     Q_PROPERTY(bool defaultFoldersFirst READ defaultFoldersFirst WRITE setDefaultFoldersFirst NOTIFY defaultSettingsChanged)
     Q_PROPERTY(bool smartViewEnabled READ smartViewEnabled WRITE setSmartViewEnabled NOTIFY smartViewEnabledChanged)
+    Q_PROPERTY(QString folderViewMode READ folderViewMode WRITE setFolderViewMode NOTIFY folderViewModeChanged)
+    Q_PROPERTY(bool currentFolderRemembered READ isCurrentFolderRemembered NOTIFY activeStateChanged)
     Q_PROPERTY(bool showFileExtensions READ showFileExtensions WRITE setShowFileExtensions NOTIFY defaultSettingsChanged)
     Q_PROPERTY(bool singleTabOnly READ singleTabOnly WRITE setSingleTabOnly NOTIFY singleTabOnlyChanged)
 
@@ -41,6 +45,7 @@ public:
         IdRole,
         IsPluginTabRole,
         IconSourceRole,
+        MediaPlayingRole,
     };
 
     explicit TabModel(QObject* parent = nullptr);
@@ -64,6 +69,9 @@ public:
     Q_INVOKABLE void setActiveViewMode(const QString& mode);
     Q_INVOKABLE bool isPluginTabAt(int index) const;
     Q_INVOKABLE void setTabCustomTitle(int tabId, const QString& title);
+    Q_INVOKABLE void setTabCustomIcon(int tabId, const QString& icon);
+    Q_INVOKABLE void setTabMediaPlaying(int tabId, bool playing);
+    Q_INVOKABLE void clearTabOverride(int tabId);
     static bool isPluginUri(const QString& path);
 
     [[nodiscard]] bool canGoBack() const;
@@ -74,6 +82,12 @@ public:
     [[nodiscard]] QString defaultViewMode() const { return m_defaultViewMode; }
     void setDefaultViewMode(const QString& mode);
 
+    [[nodiscard]] int defaultSortField() const { return m_defaultSortField; }
+    void setDefaultSortField(int field);
+
+    [[nodiscard]] int defaultSortOrder() const { return m_defaultSortOrder; }
+    void setDefaultSortOrder(int order);
+
     [[nodiscard]] bool defaultShowHidden() const { return m_defaultShowHidden; }
     void setDefaultShowHidden(bool v);
 
@@ -82,6 +96,11 @@ public:
 
     [[nodiscard]] bool smartViewEnabled() const { return m_smartViewEnabled; }
     void setSmartViewEnabled(bool v);
+
+    [[nodiscard]] QString folderViewMode() const { return m_folderViewMode; }
+    void setFolderViewMode(const QString& mode);
+    Q_INVOKABLE bool isCurrentFolderRemembered() const;
+    Q_INVOKABLE void toggleRememberCurrentFolder();
 
     [[nodiscard]] bool showFileExtensions() const { return m_showFileExtensions; }
     void setShowFileExtensions(bool v);
@@ -126,8 +145,12 @@ signals:
     void defaultViewModeChanged();
     void defaultSettingsChanged();
     void smartViewEnabledChanged();
+    void folderViewModeChanged();
     void singleTabOnlyChanged();
     void viewPreferenceChanged(const QString& mode);
+    void sortPreferenceChanged(int field, int order);
+    void foldersFirstPreferenceChanged(bool foldersFirst);
+    void showHiddenPreferenceChanged(bool showHidden);
     void lastTabCloseRequested();
 
 private:
@@ -143,21 +166,31 @@ private:
         QString title;
         QString customTitle;
         QString icon;
+        QString customIcon;
         QString iconSource;
+        bool mediaPlaying = false;
         QList<HistoryEntry> backStack;
         QList<HistoryEntry> forwardStack;
         QString viewMode = QStringLiteral("grid");
         qreal scrollY = 0.0;
-        bool pendingSmartEval = false;
-        bool autoSortedModified = false;
+        bool wasRecentSort = false;
+        bool usingRememberedPref = false;
+        bool hasSavedPreOverride = false;
+        QString preOverrideViewMode = QStringLiteral("grid");
+        FileModel::SortField preOverrideSortField = FileModel::SortField::Name;
+        FileModel::SortOrder preOverrideSortOrder = FileModel::SortOrder::Ascending;
+        bool preOverrideFoldersFirst = true;
+        bool preOverrideShowHidden = false;
     };
 
     static QString normalizeTargetPath(const QString& raw);
     static QString titleForPath(const QString& path);
     static QString iconForPath(const QString& path);
+    void connectTabModelSignals(FileModel* model);
+    void applyFolderPolicyForTab(int index, const QString& path, bool isNewOrRestored, bool preserveViewMode = false);
+    void syncActiveFolderPrefIfNeeded(int index);
     void applyPathToTab(int index, const QString& normalizedPath, bool pushHistory, int directionHint = 999,
         qreal restoreScrollY = 0.0, bool revealExited = false);
-    void applySmartViewForTab(int index);
     void emitTabDataChanged(int index);
 
     QList<TabItem> m_tabs;
@@ -165,12 +198,15 @@ private:
     int m_activeIndex = -1;
     int m_nextTabId = 1;
     QString m_defaultViewMode = QStringLiteral("grid");
+    int m_defaultSortField = 0;
+    int m_defaultSortOrder = 0;
     bool m_defaultShowHidden = false;
     bool m_defaultFoldersFirst = true;
-    bool m_smartViewEnabled = true;
-    bool m_smartStickyGrid = false;
+    bool m_smartViewEnabled = false;
+    QString m_folderViewMode = QStringLiteral("global");
     bool m_showFileExtensions = true;
     bool m_singleTabOnly = false;
+    bool m_suppressPrefSync = false;
 };
 
 } // namespace nest::core

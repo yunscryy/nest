@@ -32,6 +32,8 @@ struct FileEntry {
     bool isThumbnailable = false;
     QString originalPath;
     QString trashName;
+    int treeDepth = 0;
+    uint8_t childFlags = 0;
 };
 
 class FileModel : public QAbstractListModel {
@@ -64,6 +66,7 @@ class FileModel : public QAbstractListModel {
     Q_PROPERTY(qreal savedScrollY READ savedScrollY WRITE setSavedScrollY NOTIFY savedScrollYChanged)
     Q_PROPERTY(QString pendingScrollPath READ pendingScrollPath WRITE setPendingScrollPath NOTIFY pendingScrollPathChanged)
     Q_PROPERTY(QString formattedTrashSize READ formattedTrashSize NOTIFY modelResetCompleted)
+    Q_PROPERTY(bool treeEnabled READ treeEnabled WRITE setTreeEnabled NOTIFY treeEnabledChanged)
 
 public:
     enum Roles {
@@ -90,6 +93,11 @@ public:
         OriginalPathRole,
         TrashNameRole,
         IsEncryptedRole,
+        TreeDepthRole,
+        IsExpandedRole,
+        HasChildrenRole,
+        GroupFirstRole,
+        GroupLastRole,
     };
 
     enum class SortField {
@@ -152,6 +160,12 @@ public:
     [[nodiscard]] int anchorIndex() const { return m_anchorIndex; }
     [[nodiscard]] bool showFileExtensions() const { return m_showFileExtensions; }
     void setShowFileExtensions(bool show);
+    [[nodiscard]] bool treeEnabled() const { return m_treeEnabled; }
+    void setTreeEnabled(bool enabled);
+    Q_INVOKABLE void toggleExpanded(int index);
+    Q_INVOKABLE void expandFolder(int index);
+    Q_INVOKABLE void collapseFolder(int index);
+    Q_INVOKABLE void collapseAll();
     [[nodiscard]] bool predominantlyMedia() const;
     [[nodiscard]] static bool isMediaHomeFolder(const QString& path);
     [[nodiscard]] qreal savedScrollY() const { return m_savedScrollY; }
@@ -200,6 +214,7 @@ signals:
     void showFileExtensionsChanged();
     void savedScrollYChanged();
     void pendingScrollPathChanged();
+    void treeEnabledChanged();
     void modelResetCompleted();
 
 private:
@@ -211,6 +226,9 @@ private:
     void notifySelectionChanged();
     void scheduleDirSizesIfNeeded();
     void pruneSelectionToVisible();
+    void loadTreeChildren(const QString& dirPath);
+    [[nodiscard]] QList<FileEntry> buildFilteredSortedLevel(const QList<FileEntry>& src, int depth = 0) const;
+    void insertTreeChildrenIncremental(const QString& dirPath);
 
     QString m_path;
     QString m_trashRootOverride;
@@ -221,6 +239,7 @@ private:
     bool m_showHidden = false;
     bool m_foldersFirst = true;
     bool m_showFileExtensions = true;
+    bool m_treeEnabled = false;
     SortField m_sortField = SortField::Name;
     SortOrder m_sortOrder = SortOrder::Ascending;
     QString m_filterQuery;
@@ -241,8 +260,13 @@ private:
     quint64 m_generation = 0;
     std::shared_ptr<std::atomic_bool> m_cancelFlag;
     QHash<QString, qint64> m_dirSizeCache;
+    QHash<QString, int> m_dirItemCountCache;
     quint64 m_dirSizeGen = 0;
     std::shared_ptr<std::atomic_bool> m_dirSizeCancel;
+    QSet<QString> m_expandedPaths;
+    QHash<QString, QList<FileEntry>> m_treeChildren;
+    QSet<QString> m_treeLoadingPaths;
+    quint64 m_treeGen = 0;
     QFileSystemWatcher m_watcher;
     QTimer m_watchDebounce;
     QTimer m_loadingDelay;

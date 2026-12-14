@@ -110,7 +110,7 @@ const QList<ShortcutDef>& defaultShortcutDefs() {
         { "go_up",            "nav",   "Alt+Up" },
         { "go_home",          "nav",   "Alt+Home" },
         { "refresh",          "nav",   "F5" },
-        { "toggle_sidebar",   "nav",   "F9" },
+        { "toggle_sidebar",   "nav",   "Tab" },
         { "view_list",        "nav",   "Ctrl+1" },
         { "view_grid",        "nav",   "Ctrl+2" },
         { "open_terminal",    "nav",   "F4" },
@@ -136,7 +136,7 @@ const QList<ShortcutDef>& defaultShortcutDefs() {
         { "media_prev",       "media", "Left" },
         { "media_next",       "media", "Right" },
         { "media_fullscreen", "media", "F11" },
-        { "media_mute",       "media", "M" },
+        { "media_mute",       "media", "Ctrl+M" },
         { "media_close",      "media", "Backspace" },
     };
     return kDefs;
@@ -197,13 +197,188 @@ QString resolveXdgOrStandardDir(
     return QFileInfo(stdPath).isDir() ? stdPath : QString();
 }
 
+bool isUserCancelledAuthMessage(const QString& msg) {
+    const QString low = msg.toLower();
+    return low.contains(QStringLiteral("notauthorizeddismissed")) ||
+           low.contains(QStringLiteral("dismissed")) ||
+           low.contains(QStringLiteral("cancelled")) ||
+           low.contains(QStringLiteral("canceled")) ||
+           (low.contains(QStringLiteral("not authorized")) && low.contains(QStringLiteral("dialog")));
+}
+
+QStringList competingFileManager1ServiceNames() {
+    QStringList names{ QStringLiteral("org.freedesktop.FileManager1.service") };
+    const QStringList sysDirs = {
+        QStringLiteral("/usr/local/share/dbus-1/services"),
+        QStringLiteral("/usr/share/dbus-1/services"),
+    };
+    for (const QString& dirPath : sysDirs) {
+        const QDir dir(dirPath);
+        if (!dir.exists())
+            continue;
+        const QStringList files = dir.entryList({ QStringLiteral("*.service") }, QDir::Files);
+        for (const QString& fname : files) {
+            if (names.contains(fname))
+                continue;
+            QFile sf(dir.filePath(fname));
+            if (!sf.open(QIODevice::ReadOnly | QIODevice::Text))
+                continue;
+            while (!sf.atEnd()) {
+                const QString line = QString::fromUtf8(sf.readLine()).trimmed();
+                if (line == QLatin1String("Name=org.freedesktop.FileManager1")) {
+                    names.append(fname);
+                    break;
+                }
+            }
+        }
+    }
+    return names;
+}
+
+bool serviceFilePointsToNest(const QString& servicePath) {
+    QFile sf(servicePath);
+    if (!sf.exists() || !sf.open(QIODevice::ReadOnly | QIODevice::Text))
+        return false;
+    bool hasName = false;
+    bool hasNestExec = false;
+    bool hasSystemdService = false;
+    while (!sf.atEnd()) {
+        const QString line = QString::fromUtf8(sf.readLine()).trimmed();
+        if (line == QLatin1String("Name=org.freedesktop.FileManager1"))
+            hasName = true;
+        else if (line.startsWith(QLatin1String("SystemdService=")))
+            hasSystemdService = true;
+        else if (line.startsWith(QLatin1String("Exec="))) {
+            const QString cmd = line.mid(5).trimmed();
+            if (cmd.contains(QLatin1String("--filemanager1")) &&
+                (cmd.contains(QLatin1String("nest")) || cmd.startsWith(QCoreApplication::applicationFilePath()))) {
+                hasNestExec = true;
+            }
+        }
+    }
+    return hasName && hasNestExec && !hasSystemdService;
+}
+
+bool areCompetingFileManager1ServicesShadowed() {
+    const QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (dataHome.isEmpty())
+        return false;
+    const QString userServicesDir = dataHome + QStringLiteral("/dbus-1/services");
+    const QStringList required = competingFileManager1ServiceNames();
+    for (const QString& fname : required) {
+        if (!serviceFilePointsToNest(userServicesDir + QLatin1Char('/') + fname))
+            return false;
+    }
+    return true;
+}
+
+QStringList effectiveMimeAppsPathsInPriorityOrder(const QString& overridePath) {
+    if (!overridePath.isEmpty())
+        return { overridePath };
+    QString cfgHome = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    if (cfgHome.isEmpty())
+        cfgHome = QDir::homePath() + QStringLiteral("/.config");
+    QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (dataHome.isEmpty())
+        dataHome = QDir::homePath() + QStringLiteral("/.local/share");
+
+    const QStringList desktops = qEnvironmentVariable("XDG_CURRENT_DESKTOP")
+        .split(QLatin1Char(':'), Qt::SkipEmptyParts);
+    QStringList paths;
+    for (const QString& de : desktops) {
+        const QString p = cfgHome + QLatin1Char('/') + de.trimmed().toLower() + QStringLiteral("-mimeapps.list");
+        if (QFileInfo::exists(p) && !paths.contains(p))
+            paths.append(p);
+    }
+    const QString mainCfg = cfgHome + QStringLiteral("/mimeapps.list");
+    if (!paths.contains(mainCfg))
+        paths.append(mainCfg);
+    for (const QString& de : desktops) {
+        const QString p = dataHome + QStringLiteral("/applications/") + de.trimmed().toLower() + QStringLiteral("-mimeapps.list");
+        if (QFileInfo::exists(p) && !paths.contains(p))
+            paths.append(p);
+    }
+    const QString localApps = dataHome + QStringLiteral("/applications/mimeapps.list");
+    if (QFileInfo::exists(localApps) && QFileInfo(localApps).size() > 0 && !paths.contains(localApps))
+        paths.append(localApps);
+    return paths;
+}
+
+QString lookupEffectiveMimeDefault(const QStringList& mimeAppsPaths, const QString& mime) {
+    for (const QString& path : mimeAppsPaths) {
+        QFile f(path);
+        if (!f.exists() || !f.open(QIODevice::ReadOnly | QIODevice::Text))
+            continue;
+        bool inDefaults = false;
+        while (!f.atEnd()) {
+            const QString line = QString::fromUtf8(f.readLine()).trimmed();
+            if (line.startsWith(QLatin1Char('['))) {
+                inDefaults = (line == QLatin1String("[Default Applications]"));
+                continue;
+            }
+            if (!inDefaults || line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                continue;
+            const int eq = line.indexOf(QLatin1Char('='));
+            if (eq <= 0)
+                continue;
+            if (line.left(eq).trimmed() == mime) {
+                const QStringList vals = line.mid(eq + 1).split(QLatin1Char(';'), Qt::SkipEmptyParts);
+                if (!vals.isEmpty())
+                    return vals.first().trimmed();
+            }
+        }
+    }
+    return {};
+}
+
+QStringList allUserMimeAppsTargets(const QString& overridePath) {
+    if (!overridePath.isEmpty())
+        return { overridePath };
+    QString cfgHome = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    if (cfgHome.isEmpty())
+        cfgHome = QDir::homePath() + QStringLiteral("/.config");
+    QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (dataHome.isEmpty())
+        dataHome = QDir::homePath() + QStringLiteral("/.local/share");
+
+    QStringList targets{ cfgHome + QStringLiteral("/mimeapps.list") };
+    const QDir cfgDir(cfgHome);
+    if (cfgDir.exists()) {
+        const QStringList deLists = cfgDir.entryList({ QStringLiteral("*-mimeapps.list") }, QDir::Files);
+        for (const QString& f : deLists) {
+            const QString p = cfgDir.filePath(f);
+            if (!targets.contains(p))
+                targets.append(p);
+        }
+    }
+    const QString localApps = dataHome + QStringLiteral("/applications/mimeapps.list");
+    if (QFileInfo::exists(localApps) && QFileInfo(localApps).size() > 0 && !targets.contains(localApps))
+        targets.append(localApps);
+    const QDir localAppsDir(dataHome + QStringLiteral("/applications"));
+    if (localAppsDir.exists()) {
+        const QStringList deLists = localAppsDir.entryList({ QStringLiteral("*-mimeapps.list") }, QDir::Files);
+        for (const QString& f : deLists) {
+            const QString p = localAppsDir.filePath(f);
+            if (QFileInfo(p).size() > 0 && !targets.contains(p))
+                targets.append(p);
+        }
+    }
+    return targets;
+}
+
 } // namespace
 
 AppController::AppController(QObject* parent)
     : QObject(parent)
     , m_showWindowControls(!nativeTilingWm()) {
     resetSidebarPlacesToDefault();
+    m_listColumns = {
+        { QStringLiteral("size"), true },
+        { QStringLiteral("modified"), true },
+        { QStringLiteral("type"), false },
+    };
     loadSettings();
+    applyPerformanceProfile();
     m_settingsWatcher = new QFileSystemWatcher(this);
     connect(m_settingsWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString&) {
         updateSettingsWatcher();
@@ -243,10 +418,26 @@ AppController::AppController(QObject* parent)
             refreshIconThemeStatus();
         });
     }
+    m_mimeWatcher = new QFileSystemWatcher(this);
+    connect(m_mimeWatcher, &QFileSystemWatcher::fileChanged, this, [this]() {
+        updateMimeWatchers();
+        refreshDefaultFileManagerStatus();
+        refreshDefaultMediaViewerStatus();
+    });
+    connect(m_mimeWatcher, &QFileSystemWatcher::directoryChanged, this, [this]() {
+        updateMimeWatchers();
+        refreshDefaultFileManagerStatus();
+        refreshDefaultMediaViewerStatus();
+    });
+    updateMimeWatchers();
+
     if (auto* app = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
         connect(app, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-            if (state == Qt::ApplicationActive)
+            if (state == Qt::ApplicationActive) {
                 refreshIconThemeStatus();
+                refreshDefaultFileManagerStatus();
+                refreshDefaultMediaViewerStatus();
+            }
         });
     }
     connect(nest::theme::Tokens::instance()->transparency(), &nest::theme::TransparencyTokens::changed, this, [this]() {
@@ -265,6 +456,7 @@ AppController::AppController(QObject* parent)
     if (!m_hasThemeVariantSetting)
         m_themeVariant = nest::theme::Colours::instance()->themeVariant();
     connect(I18n::instance(), &I18n::languageChanged, this, &AppController::sidebarPlacesConfigChanged);
+    connect(I18n::instance(), &I18n::languageChanged, this, &AppController::listColumnsConfigChanged);
     if (auto* cb = QGuiApplication::clipboard()) {
         connect(cb, &QClipboard::dataChanged, this, &AppController::refreshClipboardState);
         refreshClipboardState();
@@ -335,8 +527,8 @@ void AppController::setSettingsFileOverride(const QString& filePath) {
     m_showWindowControls = !nativeTilingWm();
     m_clipboardImagePasteMode = QStringLiteral("auto");
     m_showItemBackground = true;
-    m_animationsEnabled = true;
-    nest::theme::Tokens::instance()->setAnimationsEnabled(true);
+    m_animationSpeed = 1.0;
+    applyAnimationSpeedState();
     m_showClipboardBanner = true;
     m_compactContextMenu = false;
     m_showPermanentDelete = false;
@@ -350,7 +542,18 @@ void AppController::setSettingsFileOverride(const QString& filePath) {
     m_audioPlayerView = QStringLiteral("dock");
     m_builtInTerminalEnabled = false;
     m_showSidebarSettingsButton = true;
+    m_sidebarSettingsPosition = QStringLiteral("bottom");
+    m_sidebarMode = QStringLiteral("fixed");
+    m_sidebarWidth = 245;
     m_showTabBar = true;
+    m_autoHideTabBar = true;
+    m_transferTabsOnClose = false;
+    m_viewerOpenMode = QStringLiteral("current_tab");
+    m_pauseMediaOnTabSwitch = false;
+    m_allowSimultaneousAudio = false;
+    m_defaultSortField = 0;
+    m_defaultSortOrder = 0;
+    m_showDuplicateAction = false;
     m_ignoreDefaultViewerInExplorer = false;
     m_mimeDefaults.clear();
     resetSidebarPlacesToDefault();
@@ -371,8 +574,45 @@ void AppController::updateSettingsWatcher() {
         m_settingsWatcher->addPath(fp);
 }
 
+void AppController::updateMimeWatchers() {
+    if (!m_mimeWatcher)
+        return;
+    const QStringList oldFiles = m_mimeWatcher->files();
+    if (!oldFiles.isEmpty())
+        m_mimeWatcher->removePaths(oldFiles);
+    const QStringList oldDirs = m_mimeWatcher->directories();
+    if (!oldDirs.isEmpty())
+        m_mimeWatcher->removePaths(oldDirs);
+
+    if (!m_mimeAppsListOverride.isEmpty()) {
+        if (QFileInfo::exists(m_mimeAppsListOverride))
+            m_mimeWatcher->addPath(m_mimeAppsListOverride);
+        const QString parent = QFileInfo(m_mimeAppsListOverride).absolutePath();
+        if (QFileInfo::exists(parent))
+            m_mimeWatcher->addPath(parent);
+        return;
+    }
+
+    for (const QString& p : allUserMimeAppsTargets(m_mimeAppsListOverride)) {
+        if (QFileInfo::exists(p))
+            m_mimeWatcher->addPath(p);
+    }
+    QString cfgHome = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    if (cfgHome.isEmpty())
+        cfgHome = QDir::homePath() + QStringLiteral("/.config");
+    if (QFileInfo::exists(cfgHome))
+        m_mimeWatcher->addPath(cfgHome);
+    const QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (!dataHome.isEmpty()) {
+        const QString dbusDir = dataHome + QStringLiteral("/dbus-1/services");
+        if (QFileInfo::exists(dbusDir))
+            m_mimeWatcher->addPath(dbusDir);
+    }
+}
+
 void AppController::setMimeAppsListOverride(const QString& filePath) {
     m_mimeAppsListOverride = filePath;
+    updateMimeWatchers();
     refreshDefaultFileManagerStatus();
     refreshDefaultMediaViewerStatus();
 }
@@ -774,6 +1014,8 @@ void AppController::trimMemory() {
 void AppController::performTrimMemory() {
     QPixmapCache::clear();
     IconProvider::trimCaches();
+    if (m_performanceProfile == QLatin1String("low_memory"))
+        ThumbnailProvider::trimCaches();
     if (m_qmlEngine) {
         m_qmlEngine->collectGarbage();
         m_qmlEngine->trimComponentCache();
@@ -939,6 +1181,27 @@ void AppController::resumeMusicInOtherWindows(const QString& callerInstanceId) {
     }
 }
 
+void AppController::pauseMediaInOtherWindows(const QString& callerInstanceId) {
+    if (m_allowSimultaneousAudio)
+        return;
+    const QString cid = callerInstanceId.isEmpty() ? m_windowInstanceId : callerInstanceId;
+    emit pauseMediaForOtherWindowsRequested(cid);
+    const QList<LiveInstanceInfo> all = liveInstances(m_windowInstanceId);
+    for (const LiveInstanceInfo& peer : all) {
+        QLocalSocket sock;
+        sock.connectToServer(peer.socket);
+        if (!sock.waitForConnected(120)) {
+            QFile::remove(instanceRegistryDir() + QLatin1Char('/') + peer.id + QStringLiteral(".json"));
+            continue;
+        }
+        QJsonObject msg;
+        msg.insert(QStringLiteral("cmd"), QStringLiteral("pauseMedia"));
+        sock.write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
+        sock.waitForBytesWritten(200);
+        sock.disconnectFromServer();
+    }
+}
+
 void AppController::focusMainWindow(QWindow* window) {
     WmHelper::focusWindow(window, QCoreApplication::applicationPid());
     if (window) {
@@ -1093,6 +1356,11 @@ void AppController::startIpcServer(const QString& initialRole, const QString& in
                                 emit resumeMusicRequested();
                                 continue;
                             }
+                            if (cmd == QLatin1String("pauseMedia")) {
+                                if (!m_allowSimultaneousAudio)
+                                    emit pauseMediaRequested();
+                                continue;
+                            }
                             if (cmd == QLatin1String("openStandalone")) {
                                 const QString kind = obj.value(QLatin1String("kind")).toString();
                                 const QString path = obj.value(QLatin1String("path")).toString();
@@ -1146,11 +1414,13 @@ void AppController::loadSettings() {
         return;
 
     const QJsonObject obj = doc.object();
-    m_windowWidth = std::clamp(obj.value(QStringLiteral("windowWidth")).toInt(1120), 520, 3840);
-    m_windowHeight = std::clamp(obj.value(QStringLiteral("windowHeight")).toInt(680), 400, 2160);
+    m_windowWidth = std::clamp(obj.value(QStringLiteral("windowWidth")).toInt(1060), 520, 3840);
+    m_windowHeight = std::clamp(obj.value(QStringLiteral("windowHeight")).toInt(660), 400, 2160);
     const QString vm = obj.value(QStringLiteral("defaultViewMode")).toString();
     if (vm == QLatin1String("list") || vm == QLatin1String("grid"))
         m_defaultViewMode = vm;
+    m_defaultSortField = std::clamp(obj.value(QStringLiteral("defaultSortField")).toInt(0), 0, 3);
+    m_defaultSortOrder = std::clamp(obj.value(QStringLiteral("defaultSortOrder")).toInt(0), 0, 1);
     m_showHidden = obj.value(QStringLiteral("showHidden")).toBool(false);
     m_foldersFirst = obj.value(QStringLiteral("foldersFirst")).toBool(true);
 
@@ -1194,9 +1464,80 @@ void AppController::loadSettings() {
     I18n::instance()->setLanguageMode(lm);
     m_languageMode = I18n::instance()->languageMode();
 
-    m_smartViewEnabled = obj.value(QStringLiteral("smartViewEnabled")).toBool(true);
+    if (obj.contains(QStringLiteral("folderViewMode"))) {
+        const QString fvm = obj.value(QStringLiteral("folderViewMode")).toString(QStringLiteral("global")).trimmed().toLower();
+        m_folderViewMode = (fvm == QLatin1String("per_folder")) ? QStringLiteral("per_folder") : QStringLiteral("global");
+    } else {
+        m_folderViewMode = QStringLiteral("global");
+    }
+    m_smartViewEnabled = false;
+
+    auto loadPrefObj = [](const QJsonValue& val, QVariantMap& target) {
+        target.clear();
+        if (!val.isObject())
+            return;
+        const QJsonObject fpObj = val.toObject();
+        for (auto it = fpObj.constBegin(); it != fpObj.constEnd(); ++it) {
+            if (!it.key().isEmpty() && it.value().isObject())
+                target.insert(it.key(), it.value().toObject().toVariantMap());
+        }
+    };
+
+    loadPrefObj(obj.value(QStringLiteral("pinnedFolderPrefs")), m_pinnedFolderPrefs);
+    loadPrefObj(obj.value(QStringLiteral("perFolderPrefs")), m_perFolderPrefs);
+    if (m_pinnedFolderPrefs.isEmpty() && m_perFolderPrefs.isEmpty() && obj.contains(QStringLiteral("folderPrefs"))) {
+        if (m_folderViewMode == QLatin1String("per_folder"))
+            loadPrefObj(obj.value(QStringLiteral("folderPrefs")), m_perFolderPrefs);
+        else
+            loadPrefObj(obj.value(QStringLiteral("folderPrefs")), m_pinnedFolderPrefs);
+    }
+
     m_showFileExtensions = obj.value(QStringLiteral("showFileExtensions")).toBool(true);
     m_showFileTypeColumn = obj.value(QStringLiteral("showFileTypeColumn")).toBool(false);
+
+    if (obj.contains(QStringLiteral("listColumns")) && obj.value(QStringLiteral("listColumns")).isArray()) {
+        static const QStringList kValidCols = { QStringLiteral("size"), QStringLiteral("modified"), QStringLiteral("type") };
+        QList<ListColumnConfig> loadedCols;
+        QSet<QString> seenCols;
+        const QJsonArray arr = obj.value(QStringLiteral("listColumns")).toArray();
+        for (const QJsonValue& val : arr) {
+            if (!val.isObject())
+                continue;
+            const QJsonObject entry = val.toObject();
+            const QString id = entry.value(QStringLiteral("id")).toString();
+            if (!kValidCols.contains(id) || seenCols.contains(id))
+                continue;
+            seenCols.insert(id);
+            loadedCols.append({ id, entry.value(QStringLiteral("enabled")).toBool(true) });
+        }
+        for (const QString& req : kValidCols) {
+            if (!seenCols.contains(req))
+                loadedCols.append({ req, req != QLatin1String("type") });
+        }
+        if (!loadedCols.isEmpty())
+            m_listColumns = loadedCols;
+    } else {
+        m_listColumns = {
+            { QStringLiteral("size"), true },
+            { QStringLiteral("modified"), true },
+            { QStringLiteral("type"), m_showFileTypeColumn },
+        };
+    }
+    for (const ListColumnConfig& c : std::as_const(m_listColumns)) {
+        if (c.id == QLatin1String("type")) {
+            m_showFileTypeColumn = c.enabled;
+            break;
+        }
+    }
+
+    m_treeViewEnabled = obj.value(QStringLiteral("treeViewEnabled")).toBool(false);
+    m_singleClickOpen = obj.value(QStringLiteral("singleClickOpen")).toBool(false);
+    const int rawGridScale = obj.value(QStringLiteral("gridScale")).toInt(100);
+    m_gridScale = std::clamp(((rawGridScale + 5) / 10) * 10, 70, 160);
+    const int rawListScale = obj.value(QStringLiteral("listScale")).toInt(100);
+    m_listScale = std::clamp(((rawListScale + 5) / 10) * 10, 70, 160);
+    m_showMediaBadges = obj.value(QStringLiteral("showMediaBadges")).toBool(true);
+    m_showThumbnails = obj.value(QStringLiteral("showThumbnails")).toBool(true);
     if (obj.contains(QStringLiteral("showWindowControls")))
         m_showWindowControls = obj.value(QStringLiteral("showWindowControls")).toBool(!nativeTilingWm());
     else
@@ -1205,8 +1546,13 @@ void AppController::loadSettings() {
     const QString cipm = obj.value(QStringLiteral("clipboardImagePasteMode")).toString(QStringLiteral("auto"));
     m_clipboardImagePasteMode = (cipm == QLatin1String("prompt")) ? QStringLiteral("prompt") : QStringLiteral("auto");
     m_showItemBackground = obj.value(QStringLiteral("showItemBackground")).toBool(true);
-    m_animationsEnabled = obj.value(QStringLiteral("animationsEnabled")).toBool(true);
-    nest::theme::Tokens::instance()->setAnimationsEnabled(m_animationsEnabled);
+    if (obj.contains(QStringLiteral("animationSpeed")))
+        m_animationSpeed = std::clamp(obj.value(QStringLiteral("animationSpeed")).toDouble(1.0), 0.0, 2.0);
+    else if (obj.contains(QStringLiteral("animationsEnabled")))
+        m_animationSpeed = obj.value(QStringLiteral("animationsEnabled")).toBool(true) ? 1.0 : 0.0;
+    else
+        m_animationSpeed = 1.0;
+    applyAnimationSpeedState();
     m_showClipboardBanner = obj.value(QStringLiteral("showClipboardBanner")).toBool(true);
     m_compactContextMenu = obj.value(QStringLiteral("compactContextMenu")).toBool(false);
     m_showPermanentDelete = obj.value(QStringLiteral("showPermanentDelete")).toBool(false);
@@ -1226,10 +1572,25 @@ void AppController::loadSettings() {
     const QString apv = obj.value(QStringLiteral("audioPlayerView")).toString(QStringLiteral("dock"));
     m_audioPlayerView = (apv == QLatin1String("full")) ? QStringLiteral("full") : QStringLiteral("dock");
     m_builtInTerminalEnabled = obj.value(QStringLiteral("builtInTerminalEnabled")).toBool(false);
-    m_showSidebarSettingsButton = obj.value(QStringLiteral("showSidebarSettingsButton")).toBool(true);
-    m_showTabBar = obj.value(QStringLiteral("showTabBar")).toBool(true);
+    m_showSidebarSettingsButton = true;
+    const QString ssp = obj.value(QStringLiteral("sidebarSettingsPosition")).toString(QStringLiteral("bottom"));
+    m_sidebarSettingsPosition = (ssp == QLatin1String("top")) ? QStringLiteral("top") : QStringLiteral("bottom");
+    const QString sbm = obj.value(QStringLiteral("sidebarMode")).toString(QStringLiteral("fixed"));
+    m_sidebarMode = (sbm == QLatin1String("auto_hide")) ? QStringLiteral("auto_hide") : QStringLiteral("fixed");
+    m_sidebarWidth = std::clamp(obj.value(QStringLiteral("sidebarWidth")).toInt(245), 48, 360);
+    m_showTabBar = true;
+    m_autoHideTabBar = obj.value(QStringLiteral("autoHideTabBar")).toBool(true);
+    m_transferTabsOnClose = obj.value(QStringLiteral("transferTabsOnClose")).toBool(false);
+    const QString vom = obj.value(QStringLiteral("viewerOpenMode")).toString(QStringLiteral("current_tab"));
+    m_viewerOpenMode = (vom == QLatin1String("new_tab")) ? QStringLiteral("new_tab") : QStringLiteral("current_tab");
+    m_pauseMediaOnTabSwitch = obj.value(QStringLiteral("pauseMediaOnTabSwitch")).toBool(false);
+    m_allowSimultaneousAudio = obj.value(QStringLiteral("allowSimultaneousAudio")).toBool(false);
+    m_showDuplicateAction = obj.value(QStringLiteral("showDuplicateAction")).toBool(false);
     m_ignoreDefaultViewerInExplorer = obj.value(QStringLiteral("ignoreDefaultViewerInExplorer")).toBool(false);
     m_scrollSpeed = std::clamp(obj.value(QStringLiteral("scrollSpeed")).toDouble(1.0), 0.5, 2.5);
+    const QString pp = obj.value(QStringLiteral("performanceProfile")).toString(QStringLiteral("normal")).trimmed().toLower();
+    m_performanceProfile = (pp == QLatin1String("low_memory")) ? QStringLiteral("low_memory") : QStringLiteral("normal");
+    applyPerformanceProfile();
 
     if (obj.contains(QStringLiteral("iconThemeScope"))) {
         const QString sc = obj.value(QStringLiteral("iconThemeScope")).toString(QStringLiteral("none"));
@@ -1304,6 +1665,8 @@ void AppController::saveSettings() const {
     obj.insert(QStringLiteral("windowWidth"), m_windowWidth);
     obj.insert(QStringLiteral("windowHeight"), m_windowHeight);
     obj.insert(QStringLiteral("defaultViewMode"), m_defaultViewMode);
+    obj.insert(QStringLiteral("defaultSortField"), m_defaultSortField);
+    obj.insert(QStringLiteral("defaultSortOrder"), m_defaultSortOrder);
     obj.insert(QStringLiteral("showHidden"), m_showHidden);
     obj.insert(QStringLiteral("foldersFirst"), m_foldersFirst);
     obj.insert(QStringLiteral("themeMode"), m_themeMode);
@@ -1319,13 +1682,40 @@ void AppController::saveSettings() const {
         obj.insert(QStringLiteral("transparencyEnabled"), m_transparencyEnabled);
     obj.insert(QStringLiteral("uiScale"), m_uiScale);
     obj.insert(QStringLiteral("languageMode"), m_languageMode);
-    obj.insert(QStringLiteral("smartViewEnabled"), m_smartViewEnabled);
+    obj.insert(QStringLiteral("folderViewMode"), m_folderViewMode);
+    auto savePrefObj = [&obj](const QString& key, const QVariantMap& map) {
+        if (map.isEmpty())
+            return;
+        QJsonObject fpObj;
+        for (auto it = map.constBegin(); it != map.constEnd(); ++it)
+            fpObj.insert(it.key(), QJsonObject::fromVariantMap(it.value().toMap()));
+        obj.insert(key, fpObj);
+    };
+    savePrefObj(QStringLiteral("pinnedFolderPrefs"), m_pinnedFolderPrefs);
+    savePrefObj(QStringLiteral("perFolderPrefs"), m_perFolderPrefs);
     obj.insert(QStringLiteral("showFileExtensions"), m_showFileExtensions);
     obj.insert(QStringLiteral("showFileTypeColumn"), m_showFileTypeColumn);
+    {
+        QJsonArray colsArr;
+        for (const ListColumnConfig& lc : std::as_const(m_listColumns)) {
+            QJsonObject entry;
+            entry.insert(QStringLiteral("id"), lc.id);
+            entry.insert(QStringLiteral("enabled"), lc.enabled);
+            colsArr.append(entry);
+        }
+        obj.insert(QStringLiteral("listColumns"), colsArr);
+    }
+    obj.insert(QStringLiteral("treeViewEnabled"), m_treeViewEnabled);
+    obj.insert(QStringLiteral("singleClickOpen"), m_singleClickOpen);
+    obj.insert(QStringLiteral("gridScale"), m_gridScale);
+    obj.insert(QStringLiteral("listScale"), m_listScale);
+    obj.insert(QStringLiteral("showMediaBadges"), m_showMediaBadges);
+    obj.insert(QStringLiteral("showThumbnails"), m_showThumbnails);
     obj.insert(QStringLiteral("showWindowControls"), m_showWindowControls);
     obj.insert(QStringLiteral("clipboardImagePasteMode"), m_clipboardImagePasteMode);
     obj.insert(QStringLiteral("showItemBackground"), m_showItemBackground);
     obj.insert(QStringLiteral("animationsEnabled"), m_animationsEnabled);
+    obj.insert(QStringLiteral("animationSpeed"), m_animationSpeed);
     obj.insert(QStringLiteral("showClipboardBanner"), m_showClipboardBanner);
     obj.insert(QStringLiteral("compactContextMenu"), m_compactContextMenu);
     obj.insert(QStringLiteral("showPermanentDelete"), m_showPermanentDelete);
@@ -1336,10 +1726,18 @@ void AppController::saveSettings() const {
     obj.insert(QStringLiteral("windowMode"), m_windowMode);
     obj.insert(QStringLiteral("audioPlayerView"), m_audioPlayerView);
     obj.insert(QStringLiteral("builtInTerminalEnabled"), m_builtInTerminalEnabled);
-    obj.insert(QStringLiteral("showSidebarSettingsButton"), m_showSidebarSettingsButton);
-    obj.insert(QStringLiteral("showTabBar"), m_showTabBar);
+    obj.insert(QStringLiteral("sidebarSettingsPosition"), m_sidebarSettingsPosition);
+    obj.insert(QStringLiteral("sidebarMode"), m_sidebarMode);
+    obj.insert(QStringLiteral("sidebarWidth"), m_sidebarWidth);
+    obj.insert(QStringLiteral("showDuplicateAction"), m_showDuplicateAction);
+    obj.insert(QStringLiteral("autoHideTabBar"), m_autoHideTabBar);
+    obj.insert(QStringLiteral("transferTabsOnClose"), m_transferTabsOnClose);
+    obj.insert(QStringLiteral("viewerOpenMode"), m_viewerOpenMode);
+    obj.insert(QStringLiteral("pauseMediaOnTabSwitch"), m_pauseMediaOnTabSwitch);
+    obj.insert(QStringLiteral("allowSimultaneousAudio"), m_allowSimultaneousAudio);
     obj.insert(QStringLiteral("ignoreDefaultViewerInExplorer"), m_ignoreDefaultViewerInExplorer);
     obj.insert(QStringLiteral("scrollSpeed"), m_scrollSpeed);
+    obj.insert(QStringLiteral("performanceProfile"), m_performanceProfile);
     obj.insert(QStringLiteral("iconThemeScope"), m_iconThemeScope);
     if (!m_shortcutOverrides.isEmpty()) {
         QJsonObject scObj;
@@ -1522,11 +1920,8 @@ void AppController::setLanguageMode(const QString& mode) {
 }
 
 void AppController::setSmartViewEnabled(bool v) {
-    if (m_smartViewEnabled == v)
-        return;
-    m_smartViewEnabled = v;
-    saveSettings();
-    emit settingsChanged();
+    Q_UNUSED(v)
+    setFolderViewMode(QStringLiteral("global"));
 }
 
 void AppController::setShowFileExtensions(bool v) {
@@ -1538,6 +1933,12 @@ void AppController::setShowFileExtensions(bool v) {
 }
 
 void AppController::setShowFileTypeColumn(bool v) {
+    for (int i = 0; i < m_listColumns.size(); ++i) {
+        if (m_listColumns.at(i).id == QLatin1String("type")) {
+            setListColumnEnabled(i, v);
+            return;
+        }
+    }
     if (m_showFileTypeColumn == v)
         return;
     m_showFileTypeColumn = v;
@@ -1570,13 +1971,34 @@ void AppController::setShowItemBackground(bool v) {
     emit settingsChanged();
 }
 
-void AppController::setAnimationsEnabled(bool v) {
-    if (m_animationsEnabled == v)
+void AppController::applyAnimationSpeedState() {
+    const qreal clamped = std::clamp(m_animationSpeed, 0.0, 2.0);
+    if (clamped <= 0.001) {
+        m_animationSpeed = 0.0;
+        m_animationsEnabled = false;
+        nest::theme::Tokens::instance()->setAnimationsEnabled(false);
+        nest::theme::Tokens::instance()->anim()->durations()->setScale(0.0);
+    } else {
+        m_animationSpeed = clamped;
+        m_animationsEnabled = true;
+        nest::theme::Tokens::instance()->setAnimationsEnabled(true);
+        nest::theme::Tokens::instance()->anim()->durations()->setScale(1.0 / clamped);
+    }
+}
+
+void AppController::setAnimationSpeed(qreal speed) {
+    const qreal clamped = std::clamp(speed, 0.0, 2.0);
+    const qreal normalized = (clamped <= 0.001) ? 0.0 : clamped;
+    if (qFuzzyCompare(1.0 + m_animationSpeed, 1.0 + normalized))
         return;
-    m_animationsEnabled = v;
-    nest::theme::Tokens::instance()->setAnimationsEnabled(v);
+    m_animationSpeed = normalized;
+    applyAnimationSpeedState();
     saveSettings();
     emit settingsChanged();
+}
+
+void AppController::setAnimationsEnabled(bool v) {
+    setAnimationSpeed(v ? 1.0 : 0.0);
 }
 
 void AppController::setShowClipboardBanner(bool v) {
@@ -1674,19 +2096,111 @@ void AppController::setBuiltInTerminalEnabled(bool v) {
 }
 
 void AppController::setShowSidebarSettingsButton(bool v) {
-    if (m_showSidebarSettingsButton == v)
+    Q_UNUSED(v);
+    m_showSidebarSettingsButton = true;
+}
+
+void AppController::setSidebarSettingsPosition(const QString& pos) {
+    const QString norm = (pos == QLatin1String("top")) ? QStringLiteral("top") : QStringLiteral("bottom");
+    if (m_sidebarSettingsPosition == norm)
         return;
-    m_showSidebarSettingsButton = v;
+    m_sidebarSettingsPosition = norm;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setSidebarMode(const QString& mode) {
+    const QString norm = (mode == QLatin1String("auto_hide")) ? QStringLiteral("auto_hide") : QStringLiteral("fixed");
+    if (m_sidebarMode == norm)
+        return;
+    m_sidebarMode = norm;
     saveSettings();
     emit settingsChanged();
 }
 
 void AppController::setShowTabBar(bool v) {
-    if (m_showTabBar == v)
+    Q_UNUSED(v);
+    m_showTabBar = true;
+}
+
+void AppController::setDefaultSortField(int field) {
+    const int norm = std::clamp(field, 0, 3);
+    if (m_defaultSortField == norm)
         return;
-    m_showTabBar = v;
+    m_defaultSortField = norm;
     saveSettings();
     emit settingsChanged();
+}
+
+void AppController::setDefaultSortOrder(int order) {
+    const int norm = std::clamp(order, 0, 1);
+    if (m_defaultSortOrder == norm)
+        return;
+    m_defaultSortOrder = norm;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setAutoHideTabBar(bool v) {
+    if (m_autoHideTabBar == v)
+        return;
+    m_autoHideTabBar = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setTransferTabsOnClose(bool v) {
+    if (m_transferTabsOnClose == v)
+        return;
+    m_transferTabsOnClose = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setViewerOpenMode(const QString& mode) {
+    const QString norm = (mode == QLatin1String("new_tab")) ? QStringLiteral("new_tab") : QStringLiteral("current_tab");
+    if (m_viewerOpenMode == norm)
+        return;
+    m_viewerOpenMode = norm;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setPauseMediaOnTabSwitch(bool v) {
+    if (m_pauseMediaOnTabSwitch == v)
+        return;
+    m_pauseMediaOnTabSwitch = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setSidebarWidth(int w) {
+    const int norm = std::clamp(w, 48, 360);
+    if (m_sidebarWidth == norm)
+        return;
+    m_sidebarWidth = norm;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setAllowSimultaneousAudio(bool v) {
+    if (m_allowSimultaneousAudio == v)
+        return;
+    m_allowSimultaneousAudio = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setShowDuplicateAction(bool v) {
+    if (m_showDuplicateAction == v)
+        return;
+    m_showDuplicateAction = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+bool AppController::hasPkexec() const {
+    return !QStandardPaths::findExecutable(QStringLiteral("pkexec")).isEmpty();
 }
 
 void AppController::setIgnoreDefaultViewerInExplorer(bool v) {
@@ -1702,6 +2216,185 @@ void AppController::setScrollSpeed(qreal v) {
     if (qFuzzyCompare(m_scrollSpeed + 1.0, clamped + 1.0))
         return;
     m_scrollSpeed = clamped;
+    saveSettings();
+    emit settingsChanged();
+}
+
+int AppController::componentUnloadDelayMs() const {
+    return (m_performanceProfile == QLatin1String("low_memory")) ? 2000 : -1;
+}
+
+void AppController::applyPerformanceProfile() {
+    if (m_performanceProfile == QLatin1String("low_memory")) {
+        ThumbnailProvider::setMaxCacheBytes(4 * 1024 * 1024);
+        QPixmapCache::setCacheLimit(4096);
+        trimMemory();
+    } else {
+        ThumbnailProvider::setMaxCacheBytes(24 * 1024 * 1024);
+        QPixmapCache::setCacheLimit(16384);
+    }
+}
+
+void AppController::setPerformanceProfile(const QString& profile) {
+    const QString clean = profile.trimmed().toLower();
+    const QString norm = (clean == QLatin1String("low_memory")) ? QStringLiteral("low_memory") : QStringLiteral("normal");
+    if (m_performanceProfile == norm)
+        return;
+    m_performanceProfile = norm;
+    applyPerformanceProfile();
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setFolderViewMode(const QString& mode) {
+    const QString clean = mode.trimmed().toLower();
+    const QString norm = (clean == QLatin1String("per_folder")) ? QStringLiteral("per_folder") : QStringLiteral("global");
+    if (m_folderViewMode == norm && !m_smartViewEnabled)
+        return;
+    m_folderViewMode = norm;
+    m_smartViewEnabled = false;
+    saveSettings();
+    emit settingsChanged();
+}
+
+static QString normalizePrefPath(const QString& path) {
+    const QString t = path.trimmed();
+    if (t.isEmpty())
+        return {};
+    if (t.startsWith(QLatin1String("trash://")) || t.startsWith(QLatin1String("recent://")) ||
+        t.startsWith(QLatin1String("archive://"))) {
+        return t;
+    }
+    return QDir::cleanPath(t);
+}
+
+bool AppController::hasFolderPref(const QString& path, bool perFolderScope) const {
+    const QString key = normalizePrefPath(path);
+    const QVariantMap& map = perFolderScope ? m_perFolderPrefs : m_pinnedFolderPrefs;
+    return !key.isEmpty() && map.contains(key);
+}
+
+QVariantMap AppController::folderPref(const QString& path, bool perFolderScope) const {
+    const QString key = normalizePrefPath(path);
+    if (key.isEmpty())
+        return {};
+    const QVariantMap& map = perFolderScope ? m_perFolderPrefs : m_pinnedFolderPrefs;
+    return map.value(key).toMap();
+}
+
+void AppController::setFolderPref(const QString& path, const QVariantMap& pref, bool perFolderScope) {
+    const QString key = normalizePrefPath(path);
+    if (key.isEmpty())
+        return;
+    QVariantMap& map = perFolderScope ? m_perFolderPrefs : m_pinnedFolderPrefs;
+    map.insert(key, pref);
+    saveSettings();
+    emit folderPrefsChanged();
+}
+
+void AppController::removeFolderPref(const QString& path, bool perFolderScope) {
+    const QString key = normalizePrefPath(path);
+    QVariantMap& map = perFolderScope ? m_perFolderPrefs : m_pinnedFolderPrefs;
+    if (key.isEmpty() || !map.contains(key))
+        return;
+    map.remove(key);
+    saveSettings();
+    emit folderPrefsChanged();
+}
+
+QVariantList AppController::listColumnsConfig() const {
+    const auto* tr = I18n::instance();
+    QVariantList out;
+    out.reserve(m_listColumns.size());
+    for (const ListColumnConfig& c : m_listColumns) {
+        QString labelKey = QStringLiteral("col_size");
+        QString icon = QStringLiteral("straighten");
+        if (c.id == QLatin1String("modified")) {
+            labelKey = QStringLiteral("col_modified");
+            icon = QStringLiteral("schedule");
+        } else if (c.id == QLatin1String("type")) {
+            labelKey = QStringLiteral("col_type");
+            icon = QStringLiteral("category");
+        }
+        out.append(QVariantMap{
+            { QStringLiteral("id"), c.id },
+            { QStringLiteral("label"), tr->tr(labelKey) },
+            { QStringLiteral("icon"), icon },
+            { QStringLiteral("enabled"), c.enabled },
+        });
+    }
+    return out;
+}
+
+void AppController::moveListColumn(int from, int to) {
+    if (from < 0 || from >= m_listColumns.size() || to < 0 || to >= m_listColumns.size() || from == to)
+        return;
+    m_listColumns.move(from, to);
+    saveSettings();
+    emit listColumnsConfigChanged();
+}
+
+void AppController::setListColumnEnabled(int index, bool enabled) {
+    if (index < 0 || index >= m_listColumns.size())
+        return;
+    if (m_listColumns[index].enabled == enabled)
+        return;
+    m_listColumns[index].enabled = enabled;
+    if (m_listColumns[index].id == QLatin1String("type"))
+        m_showFileTypeColumn = enabled;
+    saveSettings();
+    emit listColumnsConfigChanged();
+    emit settingsChanged();
+}
+
+void AppController::setTreeViewEnabled(bool v) {
+    if (m_treeViewEnabled == v)
+        return;
+    m_treeViewEnabled = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setSingleClickOpen(bool v) {
+    if (m_singleClickOpen == v)
+        return;
+    m_singleClickOpen = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setGridScale(int v) {
+    const int snapped = std::clamp(((v + 5) / 10) * 10, 70, 160);
+    if (m_gridScale == snapped)
+        return;
+    m_gridScale = snapped;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setListScale(int v) {
+    const int snapped = std::clamp(((v + 5) / 10) * 10, 70, 160);
+    if (m_listScale == snapped)
+        return;
+    m_listScale = snapped;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setShowMediaBadges(bool v) {
+    if (m_showMediaBadges == v)
+        return;
+    m_showMediaBadges = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setShowThumbnails(bool v) {
+    if (m_showThumbnails == v)
+        return;
+    m_showThumbnails = v;
+    if (!v)
+        ThumbnailProvider::trimCaches();
     saveSettings();
     emit settingsChanged();
 }
@@ -2140,31 +2833,9 @@ QString AppController::desktopFileContent() {
 
 void AppController::refreshDefaultFileManagerStatus() {
     const QString desktopId = QStringLiteral("dev.nest.FileManager.desktop");
-    QString dirDefault;
-    QString zipDefault;
-    QFile f(mimeAppsListPath());
-    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        bool inDefaults = false;
-        while (!f.atEnd()) {
-            const QString line = QString::fromUtf8(f.readLine()).trimmed();
-            if (line.startsWith(QLatin1Char('['))) {
-                inDefaults = (line == QLatin1String("[Default Applications]"));
-                continue;
-            }
-            if (!inDefaults || line.isEmpty() || line.startsWith(QLatin1Char('#')))
-                continue;
-            const int eq = line.indexOf(QLatin1Char('='));
-            if (eq <= 0)
-                continue;
-            const QString key = line.left(eq).trimmed();
-            const QStringList vals = line.mid(eq + 1).split(QLatin1Char(';'), Qt::SkipEmptyParts);
-            const QString firstVal = vals.isEmpty() ? QString() : vals.first().trimmed();
-            if (key == QLatin1String("inode/directory"))
-                dirDefault = firstVal;
-            else if (key == QLatin1String("application/zip"))
-                zipDefault = firstVal;
-        }
-    }
+    const QStringList mimePaths = effectiveMimeAppsPathsInPriorityOrder(m_mimeAppsListOverride);
+    QString dirDefault = lookupEffectiveMimeDefault(mimePaths, QStringLiteral("inode/directory"));
+    QString zipDefault = lookupEffectiveMimeDefault(mimePaths, QStringLiteral("application/zip"));
 
     if (dirDefault.isEmpty() && m_mimeAppsListOverride.isEmpty() && !isPickerMode() &&
         m_startupMediaPath.isEmpty() && m_startupTextPath.isEmpty() && !m_startupAudioStandalone) {
@@ -2178,6 +2849,7 @@ void AppController::refreshDefaultFileManagerStatus() {
     }
 
     bool desktopExecOk = true;
+    bool dbusShadowedOk = true;
     if (m_mimeAppsListOverride.isEmpty()) {
         const QString appsDir = QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation);
         const QString localDesktop = appsDir + QLatin1Char('/') + desktopId;
@@ -2202,9 +2874,10 @@ void AppController::refreshDefaultFileManagerStatus() {
                 }
             }
         }
+        dbusShadowedOk = areCompetingFileManager1ServicesShadowed();
     }
 
-    const bool next = (dirDefault == desktopId) && (zipDefault == desktopId) && desktopExecOk;
+    const bool next = (dirDefault == desktopId) && (zipDefault == desktopId) && desktopExecOk && dbusShadowedOk;
     if (m_isDefaultFileManager != next) {
         m_isDefaultFileManager = next;
         emit defaultFileManagerChanged();
@@ -2213,31 +2886,9 @@ void AppController::refreshDefaultFileManagerStatus() {
 
 void AppController::refreshDefaultMediaViewerStatus() {
     const QString desktopId = QStringLiteral("dev.nest.FileManager.desktop");
-    QString imgDefault;
-    QString vidDefault;
-    QFile f(mimeAppsListPath());
-    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        bool inDefaults = false;
-        while (!f.atEnd()) {
-            const QString line = QString::fromUtf8(f.readLine()).trimmed();
-            if (line.startsWith(QLatin1Char('['))) {
-                inDefaults = (line == QLatin1String("[Default Applications]"));
-                continue;
-            }
-            if (!inDefaults || line.isEmpty() || line.startsWith(QLatin1Char('#')))
-                continue;
-            const int eq = line.indexOf(QLatin1Char('='));
-            if (eq <= 0)
-                continue;
-            const QString key = line.left(eq).trimmed();
-            const QStringList vals = line.mid(eq + 1).split(QLatin1Char(';'), Qt::SkipEmptyParts);
-            const QString firstVal = vals.isEmpty() ? QString() : vals.first().trimmed();
-            if (key == QLatin1String("image/png"))
-                imgDefault = firstVal;
-            else if (key == QLatin1String("video/mp4"))
-                vidDefault = firstVal;
-        }
-    }
+    const QStringList mimePaths = effectiveMimeAppsPathsInPriorityOrder(m_mimeAppsListOverride);
+    QString imgDefault = lookupEffectiveMimeDefault(mimePaths, QStringLiteral("image/png"));
+    QString vidDefault = lookupEffectiveMimeDefault(mimePaths, QStringLiteral("video/mp4"));
 
     if ((imgDefault.isEmpty() || vidDefault.isEmpty()) && m_mimeAppsListOverride.isEmpty() && !isPickerMode() &&
         m_startupMediaPath.isEmpty() && m_startupTextPath.isEmpty() && !m_startupAudioStandalone) {
@@ -2301,68 +2952,77 @@ bool AppController::openUrlExternal(const QString& url) const {
 }
 
 bool AppController::applyMimeDefaultsToList(const QStringList& mimes, const QString& desktopId) {
-    const QString targetPath = mimeAppsListPath();
-    QDir().mkpath(QFileInfo(targetPath).absolutePath());
-
-    QStringList lines;
-    {
-        QFile existing(targetPath);
-        if (existing.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            while (!existing.atEnd())
-                lines.append(QString::fromUtf8(existing.readLine()).remove(QLatin1Char('\r')).remove(QLatin1Char('\n')));
-        }
-    }
-
     QSet<QString> managedSet;
     for (const QString& m : mimes)
         managedSet.insert(m);
 
-    QStringList outLines;
-    bool foundDefaultSection = false;
-    bool inDefaultSection = false;
-    bool insertedManaged = false;
+    auto writeDefaultsToFile = [&](const QString& targetPath) -> bool {
+        QDir().mkpath(QFileInfo(targetPath).absolutePath());
+        QStringList lines;
+        {
+            QFile existing(targetPath);
+            if (existing.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                while (!existing.atEnd())
+                    lines.append(QString::fromUtf8(existing.readLine()).remove(QLatin1Char('\r')).remove(QLatin1Char('\n')));
+            }
+        }
 
-    auto appendManaged = [&]() {
-        if (insertedManaged)
-            return;
-        insertedManaged = true;
-        for (const QString& m : mimes)
-            outLines.append(m + QLatin1Char('=') + desktopId);
+        QStringList outLines;
+        bool foundDefaultSection = false;
+        bool inDefaultSection = false;
+        bool insertedManaged = false;
+
+        auto appendManaged = [&]() {
+            if (insertedManaged)
+                return;
+            insertedManaged = true;
+            for (const QString& m : mimes)
+                outLines.append(m + QLatin1Char('=') + desktopId);
+        };
+
+        for (const QString& line : std::as_const(lines)) {
+            const QString trimmed = line.trimmed();
+            if (trimmed.startsWith(QLatin1Char('['))) {
+                if (inDefaultSection)
+                    appendManaged();
+                inDefaultSection = (trimmed == QLatin1String("[Default Applications]"));
+                if (inDefaultSection)
+                    foundDefaultSection = true;
+                outLines.append(line);
+                continue;
+            }
+            if (inDefaultSection) {
+                const int eq = trimmed.indexOf(QLatin1Char('='));
+                if (eq > 0 && managedSet.contains(trimmed.left(eq).trimmed()))
+                    continue;
+            }
+            outLines.append(line);
+        }
+        if (inDefaultSection)
+            appendManaged();
+
+        if (!foundDefaultSection) {
+            if (!outLines.isEmpty() && !outLines.last().trimmed().isEmpty())
+                outLines.append(QString());
+            outLines.append(QStringLiteral("[Default Applications]"));
+            appendManaged();
+        }
+
+        QSaveFile save(targetPath);
+        if (!save.open(QIODevice::WriteOnly | QIODevice::Text))
+            return false;
+        save.write((outLines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8());
+        return save.commit();
     };
 
-    for (const QString& line : std::as_const(lines)) {
-        const QString trimmed = line.trimmed();
-        if (trimmed.startsWith(QLatin1Char('['))) {
-            if (inDefaultSection)
-                appendManaged();
-            inDefaultSection = (trimmed == QLatin1String("[Default Applications]"));
-            if (inDefaultSection)
-                foundDefaultSection = true;
-            outLines.append(line);
-            continue;
-        }
-        if (inDefaultSection) {
-            const int eq = trimmed.indexOf(QLatin1Char('='));
-            if (eq > 0 && managedSet.contains(trimmed.left(eq).trimmed()))
-                continue;
-        }
-        outLines.append(line);
+    const QStringList targets = allUserMimeAppsTargets(m_mimeAppsListOverride);
+    bool primaryOk = false;
+    for (int i = 0; i < targets.size(); ++i) {
+        const bool ok = writeDefaultsToFile(targets.at(i));
+        if (i == 0)
+            primaryOk = ok;
     }
-    if (inDefaultSection)
-        appendManaged();
-
-    if (!foundDefaultSection) {
-        if (!outLines.isEmpty() && !outLines.last().trimmed().isEmpty())
-            outLines.append(QString());
-        outLines.append(QStringLiteral("[Default Applications]"));
-        appendManaged();
-    }
-
-    QSaveFile save(targetPath);
-    if (!save.open(QIODevice::WriteOnly | QIODevice::Text))
-        return false;
-    save.write((outLines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8());
-    if (!save.commit())
+    if (!primaryOk)
         return false;
 
     if (m_mimeAppsListOverride.isEmpty()) {
@@ -2372,11 +3032,15 @@ bool AppController::applyMimeDefaultsToList(const QStringList& mimes, const QStr
             args.append(mimes);
             QProcess::execute(xdgMime, args);
         }
+        const QString gio = QStandardPaths::findExecutable(QStringLiteral("gio"));
+        if (!gio.isEmpty() && mimes.contains(QStringLiteral("inode/directory")))
+            QProcess::execute(gio, { QStringLiteral("mime"), QStringLiteral("inode/directory"), desktopId });
         const QString appsDir = QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation);
         const QString updateDb = QStandardPaths::findExecutable(QStringLiteral("update-desktop-database"));
         if (!updateDb.isEmpty() && !appsDir.isEmpty())
             QProcess::startDetached(updateDb, { appsDir });
     }
+    updateMimeWatchers();
     return true;
 }
 
@@ -2401,14 +3065,16 @@ bool AppController::setAsDefaultFileManager() {
             const QString dbusServicesDir = dataHome + QStringLiteral("/dbus-1/services");
             QDir().mkpath(dbusServicesDir);
 
-            {
-                QSaveFile fm1(dbusServicesDir + QStringLiteral("/org.freedesktop.FileManager1.service"));
+            // Shadow all competing org.freedesktop.FileManager1 service files (e.g. Dolphin, Thunar, Nautilus)
+            // without SystemdService= so dbus-broker routes FileManager1 calls to nest.
+            const QString fm1Body = QStringLiteral(
+                "[D-BUS Service]\n"
+                "Name=org.freedesktop.FileManager1\n"
+                "Exec=%1 --filemanager1\n").arg(binPath);
+            for (const QString& svcFile : competingFileManager1ServiceNames()) {
+                QSaveFile fm1(dbusServicesDir + QLatin1Char('/') + svcFile);
                 if (fm1.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                    const QString body = QStringLiteral(
-                        "[D-BUS Service]\n"
-                        "Name=org.freedesktop.FileManager1\n"
-                        "Exec=%1 --filemanager1\n").arg(binPath);
-                    fm1.write(body.toUtf8());
+                    fm1.write(fm1Body.toUtf8());
                     fm1.commit();
                 }
             }
@@ -2724,16 +3390,19 @@ void AppController::setIconThemeScope(const QString& scope) {
 
 void AppController::refreshIconThemeStatus() {
     if (m_iconThemeScope == QLatin1String("system")) {
-        IconProvider::setForceNestTheme(true);
         const QString sys = IconProvider::detectSystemIconTheme();
-        if (sys.compare(QStringLiteral("Nest"), Qt::CaseInsensitive) != 0) {
-            const qint64 now = QDateTime::currentMSecsSinceEpoch();
-            if (now - m_lastIconReapplyMs > 2500) {
-                m_lastIconReapplyMs = now;
-                applyNestIconThemeScope(QStringLiteral("system"));
-                return;
-            }
+        const bool sysIsNest = (sys.compare(QStringLiteral("Nest"), Qt::CaseInsensitive) == 0);
+        if (!sysIsNest) {
+            m_iconThemeScope = QStringLiteral("none");
+            IconProvider::setForceNestTheme(false);
+            m_isNestIconThemeActive = false;
+            saveSettings();
+            IconProvider::reloadAll();
+            ++m_iconThemeRevision;
+            emit iconThemeChanged();
+            return;
         }
+        IconProvider::setForceNestTheme(true);
         if (!m_isNestIconThemeActive) {
             m_isNestIconThemeActive = true;
             IconProvider::reloadAll();
@@ -3125,38 +3794,97 @@ QVariantMap AppController::writeTextFile(const QString& path, const QString& con
     const auto* i18n = I18n::instance();
     const QByteArray utf8 = content.toUtf8();
 
+    auto writeViaPkexec = [&]() -> QVariantMap {
+        const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+        if (pkexec.isEmpty()) {
+            return {
+                { QStringLiteral("ok"), false },
+                { QStringLiteral("cancelled"), false },
+                { QStringLiteral("error"), i18n->tr(QStringLiteral("text_save_error")) },
+            };
+        }
+        QProcess proc;
+        proc.start(pkexec, {
+            QStringLiteral("/bin/sh"),
+            QStringLiteral("-c"),
+            QStringLiteral("cat > \"$1\""),
+            QStringLiteral("nest-pkexec-write"),
+            path
+        });
+        if (!proc.waitForStarted(5000)) {
+            return {
+                { QStringLiteral("ok"), false },
+                { QStringLiteral("cancelled"), false },
+                { QStringLiteral("error"), proc.errorString().isEmpty() ? i18n->tr(QStringLiteral("text_save_error")) : proc.errorString() },
+            };
+        }
+        proc.write(utf8);
+        proc.closeWriteChannel();
+        if (!proc.waitForFinished(120000)) {
+            proc.kill();
+            return {
+                { QStringLiteral("ok"), false },
+                { QStringLiteral("cancelled"), false },
+                { QStringLiteral("error"), i18n->tr(QStringLiteral("text_save_error")) },
+            };
+        }
+        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0)
+            return { { QStringLiteral("ok"), true }, { QStringLiteral("cancelled"), false }, { QStringLiteral("error"), QString() } };
+
+        const QString errOut = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        const bool cancelled = (proc.exitCode() == 126 || proc.exitCode() == 127 || isUserCancelledAuthMessage(errOut));
+        return {
+            { QStringLiteral("ok"), false },
+            { QStringLiteral("cancelled"), cancelled },
+            { QStringLiteral("error"), cancelled ? QString() : (errOut.isEmpty() ? i18n->tr(QStringLiteral("text_save_error")) : errOut) },
+        };
+    };
+
+    if (fi.exists() && !fi.isWritable())
+        return writeViaPkexec();
+
     if (fi.isSymLink()) {
         QFile f(path);
         if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (f.error() == QFileDevice::PermissionsError)
+                return writeViaPkexec();
             return {
                 { QStringLiteral("ok"), false },
+                { QStringLiteral("cancelled"), false },
                 { QStringLiteral("error"), f.errorString().isEmpty() ? i18n->tr(QStringLiteral("text_save_error")) : f.errorString() },
             };
         }
         if (f.write(utf8) != utf8.size()) {
             return {
                 { QStringLiteral("ok"), false },
+                { QStringLiteral("cancelled"), false },
                 { QStringLiteral("error"), f.errorString() },
             };
         }
         f.close();
-        return { { QStringLiteral("ok"), true }, { QStringLiteral("error"), QString() } };
+        return { { QStringLiteral("ok"), true }, { QStringLiteral("cancelled"), false }, { QStringLiteral("error"), QString() } };
     }
 
     QSaveFile save(path);
     if (!save.open(QIODevice::WriteOnly)) {
+        if (save.error() == QFileDevice::PermissionsError || !QFileInfo(fi.absolutePath()).isWritable())
+            return writeViaPkexec();
         return {
             { QStringLiteral("ok"), false },
+            { QStringLiteral("cancelled"), false },
             { QStringLiteral("error"), save.errorString().isEmpty() ? i18n->tr(QStringLiteral("text_save_error")) : save.errorString() },
         };
     }
     if (save.write(utf8) != utf8.size() || !save.commit()) {
+        if (save.error() == QFileDevice::PermissionsError)
+            return writeViaPkexec();
         return {
             { QStringLiteral("ok"), false },
+            { QStringLiteral("cancelled"), false },
             { QStringLiteral("error"), save.errorString().isEmpty() ? i18n->tr(QStringLiteral("text_save_error")) : save.errorString() },
         };
     }
-    return { { QStringLiteral("ok"), true }, { QStringLiteral("error"), QString() } };
+    return { { QStringLiteral("ok"), true }, { QStringLiteral("cancelled"), false }, { QStringLiteral("error"), QString() } };
 }
 
 QString AppController::parentDir(const QString& path) const {
@@ -3703,6 +4431,35 @@ void AppController::pasteFromClipboard(const QString& destDir, FileOpsManager* o
     }
 }
 
+void AppController::pasteAsSymlinksFromClipboard(const QString& destDir, FileOpsManager* ops) {
+    if (!ops || destDir.isEmpty() || destDir == QLatin1String("trash:///")
+        || destDir == QLatin1String("recent:///") || ArchiveHelper::isArchiveUri(destDir)) {
+        return;
+    }
+
+    const QClipboard* cb = QGuiApplication::clipboard();
+    const QMimeData* mime = cb ? cb->mimeData() : nullptr;
+
+    QStringList localSources;
+    QStringList archiveSources;
+    bool isCut = false;
+    if (mime)
+        parseClipboardData(mime, &isCut, &localSources, &archiveSources);
+    if (localSources.isEmpty() && archiveSources.isEmpty())
+        readWaylandClipboardFallback(&isCut, &localSources, nullptr);
+
+    if (localSources.isEmpty())
+        return;
+
+    m_lastDismissedClipSig = clipboardSignature(isCut && archiveSources.isEmpty(), localSources, archiveSources);
+    if (m_clipboardBannerVisible) {
+        m_clipboardBannerVisible = false;
+        emit clipboardChanged();
+    }
+
+    ops->createSymlinks(localSources, destDir);
+}
+
 void AppController::copyTextToClipboard(const QString& text, const QString& toastOverride) {
     if (auto* cb = QGuiApplication::clipboard()) {
         cb->setText(text);
@@ -4020,6 +4777,122 @@ void AppController::startExternalDrag(QObject* source, const QStringList& paths)
     drag->exec(Qt::MoveAction | Qt::CopyAction, archivePaths.isEmpty() ? Qt::MoveAction : Qt::CopyAction);
 }
 
+QString AppController::startTabDrag(QObject* source, const QString& sourceInstanceId, int tabIndex,
+    const QVariantMap& tabPayload, qreal tabWidth, qreal grabX, qreal grabY) {
+    QObject* owner = source ? source : static_cast<QObject*>(QGuiApplication::focusWindow());
+    if (!owner)
+        return QStringLiteral("cancelled");
+
+    QVariantMap payload = tabPayload;
+    payload.insert(QStringLiteral("sourceInstanceId"), sourceInstanceId);
+    payload.insert(QStringLiteral("tabIndex"), tabIndex);
+    payload.insert(QStringLiteral("tabWidth"), tabWidth);
+
+    const auto* tok = nest::theme::Tokens::instance();
+    const auto* pal = nest::theme::Colours::instance()->palette();
+    const qreal scale = tok->uiScale();
+    const qreal dpr = QGuiApplication::focusWindow() ? QGuiApplication::focusWindow()->devicePixelRatio() : qApp->devicePixelRatio();
+
+    const int pillW = std::max(qRound(92 * scale), qRound(tabWidth));
+    const int pillH = qRound(32 * scale);
+    const qreal rad = pillH * 0.5;
+
+    QColor bgCol = pal ? pal->m3primaryContainer() : QColor(80, 60, 45);
+    QColor borderCol = pal ? pal->m3primary() : QColor(200, 170, 140);
+    borderCol.setAlphaF(0.45);
+    const QColor fgCol = pal ? pal->m3onPrimaryContainer() : QColor(255, 235, 220);
+
+    QPixmap pm(qRound(pillW * dpr), qRound(pillH * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.setBrush(bgCol);
+    p.setPen(QPen(borderCol, 1.0));
+    p.drawRoundedRect(QRectF(0.5, 0.5, pillW - 1.0, pillH - 1.0), rad, rad);
+
+    const int padLeft = qRound(10 * scale);
+    const int padRight = qRound(10 * scale);
+    const int iconPx = qRound(16 * scale);
+    const int gap = qRound(4 * scale);
+
+    const QString iconName = tabPayload.value(QStringLiteral("icon"), QStringLiteral("folder")).toString();
+    const QString title = tabPayload.value(QStringLiteral("title")).toString();
+
+    QFont iconFont(QStringLiteral("Nest Material Symbols Filled"));
+    iconFont.setPixelSize(iconPx);
+    p.setFont(iconFont);
+    p.setPen(fgCol);
+    p.drawText(QRectF(padLeft, 0.0, iconPx, pillH), Qt::AlignCenter, iconName);
+
+    const QFont labelFont = tok->font()->label()->large();
+    const QFontMetricsF fm(labelFont);
+    const qreal textX = padLeft + iconPx + gap;
+    const qreal maxTextW = std::max<qreal>(24.0, pillW - textX - padRight);
+    const QString elided = fm.elidedText(title, Qt::ElideRight, maxTextW);
+    p.setFont(labelFont);
+    p.setPen(fgCol);
+    p.drawText(QRectF(textX, 0.0, maxTextW, pillH), Qt::AlignVCenter | Qt::AlignLeft, elided);
+    p.end();
+
+    auto* drag = new QDrag(owner);
+    auto* mime = new QMimeData();
+    mime->setData(QStringLiteral("application/x-nest-tab"), QJsonDocument::fromVariant(payload).toJson(QJsonDocument::Compact));
+    drag->setMimeData(mime);
+    drag->setPixmap(pm);
+    drag->setHotSpot(QPoint(std::clamp(qRound(grabX), 0, pillW), std::clamp(qRound(grabY), 0, pillH)));
+
+    m_tabDragTargetInstanceId.clear();
+    m_activeTabDrag = payload;
+    m_activeTabDrag.insert(QStringLiteral("active"), true);
+    emit activeTabDragChanged();
+
+    struct EscapeFilter final : QObject {
+        bool escPressed = false;
+        bool eventFilter(QObject* watched, QEvent* event) override {
+            if (event->type() == QEvent::KeyPress) {
+                if (static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape)
+                    escPressed = true;
+            }
+            return QObject::eventFilter(watched, event);
+        }
+    } escFilter;
+    if (qApp)
+        qApp->installEventFilter(&escFilter);
+
+    const Qt::DropAction action = drag->exec(Qt::MoveAction);
+
+    if (qApp)
+        qApp->removeEventFilter(&escFilter);
+
+    const QString targetId = m_tabDragTargetInstanceId;
+    m_tabDragTargetInstanceId.clear();
+    m_activeTabDrag.clear();
+    emit activeTabDragChanged();
+
+    if (escFilter.escPressed)
+        return QStringLiteral("cancelled");
+    if (action == Qt::MoveAction)
+        return (targetId == sourceInstanceId) ? QStringLiteral("moved_self") : QStringLiteral("moved_external");
+    return QStringLiteral("detached");
+}
+
+void AppController::markTabDropAccepted(const QString& targetInstanceId) {
+    m_tabDragTargetInstanceId = targetInstanceId;
+}
+
+QVariantMap AppController::parseTabDropData(const QString& rawJson) const {
+    if (rawJson.isEmpty())
+        return {};
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(rawJson.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject())
+        return {};
+    return doc.object().toVariantMap();
+}
+
 QString AppController::homePath() const {
     return QDir::homePath();
 }
@@ -4254,7 +5127,7 @@ void AppController::mountDiskImage(const QString& path) {
         bool ok = findMountedOrAttachExistingLoop(&mountPoint);
         if (!ok) {
             ok = setupAndMount(false, &mountPoint, &errMsg);
-            if (!ok) {
+            if (!ok && !isUserCancelledAuthMessage(errMsg)) {
                 QString retryErr;
                 ok = setupAndMount(true, &mountPoint, &retryErr);
                 if (!ok && !retryErr.isEmpty())
@@ -4263,6 +5136,8 @@ void AppController::mountDiskImage(const QString& path) {
         }
 
         if (!ok) {
+            if (isUserCancelledAuthMessage(errMsg))
+                return;
             qWarning() << "AppController::mountDiskImage failed for" << imgPath << ":" << errMsg;
             if (self) {
                 QMetaObject::invokeMethod(self, [self, errMsg]() {

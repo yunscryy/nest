@@ -5,9 +5,14 @@
 #include <qelapsedtimer.h>
 #include <qfile.h>
 #include <qfileinfo.h>
+#include <qprocess.h>
 #include <qregularexpression.h>
+#include <qset.h>
+#include <qstandardpaths.h>
 #include <qtimer.h>
+#include <quuid.h>
 
+#include <unistd.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -21,6 +26,34 @@ namespace nest::core {
 
 namespace {
 
+void splitNameAndExt(const QString& rawName, bool isDir, QString& outStem, QString& outExt) {
+    if (isDir || (rawName.startsWith(QLatin1Char('.')) && rawName.indexOf(QLatin1Char('.'), 1) < 0)) {
+        outStem = rawName;
+        outExt.clear();
+        return;
+    }
+    static const QStringList kCompoundExts = {
+        QStringLiteral("tar.gz"), QStringLiteral("tar.zst"), QStringLiteral("tar.xz"),
+        QStringLiteral("tar.bz2"), QStringLiteral("tar.lz"), QStringLiteral("tar.lzma"),
+    };
+    for (const QString& ce : kCompoundExts) {
+        const QString dotCe = QLatin1Char('.') + ce;
+        if (rawName.endsWith(dotCe, Qt::CaseInsensitive) && rawName.size() > dotCe.size()) {
+            outStem = rawName.left(rawName.size() - dotCe.size());
+            outExt = ce;
+            return;
+        }
+    }
+    const qsizetype dot = rawName.lastIndexOf(QLatin1Char('.'));
+    if (dot > 0 && dot + 1 < rawName.size()) {
+        outStem = rawName.left(dot);
+        outExt = rawName.mid(dot + 1);
+    } else {
+        outStem = rawName;
+        outExt.clear();
+    }
+}
+
 QString uniqueKeepBothPath(const QString& targetPath) {
     const QFileInfo fi(targetPath);
     const QString dir = fi.absolutePath();
@@ -29,28 +62,7 @@ QString uniqueKeepBothPath(const QString& targetPath) {
 
     QString stem;
     QString ext;
-    if (isDir) {
-        stem = rawName;
-    } else if (rawName.startsWith(QLatin1Char('.')) && rawName.indexOf(QLatin1Char('.'), 1) < 0) {
-        stem = rawName;
-    } else {
-        static const QStringList kCompoundExts = {
-            QStringLiteral("tar.gz"), QStringLiteral("tar.zst"), QStringLiteral("tar.xz"),
-            QStringLiteral("tar.bz2"), QStringLiteral("tar.lz"), QStringLiteral("tar.lzma"),
-        };
-        for (const QString& ce : kCompoundExts) {
-            const QString dotCe = QLatin1Char('.') + ce;
-            if (rawName.endsWith(dotCe, Qt::CaseInsensitive) && rawName.size() > dotCe.size()) {
-                stem = rawName.left(rawName.size() - dotCe.size());
-                ext = ce;
-                break;
-            }
-        }
-        if (ext.isEmpty()) {
-            stem = fi.completeBaseName();
-            ext = fi.suffix();
-        }
-    }
+    splitNameAndExt(rawName, isDir, stem, ext);
 
     int startIdx = 1;
     static const QRegularExpression re(QStringLiteral(R"( \((\d+)\)$)"));
@@ -104,6 +116,204 @@ void collectWorkTree(const QString& src, const QString& dst, QList<QPair<QString
     }
     files.append({ src, dst });
     totalBytes += std::max<qint64>(0, fi.size());
+}
+
+bool isUserCancelledPkexec(int exitCode, const QString& stderrText) {
+    if (exitCode == 126 || exitCode == 127)
+        return true;
+    const QString low = stderrText.toLower();
+    return low.contains(QLatin1String("notauthorizeddismissed")) ||
+           low.contains(QLatin1String("dismissed")) ||
+           low.contains(QLatin1String("cancelled")) ||
+           low.contains(QLatin1String("canceled"));
+}
+
+bool runPkexecCommand(const QStringList& cmdAndArgs, bool* outCancelled = nullptr, QString* outError = nullptr) {
+    if (outCancelled)
+        *outCancelled = false;
+    const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+    if (pkexec.isEmpty()) {
+        if (outError)
+            *outError = QStringLiteral("pkexec is not available");
+        return false;
+    }
+    QProcess proc;
+    proc.start(pkexec, cmdAndArgs);
+    if (!proc.waitForStarted(5000)) {
+        if (outError)
+            *outError = proc.errorString();
+        return false;
+    }
+    if (!proc.waitForFinished(180000)) {
+        proc.kill();
+        if (outError)
+            *outError = QStringLiteral("pkexec timed out");
+        return false;
+    }
+    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0)
+        return true;
+
+    const QString errText = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    const bool cancelled = isUserCancelledPkexec(proc.exitCode(), errText);
+    if (outCancelled)
+        *outCancelled = cancelled;
+    if (outError && !cancelled && !errText.isEmpty())
+        *outError = errText;
+    return false;
+}
+
+QString uniqueSymlinkPath(const QString& destDir, const QString& targetBaseName, bool isDir, bool sameDir) {
+    const QString cleanDir = QDir::cleanPath(destDir);
+    if (!sameDir) {
+        const QString direct = cleanDir + QLatin1Char('/') + targetBaseName;
+        if (!QFileInfo::exists(direct) && !QFileInfo(direct).isSymLink())
+            return direct;
+    }
+    QString stem;
+    QString ext;
+    splitNameAndExt(targetBaseName, isDir, stem, ext);
+
+    // Strip trailing " (link)" or " (link N)" if chaining
+    static const QRegularExpression linkRe(QStringLiteral(R"( \(link(?: (\d+))?\)$)"));
+    const QRegularExpressionMatch lm = linkRe.match(stem);
+    if (lm.hasMatch())
+        stem.chop(lm.capturedLength());
+
+    auto buildCand = [&](const QString& tag) {
+        const QString name = ext.isEmpty() ? (stem + tag) : (stem + tag + QLatin1Char('.') + ext);
+        return cleanDir + QLatin1Char('/') + name;
+    };
+
+    const QString firstLink = buildCand(QStringLiteral(" (link)"));
+    if (!QFileInfo::exists(firstLink) && !QFileInfo(firstLink).isSymLink())
+        return firstLink;
+    for (int i = 2; i < 10000; ++i) {
+        const QString cand = buildCand(QStringLiteral(" (link %1)").arg(i));
+        if (!QFileInfo::exists(cand) && !QFileInfo(cand).isSymLink())
+            return cand;
+    }
+    return firstLink;
+}
+
+bool executeTwoPhaseRenames(const QList<QPair<QString, QString>>& rawPairs, QString* outError = nullptr,
+    bool* outCancelled = nullptr) {
+    if (outCancelled)
+        *outCancelled = false;
+    const auto* tr = I18n::instance();
+    if (rawPairs.isEmpty())
+        return true;
+
+    struct PlannedRename {
+        QString src;
+        QString dst;
+        QString tmp;
+        QString dir;
+    };
+    QList<PlannedRename> plan;
+    QSet<QString> srcSet;
+    QSet<QString> dstSet;
+
+    for (const auto& pair : rawPairs) {
+        const QString src = QDir::cleanPath(pair.first);
+        const QString dst = QDir::cleanPath(pair.second);
+        const QFileInfo fi(src);
+        if (!fi.exists() && !fi.isSymLink()) {
+            if (outError)
+                *outError = fi.fileName();
+            return false;
+        }
+        if (src == dst)
+            continue;
+        if (dstSet.contains(dst)) {
+            if (outError)
+                *outError = tr->arg1(QStringLiteral("err_exists_body"), QFileInfo(dst).fileName());
+            return false;
+        }
+        dstSet.insert(dst);
+        srcSet.insert(src);
+        plan.append({ src, dst, QString(), QDir::cleanPath(fi.absolutePath()) });
+    }
+    if (plan.isEmpty())
+        return true;
+
+    for (const PlannedRename& p : std::as_const(plan)) {
+        const QFileInfo dstFi(p.dst);
+        if ((dstFi.exists() || dstFi.isSymLink()) && !srcSet.contains(p.dst)) {
+            if (outError)
+                *outError = tr->arg1(QStringLiteral("err_exists_body"), dstFi.fileName());
+            return false;
+        }
+    }
+
+    const QString token = QUuid::createUuid().toString(QUuid::Id128).left(12);
+    bool needsPkexec = false;
+    for (int i = 0; i < plan.size(); ++i) {
+        plan[i].tmp = QDir::cleanPath(plan[i].dir + QStringLiteral("/.__nest_batch_%1_%2").arg(token).arg(i));
+        if (!QFileInfo(plan[i].dir).isWritable())
+            needsPkexec = true;
+    }
+
+    auto doNormalRename = [](const QString& from, const QString& to) {
+        const QByteArray a = QFile::encodeName(from);
+        const QByteArray b = QFile::encodeName(to);
+        return std::rename(a.constData(), b.constData()) == 0;
+    };
+
+    if (!needsPkexec) {
+        int phased = 0;
+        bool permError = false;
+        for (int i = 0; i < plan.size(); ++i) {
+            if (doNormalRename(plan[i].src, plan[i].tmp)) {
+                ++phased;
+            } else {
+                if (errno == EACCES || errno == EPERM)
+                    permError = true;
+                break;
+            }
+        }
+        if (phased == plan.size()) {
+            int finalized = 0;
+            for (int i = 0; i < plan.size(); ++i) {
+                if (doNormalRename(plan[i].tmp, plan[i].dst)) {
+                    ++finalized;
+                } else {
+                    if (errno == EACCES || errno == EPERM)
+                        permError = true;
+                    break;
+                }
+            }
+            if (finalized == plan.size())
+                return true;
+            for (int i = finalized - 1; i >= 0; --i)
+                doNormalRename(plan[i].dst, plan[i].tmp);
+        }
+        for (int i = phased - 1; i >= 0; --i)
+            doNormalRename(plan[i].tmp, plan[i].src);
+
+        if (!permError) {
+            if (outError)
+                *outError = QString::fromLocal8Bit(strerror(errno));
+            return false;
+        }
+        needsPkexec = true;
+    }
+
+    if (needsPkexec) {
+        QStringList mvArgs;
+        for (const PlannedRename& p : std::as_const(plan))
+            mvArgs << p.src << p.tmp;
+        for (const PlannedRename& p : std::as_const(plan))
+            mvArgs << p.tmp << p.dst;
+        QStringList cmd = {
+            QStringLiteral("sh"),
+            QStringLiteral("-c"),
+            QStringLiteral("set -e; while [ \"$#\" -ge 2 ]; do mv -n -- \"$1\" \"$2\"; shift 2; done"),
+            QStringLiteral("nest-batch-rename"),
+        };
+        cmd.append(mvArgs);
+        return runPkexecCommand(cmd, outCancelled, outError);
+    }
+    return false;
 }
 
 } // namespace
@@ -428,12 +638,16 @@ QString FileOpsManager::askConflictAction(const std::shared_ptr<JobState>& job, 
 }
 
 bool FileOpsManager::copyFileStreamed(const std::shared_ptr<JobState>& job, const QString& src, const QString& dst,
-    qint64& bytesDone, qint64 totalBytes, qint64 startMs, QString* errorOut) {
+    qint64& bytesDone, qint64 totalBytes, qint64 startMs, QString* errorOut, int* outErrno) {
+    if (outErrno)
+        *outErrno = 0;
     const QFileInfo srcInfo(src);
     if (srcInfo.isSymLink()) {
         if (QFileInfo::exists(dst) || QFileInfo(dst).isSymLink())
             QFile::remove(dst);
         if (!QFile::link(srcInfo.symLinkTarget(), dst)) {
+            if (outErrno)
+                *outErrno = errno;
             if (errorOut)
                 *errorOut = QStringLiteral("Failed to copy symlink %1").arg(srcInfo.fileName());
             return false;
@@ -443,6 +657,8 @@ bool FileOpsManager::copyFileStreamed(const std::shared_ptr<JobState>& job, cons
 
     QFile in(src);
     if (!in.open(QIODevice::ReadOnly)) {
+        if (outErrno)
+            *outErrno = (in.error() == QFileDevice::PermissionsError) ? EACCES : errno;
         if (errorOut)
             *errorOut = QStringLiteral("Cannot open %1: %2").arg(srcInfo.fileName(), in.errorString());
         return false;
@@ -453,6 +669,8 @@ bool FileOpsManager::copyFileStreamed(const std::shared_ptr<JobState>& job, cons
 
     QFile out(dst);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (outErrno)
+            *outErrno = (out.error() == QFileDevice::PermissionsError) ? EACCES : errno;
         if (errorOut)
             *errorOut = QStringLiteral("Cannot write %1: %2").arg(QFileInfo(dst).fileName(), out.errorString());
         return false;
@@ -515,7 +733,9 @@ bool FileOpsManager::copyFileStreamed(const std::shared_ptr<JobState>& job, cons
 
 bool FileOpsManager::transferItems(const std::shared_ptr<JobState>& job, const QStringList& sources,
     const QString& destDir, bool isMove, QStringList& createdPaths, QString* errorOut,
-    QList<UndoPair>* transferredPairs) {
+    QList<UndoPair>* transferredPairs, bool* outPkexecCancelled) {
+    if (outPkexecCancelled)
+        *outPkexecCancelled = false;
     const QString cleanDest = QDir::cleanPath(destDir);
     if (!QFileInfo(cleanDest).isDir()) {
         if (errorOut)
@@ -605,6 +825,21 @@ bool FileOpsManager::transferItems(const std::shared_ptr<JobState>& job, const Q
                         transferredPairs->append({ item.src, item.dst });
                     continue;
                 }
+                if (errno == EACCES || errno == EPERM) {
+                    bool pkCancelled = false;
+                    if (runPkexecCommand({ QStringLiteral("mv"), QStringLiteral("--"), item.src, item.dst }, &pkCancelled, errorOut)) {
+                        createdPaths.append(item.dst);
+                        if (transferredPairs)
+                            transferredPairs->append({ item.src, item.dst });
+                        continue;
+                    }
+                    if (pkCancelled) {
+                        if (outPkexecCancelled)
+                            *outPkexecCancelled = true;
+                        return false;
+                    }
+                    return false;
+                }
                 if (errno != EXDEV) {
                     if (errorOut)
                         *errorOut = QStringLiteral("Failed to move %1").arg(QFileInfo(item.src).fileName());
@@ -619,6 +854,21 @@ bool FileOpsManager::transferItems(const std::shared_ptr<JobState>& job, const Q
                     if (transferredPairs)
                         transferredPairs->append({ item.src, item.dst });
                     continue;
+                }
+                if (errno == EACCES || errno == EPERM) {
+                    bool pkCancelled = false;
+                    if (runPkexecCommand({ QStringLiteral("mv"), QStringLiteral("-f"), QStringLiteral("--"), item.src, item.dst }, &pkCancelled, errorOut)) {
+                        createdPaths.append(item.dst);
+                        if (transferredPairs)
+                            transferredPairs->append({ item.src, item.dst });
+                        continue;
+                    }
+                    if (pkCancelled) {
+                        if (outPkexecCancelled)
+                            *outPkexecCancelled = true;
+                        return false;
+                    }
+                    return false;
                 }
                 if (errno != EXDEV) {
                     if (errorOut)
@@ -638,10 +888,33 @@ bool FileOpsManager::transferItems(const std::shared_ptr<JobState>& job, const Q
     if (!job->shownInDock && totalBytes >= kLargeTransferThresholdBytes)
         promoteJobToDock(job);
 
+    auto runPrivilegedFallback = [&]() -> bool {
+        for (const TopItem& item : std::as_const(fallbackCopyItems)) {
+            if (job->cancelRequested.load())
+                return false;
+            bool pkCancelled = false;
+            const QStringList args = isMove
+                ? QStringList{ QStringLiteral("mv"), QStringLiteral("--"), item.src, item.dst }
+                : QStringList{ QStringLiteral("cp"), QStringLiteral("-a"), QStringLiteral("--"), item.src, item.dst };
+            if (!runPkexecCommand(args, &pkCancelled, errorOut)) {
+                if (pkCancelled && outPkexecCancelled)
+                    *outPkexecCancelled = true;
+                return false;
+            }
+            createdPaths.append(item.dst);
+            if (transferredPairs)
+                transferredPairs->append({ item.src, item.dst });
+        }
+        updateJob(job->id, I18n::instance()->tr(QStringLiteral("ops_done")), 1.0, QString());
+        return true;
+    };
+
     for (const auto& dirPair : std::as_const(copyDirs)) {
         if (job->cancelRequested.load())
             return false;
         if (!QDir().mkpath(dirPair.second)) {
+            if (!QFileInfo(cleanDest).isWritable() || errno == EACCES || errno == EPERM)
+                return runPrivilegedFallback();
             if (errorOut)
                 *errorOut = QStringLiteral("Failed to create folder %1").arg(dirPair.second);
             return false;
@@ -662,8 +935,14 @@ bool FileOpsManager::transferItems(const std::shared_ptr<JobState>& job, const Q
             updateJob(job->id, fileName, static_cast<qreal>(bytesDone) / static_cast<qreal>(totalBytes), QString());
         }
 
-        if (!copyFileStreamed(job, pair.first, pair.second, bytesDone, totalBytes, startMs, errorOut))
+        int copyErrno = 0;
+        if (!copyFileStreamed(job, pair.first, pair.second, bytesDone, totalBytes, startMs, errorOut, &copyErrno)) {
+            if ((copyErrno == EACCES || copyErrno == EPERM || !QFileInfo(cleanDest).isWritable()) &&
+                !fallbackCopyItems.isEmpty()) {
+                return runPrivilegedFallback();
+            }
             return false;
+        }
     }
 
     for (const TopItem& item : fallbackCopyItems) {
@@ -693,14 +972,17 @@ int FileOpsManager::copyFiles(const QStringList& sources, const QString& destDir
     m_pool.start([this, job, sources, destDir]() {
         QStringList created;
         QString err;
-        const bool ok = transferItems(job, sources, destDir, false, created, &err);
+        bool pkCancelled = false;
+        const bool ok = transferItems(job, sources, destDir, false, created, &err, nullptr, &pkCancelled);
         const bool cancelled = job->cancelRequested.load();
-        finishJob(job->id, cancelled);
+        finishJob(job->id, cancelled || pkCancelled);
 
         QMetaObject::invokeMethod(
             this,
-            [this, job, ok, cancelled, err, destDir, created]() {
+            [this, job, ok, cancelled, pkCancelled, err, destDir, created]() {
                 const auto* tr = I18n::instance();
+                if (pkCancelled)
+                    return;
                 if (cancelled) {
                     emit toastMessage(tr->tr(QStringLiteral("toast_copy_cancel")));
                 } else if (!ok) {
@@ -755,14 +1037,17 @@ int FileOpsManager::moveFiles(const QStringList& sources, const QString& destDir
         QStringList created;
         QList<UndoPair> movedPairs;
         QString err;
-        const bool ok = transferItems(job, sources, destDir, true, created, &err, &movedPairs);
+        bool pkCancelled = false;
+        const bool ok = transferItems(job, sources, destDir, true, created, &err, &movedPairs, &pkCancelled);
         const bool cancelled = job->cancelRequested.load();
-        finishJob(job->id, cancelled);
+        finishJob(job->id, cancelled || pkCancelled);
 
         QMetaObject::invokeMethod(
             this,
-            [this, job, ok, cancelled, err, destDir, created, movedPairs]() {
+            [this, job, ok, cancelled, pkCancelled, err, destDir, created, movedPairs]() {
                 const auto* tr = I18n::instance();
+                if (pkCancelled)
+                    return;
                 if (cancelled) {
                     emit toastMessage(tr->tr(QStringLiteral("toast_move_cancel")));
                 } else if (!ok) {
@@ -942,6 +1227,7 @@ int FileOpsManager::deleteFilesPermanently(const QStringList& paths) {
         QString err;
         int deletedCount = 0;
         bool touchedTrash = false;
+        bool authCancelled = false;
         QStringList deletedDirs;
 
         for (int i = 0; i < paths.size(); ++i) {
@@ -957,6 +1243,23 @@ int FileOpsManager::deleteFilesPermanently(const QStringList& paths) {
                 ok = TrashHelper::deleteItem(QFileInfo(p).fileName(), &err, trashRoot);
             } else {
                 ok = TrashHelper::removeRecursivelyNoFollow(p, &err);
+                if (!ok && (!QFileInfo(parentDir).isWritable() ||
+                               err.contains(QLatin1String("permission"), Qt::CaseInsensitive) ||
+                               err.contains(QLatin1String("not permitted"), Qt::CaseInsensitive))) {
+                    bool pkCancelled = false;
+                    QString pkErr;
+                    if (runPkexecCommand({ QStringLiteral("rm"), QStringLiteral("-rf"), QStringLiteral("--"), p },
+                            &pkCancelled, &pkErr)) {
+                        ok = true;
+                        err.clear();
+                    } else if (pkCancelled) {
+                        authCancelled = true;
+                        err.clear();
+                        break;
+                    } else if (!pkErr.isEmpty()) {
+                        err = pkErr;
+                    }
+                }
                 if (ok && !deletedDirs.contains(parentDir))
                     deletedDirs.append(parentDir);
             }
@@ -968,17 +1271,17 @@ int FileOpsManager::deleteFilesPermanently(const QStringList& paths) {
         }
 
         const bool cancelled = job->cancelRequested.load();
-        finishJob(job->id, cancelled);
+        finishJob(job->id, cancelled || authCancelled);
 
         QMetaObject::invokeMethod(
             this,
-            [this, err, deletedCount, touchedTrash, cancelled, deletedDirs]() {
+            [this, err, deletedCount, touchedTrash, cancelled, authCancelled, deletedDirs]() {
                 const auto* tr = I18n::instance();
                 if (touchedTrash)
                     emit trashChanged();
                 if (!deletedDirs.isEmpty())
                     emit directoriesModified(deletedDirs);
-                if (!err.isEmpty() && !cancelled)
+                if (!err.isEmpty() && !cancelled && !authCancelled)
                     emit errorMessage(tr->tr(QStringLiteral("err_del_failed")), err);
                 else if (deletedCount > 0)
                     emit toastMessage(tr->arg1(QStringLiteral("toast_del_done"), tr->pluralItems(deletedCount)));
@@ -1232,6 +1535,21 @@ QString FileOpsManager::createFolder(const QString& parentDir, const QString& na
     }
 
     if (!QDir(parentDir).mkdir(cleanName)) {
+        if (!QFileInfo(parentDir).isWritable()) {
+            bool pkCancelled = false;
+            QString pkErr;
+            if (runPkexecCommand({ QStringLiteral("mkdir"), QStringLiteral("-p"), QStringLiteral("--"), fullPath },
+                    &pkCancelled, &pkErr)) {
+                pushUndo({ UndoKind::CreateFolder, { { fullPath, {} } } });
+                emit operationCompleted(parentDir, { fullPath });
+                emit toastMessage(tr->arg1(QStringLiteral("toast_created_folder"), cleanName));
+                return fullPath;
+            }
+            if (pkCancelled)
+                return {};
+            emit errorMessage(tr->tr(QStringLiteral("err_mkdir_failed")), pkErr.isEmpty() ? cleanName : pkErr);
+            return {};
+        }
         emit errorMessage(tr->tr(QStringLiteral("err_mkdir_failed")), cleanName);
         return {};
     }
@@ -1260,6 +1578,21 @@ QString FileOpsManager::createFile(const QString& parentDir, const QString& name
 
     QFile file(fullPath);
     if (!file.open(QIODevice::WriteOnly)) {
+        if (!QFileInfo(parentDir).isWritable() || file.error() == QFileDevice::PermissionsError) {
+            bool pkCancelled = false;
+            QString pkErr;
+            if (runPkexecCommand({ QStringLiteral("touch"), QStringLiteral("--"), fullPath }, &pkCancelled, &pkErr)) {
+                pushUndo({ UndoKind::CreateFile, { { fullPath, {} } } });
+                emit operationCompleted(parentDir, { fullPath });
+                emit toastMessage(tr->arg1(QStringLiteral("toast_created_file"), cleanName));
+                return fullPath;
+            }
+            if (pkCancelled)
+                return {};
+            emit errorMessage(tr->tr(QStringLiteral("err_mkfile_failed")),
+                pkErr.isEmpty() ? file.errorString() : pkErr);
+            return {};
+        }
         emit errorMessage(tr->tr(QStringLiteral("err_mkfile_failed")), file.errorString());
         return {};
     }
@@ -1297,6 +1630,22 @@ QString FileOpsManager::renameItem(const QString& path, const QString& newName) 
     const QByteArray oldNative = QFile::encodeName(cleanPath);
     const QByteArray newNative = QFile::encodeName(target);
     if (std::rename(oldNative.constData(), newNative.constData()) != 0) {
+        if (errno == EACCES || errno == EPERM || !QFileInfo(fi.absolutePath()).isWritable()) {
+            bool pkCancelled = false;
+            QString pkErr;
+            if (runPkexecCommand({ QStringLiteral("mv"), QStringLiteral("-n"), QStringLiteral("--"), cleanPath, target },
+                    &pkCancelled, &pkErr)) {
+                pushUndo({ UndoKind::Rename, { { cleanPath, target } } });
+                emit operationCompleted(fi.absolutePath(), { target });
+                emit toastMessage(tr->arg1(QStringLiteral("toast_renamed"), cleanName));
+                return target;
+            }
+            if (pkCancelled)
+                return {};
+            emit errorMessage(tr->tr(QStringLiteral("err_rename_failed")),
+                pkErr.isEmpty() ? tr->arg2(QStringLiteral("err_rename_body"), fi.fileName(), cleanName) : pkErr);
+            return {};
+        }
         emit errorMessage(tr->tr(QStringLiteral("err_rename_failed")),
             tr->arg2(QStringLiteral("err_rename_body"), fi.fileName(), cleanName));
         return {};
@@ -1306,6 +1655,204 @@ QString FileOpsManager::renameItem(const QString& path, const QString& newName) 
     emit operationCompleted(fi.absolutePath(), { target });
     emit toastMessage(tr->arg1(QStringLiteral("toast_renamed"), cleanName));
     return target;
+}
+
+bool FileOpsManager::batchRename(const QVariantList& renamePairs) {
+    const auto* tr = I18n::instance();
+    if (renamePairs.isEmpty())
+        return false;
+
+    QList<QPair<QString, QString>> rawPairs;
+    QSet<QString> dstSet;
+    for (const QVariant& item : renamePairs) {
+        const QVariantMap map = item.toMap();
+        const QString rawPath = map.contains(QLatin1String("oldPath"))
+            ? map.value(QLatin1String("oldPath")).toString()
+            : map.value(QLatin1String("path")).toString();
+        const QString cleanPath = QDir::cleanPath(rawPath);
+        const QString cleanName = map.value(QLatin1String("newName")).toString().trimmed();
+        if (cleanPath.isEmpty() || cleanName.isEmpty() || cleanName.contains(QLatin1Char('/')) ||
+            cleanName == QLatin1String(".") || cleanName == QLatin1String("..")) {
+            emit errorMessage(tr->tr(QStringLiteral("err_invalid_name")),
+                tr->tr(QStringLiteral("err_invalid_name_body")));
+            return false;
+        }
+        const QFileInfo fi(cleanPath);
+        if (!fi.exists() && !fi.isSymLink())
+            continue;
+        const QString dst = QDir::cleanPath(fi.absolutePath() + QLatin1Char('/') + cleanName);
+        if (cleanPath == dst)
+            continue;
+        if (dstSet.contains(dst)) {
+            emit errorMessage(tr->tr(QStringLiteral("err_exists_title")),
+                tr->arg1(QStringLiteral("err_exists_body"), cleanName));
+            return false;
+        }
+        dstSet.insert(dst);
+        rawPairs.append({ cleanPath, dst });
+    }
+
+    if (rawPairs.isEmpty())
+        return true;
+
+    QString err;
+    bool cancelled = false;
+    if (!executeTwoPhaseRenames(rawPairs, &err, &cancelled)) {
+        if (!cancelled) {
+            emit errorMessage(tr->tr(QStringLiteral("err_rename_failed")),
+                err.isEmpty() ? tr->tr(QStringLiteral("err_rename_failed")) : err);
+        }
+        return false;
+    }
+
+    QList<UndoPair> undoPairs;
+    QStringList affectedDirs;
+    QStringList createdPaths;
+    for (const auto& pair : std::as_const(rawPairs)) {
+        undoPairs.append({ pair.first, pair.second });
+        createdPaths.append(pair.second);
+        const QString dir = QDir::cleanPath(QFileInfo(pair.second).absolutePath());
+        if (!affectedDirs.contains(dir))
+            affectedDirs.append(dir);
+    }
+
+    pushUndo({ UndoKind::Rename, std::move(undoPairs) });
+    if (!affectedDirs.isEmpty()) {
+        emit directoriesModified(affectedDirs);
+        emit operationCompleted(affectedDirs.first(), createdPaths);
+    }
+    emit toastMessage(tr->arg1(QStringLiteral("toast_batch_renamed"), tr->pluralItems(static_cast<int>(rawPairs.size()))));
+    return true;
+}
+
+QString FileOpsManager::createSymlink(const QString& targetPath, const QString& destDir) {
+    const auto* tr = I18n::instance();
+    const QString cleanTarget = QDir::cleanPath(targetPath);
+    const QFileInfo fi(cleanTarget);
+    if (!fi.exists() && !fi.isSymLink())
+        return {};
+
+    const QString targetParent = QDir::cleanPath(fi.absolutePath());
+    const QString cleanDest = destDir.trimmed().isEmpty() ? targetParent : QDir::cleanPath(destDir);
+    const bool sameDir = (cleanDest == targetParent);
+    const QString linkPath = uniqueSymlinkPath(cleanDest, fi.fileName(), fi.isDir(), sameDir);
+
+    const QByteArray targetNative = QFile::encodeName(cleanTarget);
+    const QByteArray linkNative = QFile::encodeName(linkPath);
+    if (::symlink(targetNative.constData(), linkNative.constData()) != 0) {
+        if (errno == EACCES || errno == EPERM || !QFileInfo(cleanDest).isWritable()) {
+            bool pkCancelled = false;
+            QString pkErr;
+            if (!runPkexecCommand({ QStringLiteral("ln"), QStringLiteral("-s"), QStringLiteral("--"),
+                                      cleanTarget, linkPath },
+                    &pkCancelled, &pkErr)) {
+                if (!pkCancelled) {
+                    emit errorMessage(tr->tr(QStringLiteral("err_mkfile_failed")),
+                        pkErr.isEmpty() ? QString::fromLocal8Bit(strerror(errno)) : pkErr);
+                }
+                return {};
+            }
+        } else {
+            emit errorMessage(tr->tr(QStringLiteral("err_mkfile_failed")), QString::fromLocal8Bit(strerror(errno)));
+            return {};
+        }
+    }
+
+    pushUndo({ UndoKind::CreateFile, { { linkPath, {} } } });
+    emit operationCompleted(cleanDest, { linkPath });
+    emit toastMessage(tr->arg1(QStringLiteral("toast_symlink_created"), QFileInfo(linkPath).fileName()));
+    return linkPath;
+}
+
+int FileOpsManager::createSymlinks(const QStringList& targetPaths, const QString& destDir) {
+    const auto* tr = I18n::instance();
+    if (targetPaths.isEmpty())
+        return 0;
+
+    const QString fallbackParent = QDir::cleanPath(QFileInfo(targetPaths.first()).absolutePath());
+    const QString cleanDest = destDir.trimmed().isEmpty() ? fallbackParent : QDir::cleanPath(destDir);
+    const bool destWritable = QFileInfo(cleanDest).isWritable();
+
+    QList<QPair<QString, QString>> linkSpecs;
+    for (const QString& raw : targetPaths) {
+        const QString cleanTarget = QDir::cleanPath(raw);
+        const QFileInfo fi(cleanTarget);
+        if (!fi.exists() && !fi.isSymLink())
+            continue;
+        const bool sameDir = (cleanDest == QDir::cleanPath(fi.absolutePath()));
+        const bool isDir = fi.isDir();
+        QString candidate = uniqueSymlinkPath(cleanDest, fi.fileName(), isDir, sameDir);
+        // Ensure uniqueness within the same batch too
+        while (std::any_of(linkSpecs.cbegin(), linkSpecs.cend(),
+                   [&candidate](const auto& pair) { return pair.second == candidate; })) {
+            const QFileInfo cfi(candidate);
+            candidate = uniqueSymlinkPath(cleanDest, cfi.fileName(), isDir, true);
+        }
+        linkSpecs.append({ cleanTarget, candidate });
+    }
+    if (linkSpecs.isEmpty())
+        return 0;
+
+    QList<UndoPair> undoPairs;
+    QStringList createdLinks;
+    QList<QPair<QString, QString>> pendingPkexec;
+
+    if (!destWritable) {
+        pendingPkexec = linkSpecs;
+    } else {
+        for (int i = 0; i < linkSpecs.size(); ++i) {
+            const auto& spec = linkSpecs.at(i);
+            const QByteArray a = QFile::encodeName(spec.first);
+            const QByteArray b = QFile::encodeName(spec.second);
+            if (::symlink(a.constData(), b.constData()) == 0) {
+                undoPairs.append({ spec.second, {} });
+                createdLinks.append(spec.second);
+            } else if (errno == EACCES || errno == EPERM) {
+                for (int j = i; j < linkSpecs.size(); ++j)
+                    pendingPkexec.append(linkSpecs.at(j));
+                break;
+            } else {
+                emit errorMessage(tr->tr(QStringLiteral("err_mkfile_failed")), QString::fromLocal8Bit(strerror(errno)));
+                break;
+            }
+        }
+    }
+
+    if (!pendingPkexec.isEmpty()) {
+        QStringList args;
+        for (const auto& spec : std::as_const(pendingPkexec))
+            args << spec.first << spec.second;
+        QStringList cmd = {
+            QStringLiteral("sh"),
+            QStringLiteral("-c"),
+            QStringLiteral("set -e; while [ \"$#\" -ge 2 ]; do ln -s -- \"$1\" \"$2\"; shift 2; done"),
+            QStringLiteral("nest-symlinks"),
+        };
+        cmd.append(args);
+        bool pkCancelled = false;
+        QString pkErr;
+        if (runPkexecCommand(cmd, &pkCancelled, &pkErr)) {
+            for (const auto& spec : std::as_const(pendingPkexec)) {
+                undoPairs.append({ spec.second, {} });
+                createdLinks.append(spec.second);
+            }
+        } else if (!pkCancelled) {
+            emit errorMessage(tr->tr(QStringLiteral("err_mkfile_failed")),
+                pkErr.isEmpty() ? tr->tr(QStringLiteral("err_mkfile_failed")) : pkErr);
+        }
+    }
+
+    if (createdLinks.isEmpty())
+        return 0;
+
+    pushUndo({ UndoKind::CreateFile, std::move(undoPairs) });
+    emit operationCompleted(cleanDest, createdLinks);
+    if (createdLinks.size() == 1) {
+        emit toastMessage(tr->arg1(QStringLiteral("toast_symlink_created"), QFileInfo(createdLinks.first()).fileName()));
+    } else {
+        emit toastMessage(tr->arg1(QStringLiteral("toast_symlink_created"), tr->pluralItems(createdLinks.size())));
+    }
+    return static_cast<int>(createdLinks.size());
 }
 
 void FileOpsManager::pushUndo(UndoEntry entry) {
@@ -1389,15 +1936,15 @@ void FileOpsManager::undo() {
     QString selectTargetDir;
     bool touchedTrash = false;
     bool ok = true;
+    bool authCancelled = false;
 
-    for (int i = static_cast<int>(entry.pairs.size()) - 1; i >= 0; --i) {
-        UndoPair& pair = entry.pairs[i];
-        switch (entry.kind) {
-        case UndoKind::Rename:
-        case UndoKind::Move:
-            if (!movePathAtomicOrCopy(pair.second, pair.first, &err)) {
-                ok = false;
-            } else {
+    if (entry.kind == UndoKind::Rename && entry.pairs.size() >= 2) {
+        QList<QPair<QString, QString>> revPairs;
+        for (int i = static_cast<int>(entry.pairs.size()) - 1; i >= 0; --i)
+            revPairs.append({ entry.pairs.at(i).second, entry.pairs.at(i).first });
+        ok = executeTwoPhaseRenames(revPairs, &err, &authCancelled);
+        if (ok) {
+            for (const auto& pair : std::as_const(entry.pairs)) {
                 addAffectedDir(pair.second);
                 const QString dstDir = QDir::cleanPath(QFileInfo(pair.first).absolutePath());
                 addAffectedDir(pair.first);
@@ -1406,39 +1953,58 @@ void FileOpsManager::undo() {
                 if (dstDir == selectTargetDir)
                     restoredForSelection.append(pair.first);
             }
-            break;
-        case UndoKind::Copy:
-        case UndoKind::CreateFolder:
-        case UndoKind::CreateFile: {
-            QString trashName;
-            if (!TrashHelper::trashPath(pair.first, &err, m_trashRootOverride, &trashName)) {
-                ok = false;
-            } else {
-                pair.second = trashName;
-                touchedTrash = true;
-                addAffectedDir(pair.first);
+        }
+    } else {
+        for (int i = static_cast<int>(entry.pairs.size()) - 1; i >= 0; --i) {
+            UndoPair& pair = entry.pairs[i];
+            switch (entry.kind) {
+            case UndoKind::Rename:
+            case UndoKind::Move:
+                if (!movePathAtomicOrCopy(pair.second, pair.first, &err)) {
+                    ok = false;
+                } else {
+                    addAffectedDir(pair.second);
+                    const QString dstDir = QDir::cleanPath(QFileInfo(pair.first).absolutePath());
+                    addAffectedDir(pair.first);
+                    if (selectTargetDir.isEmpty())
+                        selectTargetDir = dstDir;
+                    if (dstDir == selectTargetDir)
+                        restoredForSelection.append(pair.first);
+                }
+                break;
+            case UndoKind::Copy:
+            case UndoKind::CreateFolder:
+            case UndoKind::CreateFile: {
+                QString trashName;
+                if (!TrashHelper::trashPath(pair.first, &err, m_trashRootOverride, &trashName)) {
+                    ok = false;
+                } else {
+                    pair.second = trashName;
+                    touchedTrash = true;
+                    addAffectedDir(pair.first);
+                }
+                break;
             }
-            break;
-        }
-        case UndoKind::Trash: {
-            QString restoredPath;
-            if (!TrashHelper::restoreItem(pair.second, &err, m_trashRootOverride, &restoredPath)) {
-                ok = false;
-            } else {
-                pair.first = restoredPath;
-                touchedTrash = true;
-                const QString dstDir = QDir::cleanPath(QFileInfo(restoredPath).absolutePath());
-                addAffectedDir(restoredPath);
-                if (selectTargetDir.isEmpty())
-                    selectTargetDir = dstDir;
-                if (dstDir == selectTargetDir)
-                    restoredForSelection.append(restoredPath);
+            case UndoKind::Trash: {
+                QString restoredPath;
+                if (!TrashHelper::restoreItem(pair.second, &err, m_trashRootOverride, &restoredPath)) {
+                    ok = false;
+                } else {
+                    pair.first = restoredPath;
+                    touchedTrash = true;
+                    const QString dstDir = QDir::cleanPath(QFileInfo(restoredPath).absolutePath());
+                    addAffectedDir(restoredPath);
+                    if (selectTargetDir.isEmpty())
+                        selectTargetDir = dstDir;
+                    if (dstDir == selectTargetDir)
+                        restoredForSelection.append(restoredPath);
+                }
+                break;
             }
-            break;
+            }
+            if (!ok)
+                break;
         }
-        }
-        if (!ok)
-            break;
     }
 
     if (touchedTrash)
@@ -1448,8 +2014,10 @@ void FileOpsManager::undo() {
 
     if (!ok) {
         emit historyChanged();
-        emit errorMessage(I18n::instance()->tr(QStringLiteral("err_title")),
-            I18n::instance()->arg1(QStringLiteral("err_undo_failed"), err));
+        if (!authCancelled) {
+            emit errorMessage(I18n::instance()->tr(QStringLiteral("err_title")),
+                I18n::instance()->arg1(QStringLiteral("err_undo_failed"), err));
+        }
         return;
     }
 
@@ -1476,15 +2044,15 @@ void FileOpsManager::redo() {
     QString selectTargetDir;
     bool touchedTrash = false;
     bool ok = true;
+    bool authCancelled = false;
 
-    for (int i = 0; i < entry.pairs.size(); ++i) {
-        UndoPair& pair = entry.pairs[i];
-        switch (entry.kind) {
-        case UndoKind::Rename:
-        case UndoKind::Move:
-            if (!movePathAtomicOrCopy(pair.first, pair.second, &err)) {
-                ok = false;
-            } else {
+    if (entry.kind == UndoKind::Rename && entry.pairs.size() >= 2) {
+        QList<QPair<QString, QString>> fwdPairs;
+        for (const auto& pair : std::as_const(entry.pairs))
+            fwdPairs.append({ pair.first, pair.second });
+        ok = executeTwoPhaseRenames(fwdPairs, &err, &authCancelled);
+        if (ok) {
+            for (const auto& pair : std::as_const(entry.pairs)) {
                 addAffectedDir(pair.first);
                 const QString dstDir = QDir::cleanPath(QFileInfo(pair.second).absolutePath());
                 addAffectedDir(pair.second);
@@ -1493,40 +2061,59 @@ void FileOpsManager::redo() {
                 if (dstDir == selectTargetDir)
                     createdForSelection.append(pair.second);
             }
-            break;
-        case UndoKind::Copy:
-        case UndoKind::CreateFolder:
-        case UndoKind::CreateFile: {
-            QString restoredPath;
-            if (!TrashHelper::restoreItem(pair.second, &err, m_trashRootOverride, &restoredPath)) {
-                ok = false;
-            } else {
-                pair.first = restoredPath;
-                pair.second.clear();
-                touchedTrash = true;
-                const QString dstDir = QDir::cleanPath(QFileInfo(restoredPath).absolutePath());
-                addAffectedDir(restoredPath);
-                if (selectTargetDir.isEmpty())
-                    selectTargetDir = dstDir;
-                if (dstDir == selectTargetDir)
-                    createdForSelection.append(restoredPath);
+        }
+    } else {
+        for (int i = 0; i < entry.pairs.size(); ++i) {
+            UndoPair& pair = entry.pairs[i];
+            switch (entry.kind) {
+            case UndoKind::Rename:
+            case UndoKind::Move:
+                if (!movePathAtomicOrCopy(pair.first, pair.second, &err)) {
+                    ok = false;
+                } else {
+                    addAffectedDir(pair.first);
+                    const QString dstDir = QDir::cleanPath(QFileInfo(pair.second).absolutePath());
+                    addAffectedDir(pair.second);
+                    if (selectTargetDir.isEmpty())
+                        selectTargetDir = dstDir;
+                    if (dstDir == selectTargetDir)
+                        createdForSelection.append(pair.second);
+                }
+                break;
+            case UndoKind::Copy:
+            case UndoKind::CreateFolder:
+            case UndoKind::CreateFile: {
+                QString restoredPath;
+                if (!TrashHelper::restoreItem(pair.second, &err, m_trashRootOverride, &restoredPath)) {
+                    ok = false;
+                } else {
+                    pair.first = restoredPath;
+                    pair.second.clear();
+                    touchedTrash = true;
+                    const QString dstDir = QDir::cleanPath(QFileInfo(restoredPath).absolutePath());
+                    addAffectedDir(restoredPath);
+                    if (selectTargetDir.isEmpty())
+                        selectTargetDir = dstDir;
+                    if (dstDir == selectTargetDir)
+                        createdForSelection.append(restoredPath);
+                }
+                break;
             }
-            break;
-        }
-        case UndoKind::Trash: {
-            QString newTrashName;
-            if (!TrashHelper::trashPath(pair.first, &err, m_trashRootOverride, &newTrashName)) {
-                ok = false;
-            } else {
-                pair.second = newTrashName;
-                touchedTrash = true;
-                addAffectedDir(pair.first);
+            case UndoKind::Trash: {
+                QString newTrashName;
+                if (!TrashHelper::trashPath(pair.first, &err, m_trashRootOverride, &newTrashName)) {
+                    ok = false;
+                } else {
+                    pair.second = newTrashName;
+                    touchedTrash = true;
+                    addAffectedDir(pair.first);
+                }
+                break;
             }
-            break;
+            }
+            if (!ok)
+                break;
         }
-        }
-        if (!ok)
-            break;
     }
 
     if (touchedTrash)
@@ -1536,8 +2123,10 @@ void FileOpsManager::redo() {
 
     if (!ok) {
         emit historyChanged();
-        emit errorMessage(I18n::instance()->tr(QStringLiteral("err_title")),
-            I18n::instance()->arg1(QStringLiteral("err_redo_failed"), err));
+        if (!authCancelled) {
+            emit errorMessage(I18n::instance()->tr(QStringLiteral("err_title")),
+                I18n::instance()->arg1(QStringLiteral("err_redo_failed"), err));
+        }
         return;
     }
 

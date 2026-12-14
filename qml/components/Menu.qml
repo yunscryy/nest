@@ -27,6 +27,7 @@ MouseArea {
     property MenuItem active: items[0] ?? null
     property bool expanded: false
     property bool showActiveHighlight: true
+    property real maxHeight: Tokens.dp(340)
 
     signal itemSelected(item: MenuItem)
 
@@ -74,12 +75,13 @@ MouseArea {
         }
         readonly property real maxAllowedHeight: {
             if (!root.parent)
-                return Tokens.dp(420);
-            const fullCap = root.parent.height - Tokens.padding.large * 2;
+                return root.maxHeight > 0 ? Math.min(Tokens.dp(420), root.maxHeight) : Tokens.dp(420);
+            const fullCap = Math.max(Tokens.dp(80), root.parent.height - Tokens.padding.large * 2);
             const avail = root.thisSideY === Menu.Bottom
-                ? (anchorY - Tokens.padding.small)
-                : (root.parent.height - anchorY - Tokens.padding.small);
-            return Math.max(Tokens.dp(120), Math.min(fullCap, avail));
+                ? (anchorY - Tokens.padding.large)
+                : (root.parent.height - anchorY - Tokens.padding.large);
+            const capped = root.maxHeight > 0 ? Math.min(fullCap, avail, root.maxHeight) : Math.min(fullCap, avail);
+            return Math.max(Math.min(Tokens.dp(120), Math.max(Tokens.dp(60), avail)), capped);
         }
         readonly property real naturalWidth: Math.max(210, column.implicitWidth + menuFlick.anchors.margins * 2)
         readonly property real naturalHeight: column.implicitHeight + menuFlick.anchors.margins * 2
@@ -98,9 +100,9 @@ MouseArea {
         y: {
             if (!root.parent || !root.attachTo)
                 return 0;
-            if (root.thisSideY === Menu.Bottom)
-                return Math.max(Tokens.padding.small, anchorY - height);
-            return Math.max(Tokens.padding.small, anchorY);
+            const maxY = Math.max(Tokens.padding.small, root.parent.height - implicitHeight - Tokens.padding.large);
+            const rawY = root.thisSideY === Menu.Bottom ? (anchorY - implicitHeight) : anchorY;
+            return Math.max(Tokens.padding.small, Math.min(rawY, maxY));
         }
 
         radius: Tokens.rounding.large

@@ -22,9 +22,20 @@ Item {
     signal renameCancelled()
     signal filesDropped(var paths, string targetDir, bool copyMode)
     signal goUpRequested()
+    signal scaleNoticeRequested(string text)
 
     property bool alive: false
     readonly property bool dirPickerOnly: winCfg.pickerMode === "open" && winCfg.pickerDirectory
+    readonly property real targetContentScale: AppController.listScale / 100.0
+    property real contentScale: targetContentScale
+
+    Behavior on contentScale {
+        NumberAnimation {
+            duration: Tokens.animationsEnabled ? 180 : 0
+            easing.type: Easing.OutCubic
+        }
+    }
+    property real _scaleWheelAccum: 0
     property bool restoringScroll: false
     property var lastSavedModel: null
     property bool draggingSelection: false
@@ -34,6 +45,17 @@ Item {
     property real rubberEndY: 0
     property var rubberBaseIndices: []
     property string typeAheadQuery: ""
+    property double _lastArrowRepeatMs: 0
+
+    function canStepArrowRepeat(event: var): bool {
+        if (!event.isAutoRepeat)
+            return true;
+        const now = Date.now();
+        if (now - root._lastArrowRepeatMs < 72)
+            return false;
+        root._lastArrowRepeatMs = now;
+        return true;
+    }
 
     Timer {
         id: typeAheadResetTimer
@@ -96,21 +118,91 @@ Item {
                 continue;
             const nameLow = String(entry.displayName || entry.name || "").toLowerCase();
             if (nameLow.startsWith(q)) {
-                root.selectAndScrollSmooth(i);
+                root.selectAndCenterSmooth(i);
                 return;
             }
             if (subMatch < 0 && nameLow.indexOf(q) >= 0)
                 subMatch = i;
         }
         if (subMatch >= 0)
-            root.selectAndScrollSmooth(subMatch);
+            root.selectAndCenterSmooth(subMatch);
     }
 
-    readonly property int rowHeight: Tokens.dp(48)
+    readonly property int rowHeight: Math.round(Tokens.dp(48 * root.contentScale))
     readonly property int rowGap: 2
-    readonly property int colTypeWidth: AppController.showFileTypeColumn ? Tokens.dp(156) : 0
-    readonly property int colSizeWidth: Tokens.dp(96)
-    readonly property int colDateWidth: Tokens.dp(132)
+    readonly property int iconBoxSize: Math.round(Tokens.dp(28 * root.contentScale))
+    readonly property bool treeActive: root.fileModel !== null && root.fileModel.treeEnabled && !root.fileModel.isTrash && !root.fileModel.isArchive
+    readonly property real indentPerLevel: Math.round(Tokens.dp(24 * root.contentScale))
+    readonly property int metaColWidth: Tokens.dp(118)
+    readonly property var visibleCols: {
+        const cfg = AppController.listColumnsConfig || [];
+        const out = [];
+        for (let i = 0; i < cfg.length; ++i) {
+            const c = cfg[i];
+            if (c && c.enabled)
+                out.push(c);
+        }
+        return out;
+    }
+
+    function colAlignment(cIdx: int, total: int): int {
+        if (cIdx === total - 1)
+            return Text.AlignRight;
+        if (total >= 3 && cIdx === 0)
+            return Text.AlignLeft;
+        return Text.AlignHCenter;
+    }
+
+    function colSortField(colId: string): int {
+        if (colId === "size")
+            return FileModel.Size;
+        if (colId === "type")
+            return FileModel.Type;
+        return FileModel.Modified;
+    }
+
+    function focusListOrGrid(): void {
+        if (root.renamingPath.length === 0)
+            listView.forceActiveFocus();
+    }
+
+    function handleScaleWheel(angleY: real, pixelY: real): void {
+        const raw = angleY !== 0 ? angleY : pixelY * 2;
+        if (raw === 0)
+            return;
+        root._scaleWheelAccum += raw;
+        if (Math.abs(root._scaleWheelAccum) < 120)
+            return;
+        const stepDir = root._scaleWheelAccum > 0 ? 10 : -10;
+        root._scaleWheelAccum = 0;
+        const cur = AppController.listScale;
+        const next = Math.max(70, Math.min(160, Math.round((cur + stepDir) / 10) * 10));
+        if (next !== cur)
+            AppController.listScale = next;
+        root.scaleNoticeRequested(next + "%");
+    }
+
+    function centerIndexSmooth(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        const step = root.rowHeight + root.rowGap;
+        const itemTop = listView.originY + idx * step;
+        const centerY = itemTop + root.rowHeight * 0.5 - listView.height * 0.5;
+        listSmoothWheel.targetY = listSmoothWheel.clampY(centerY);
+        listSmoothWheel.smoothing = true;
+    }
+
+    function selectAndCenterSmooth(idx: int): void {
+        if (!root.fileModel || idx < 0 || idx >= root.fileModel.count)
+            return;
+        if (root.dirPickerOnly) {
+            const e = root.fileModel.get(idx);
+            if (!e || !e.isDir)
+                return;
+        }
+        root.fileModel.selectOnly(idx);
+        centerIndexSmooth(idx);
+    }
 
     function scrollToY(offsetY: real): void {
         listSmoothWheel.smoothing = false;
@@ -397,8 +489,8 @@ Item {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 0
-                anchors.rightMargin: 4
+                anchors.leftMargin: 8
+                anchors.rightMargin: 14
                 spacing: 8
 
                 Item {
@@ -407,6 +499,7 @@ Item {
 
                     HeaderBtn {
                         anchors.left: parent.left
+                        anchors.leftMargin: -8
                         anchors.verticalCenter: parent.verticalCenter
                         maxWidth: parent.width
                         label: Tr.empty + Tr.tr("col_name")
@@ -416,47 +509,38 @@ Item {
                     }
                 }
 
-                Item {
-                    visible: AppController.showFileTypeColumn
-                    Layout.preferredWidth: root.colTypeWidth
-                    Layout.fillHeight: true
+                Repeater {
+                    model: root.visibleCols
 
-                    HeaderBtn {
-                        anchors.centerIn: parent
-                        maxWidth: parent.width
-                        label: Tr.empty + Tr.tr("col_type")
-                        active: root.fileModel.sortField === FileModel.Type
-                        ascending: root.fileModel.sortOrder === FileModel.Ascending
-                        onClicked: root.toggleSort(FileModel.Type)
-                    }
-                }
+                    Item {
+                        id: hdrColWrap
 
-                Item {
-                    Layout.preferredWidth: root.colSizeWidth
-                    Layout.fillHeight: true
+                        required property int index
+                        required property var modelData
+                        readonly property int align: root.colAlignment(index, root.visibleCols.length)
+                        readonly property int field: root.colSortField(String(modelData.id || ""))
+                        readonly property string colLabel: {
+                            if (modelData.id === "modified" && root.fileModel && root.fileModel.isTrash)
+                                return Tr.empty + Tr.tr("col_deleted");
+                            return String(modelData.label || "");
+                        }
 
-                    HeaderBtn {
-                        anchors.centerIn: parent
-                        maxWidth: parent.width
-                        label: Tr.empty + Tr.tr("col_size")
-                        active: root.fileModel.sortField === FileModel.Size
-                        ascending: root.fileModel.sortOrder === FileModel.Ascending
-                        onClicked: root.toggleSort(FileModel.Size)
-                    }
-                }
+                        Layout.preferredWidth: root.metaColWidth
+                        Layout.fillHeight: true
 
-                Item {
-                    Layout.preferredWidth: root.colDateWidth + 10
-                    Layout.fillHeight: true
-
-                    HeaderBtn {
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        maxWidth: parent.width
-                        label: Tr.empty + Tr.tr("col_modified")
-                        active: root.fileModel.sortField === FileModel.Modified
-                        ascending: root.fileModel.sortOrder === FileModel.Ascending
-                        onClicked: root.toggleSort(FileModel.Modified)
+                        HeaderBtn {
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.left: hdrColWrap.align === Text.AlignLeft ? parent.left : undefined
+                            anchors.leftMargin: hdrColWrap.align === Text.AlignLeft ? -8 : 0
+                            anchors.horizontalCenter: hdrColWrap.align === Text.AlignHCenter ? parent.horizontalCenter : undefined
+                            anchors.right: hdrColWrap.align === Text.AlignRight ? parent.right : undefined
+                            anchors.rightMargin: hdrColWrap.align === Text.AlignRight ? -8 : 0
+                            maxWidth: parent.width + 16
+                            label: hdrColWrap.colLabel
+                            active: root.fileModel.sortField === hdrColWrap.field
+                            ascending: root.fileModel.sortOrder === FileModel.Ascending
+                            onClicked: root.toggleSort(hdrColWrap.field)
+                        }
                     }
                 }
             }
@@ -551,26 +635,16 @@ Item {
                 SmoothWheelHandler {
                     id: listSmoothWheel
                     flickable: listView
+                    onControlWheel: (angleY, pixelY) => root.handleScaleWheel(angleY, pixelY)
                 }
 
                 add: Transition {
-                    Anim {
+                    NumberAnimation {
                         property: "opacity"
                         from: 0
                         to: 1
-                        type: Anim.DefaultEffects
-                    }
-                }
-                remove: Transition {
-                    Anim {
-                        property: "opacity"
-                        to: 0
-                        type: Anim.DefaultEffects
-                    }
-                }
-                displaced: Transition {
-                    Anim {
-                        properties: "y"
+                        duration: Tokens.animationsEnabled ? 160 : 0
+                        easing.type: Easing.OutCubic
                     }
                 }
 
@@ -596,6 +670,8 @@ Item {
                     if (event.modifiers !== Qt.NoModifier)
                         return;
                     event.accepted = true;
+                    if (!root.canStepArrowRepeat(event))
+                        return;
                     const cur = root.currentNavIndex();
                     const next = cur < 0 ? 0 : Math.max(0, cur - 1);
                     root.selectAndScrollSmooth(next);
@@ -606,6 +682,8 @@ Item {
                     if (event.modifiers !== Qt.NoModifier)
                         return;
                     event.accepted = true;
+                    if (!root.canStepArrowRepeat(event))
+                        return;
                     const cur = root.currentNavIndex();
                     const next = cur < 0 ? 0 : Math.min(root.fileModel.count - 1, cur + 1);
                     root.selectAndScrollSmooth(next);
@@ -614,6 +692,30 @@ Item {
                     if (event.modifiers !== Qt.NoModifier || root.renamingPath.length > 0)
                         return;
                     event.accepted = true;
+                    if (event.isAutoRepeat)
+                        return;
+                    if (root.treeActive && root.fileModel && root.fileModel.count > 0) {
+                        const paths = root.fileModel.selectedPaths();
+                        if (paths.length === 1) {
+                            const idx = root.fileModel.indexOfPath(paths[0]);
+                            if (idx >= 0) {
+                                const entry = root.fileModel.get(idx);
+                                if (entry && entry.isDir && entry.isExpanded) {
+                                    root.fileModel.collapseFolder(idx);
+                                    return;
+                                }
+                                if (entry && entry.treeDepth > 0) {
+                                    for (let p = idx - 1; p >= 0; --p) {
+                                        const pe = root.fileModel.get(p);
+                                        if (pe && pe.treeDepth < entry.treeDepth) {
+                                            root.selectAndScrollSmooth(p);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     root.goUpRequested();
                 }
                 Keys.onRightPressed: event => {
@@ -621,6 +723,10 @@ Item {
                         return;
                     if (event.modifiers !== Qt.NoModifier)
                         return;
+                    if (event.isAutoRepeat) {
+                        event.accepted = true;
+                        return;
+                    }
                     const paths = root.fileModel.selectedPaths();
                     if (paths.length === 1) {
                         const idx = root.fileModel.indexOfPath(paths[0]);
@@ -628,15 +734,25 @@ Item {
                             const entry = root.fileModel.get(idx);
                             if (entry && entry.isDir) {
                                 event.accepted = true;
-                                root.itemActivated(idx, entry);
+                                if (root.treeActive) {
+                                    if (!entry.isExpanded)
+                                        root.fileModel.expandFolder(idx);
+                                    else if (idx + 1 < root.fileModel.count) {
+                                        const nextEntry = root.fileModel.get(idx + 1);
+                                        if (nextEntry && nextEntry.treeDepth > entry.treeDepth)
+                                            root.selectAndScrollSmooth(idx + 1);
+                                    }
+                                } else {
+                                    root.itemActivated(idx, entry);
+                                }
                             }
                         }
                     }
                 }
                 Keys.onPressed: event => root.handleTypeAheadKey(event)
 
-                delegate: StyledRect {
-                    id: rowCard
+                delegate: Item {
+                    id: rowHost
 
                     required property int index
                     required property string name
@@ -656,48 +772,94 @@ Item {
                     required property bool isHidden
                     required property bool isThumbnailable
                     required property bool selected
+                    required property int treeDepth
+                    required property bool isExpanded
+                    required property bool hasChildren
+                    required property bool isGroupFirst
+                    required property bool isGroupLast
 
                     ListView.delayRemove: rowState.pressMode === "rubber"
-
-                    readonly property bool isVideo: {
-                        if (isDir)
-                            return false;
-                        if (mimeType.toLowerCase().startsWith("video/"))
-                            return true;
-                        const low = name.toLowerCase();
-                        const dot = low.lastIndexOf(".");
-                        if (dot < 0)
-                            return false;
-                        return ["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv"].includes(low.substring(dot + 1));
-                    }
-                    readonly property bool isAudio: {
-                        if (isDir || isVideo)
-                            return false;
-                        if (mimeType.toLowerCase().startsWith("audio/"))
-                            return true;
-                        const low = name.toLowerCase();
-                        const dot = low.lastIndexOf(".");
-                        if (dot < 0)
-                            return false;
-                        return ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "alac", "wma", "aiff"].includes(low.substring(dot + 1));
-                    }
-                    readonly property bool isFirst: index === 0
-                    readonly property bool isLast: index === listView.count - 1
-                    readonly property bool isDirPickerDisabled: root.dirPickerOnly && !isDir
-                    readonly property bool isCut: AppController.hasClipboardFiles && AppController.isPathCut(path)
-                    readonly property bool isRenaming: root.renamingPath === path
-                    readonly property bool isContextTarget: root.contextTargetIndex === index
-                    readonly property bool isBeingDragged: root.dragController !== null && root.dragController.anyActive
-                        && root.dragController.effectivePaths.includes(path)
-                    readonly property bool isDropTarget: isDir && !root.fileModel.isTrash && !root.fileModel.isArchive && !root.fileModel.isRecent
-                        && root.dragController !== null && root.dragController.anyActive
-                        && root.dragController.hoveredTargetPath === path
-                    readonly property alias thumbVisualItem: listIconBox
-
                     width: listView.width
                     height: root.rowHeight
-                    opacity: (isCut || isBeingDragged) ? 0.45 : 1.0
-                    scale: rowState.pressMode === "dragReady" ? 0.985 : 1.0
+
+                    readonly property real indentX: root.treeActive ? (Math.max(0, treeDepth) * root.indentPerLevel) : 0
+                    readonly property alias thumbVisualItem: listIconBox
+
+                    StyledRect {
+                        id: rowCard
+
+                        readonly property int index: rowHost.index
+                        readonly property string name: rowHost.name
+                        readonly property string displayName: rowHost.displayName
+                        readonly property string baseName: rowHost.baseName
+                        readonly property string extension: rowHost.extension
+                        readonly property string path: rowHost.path
+                        readonly property double size: rowHost.size
+                        readonly property var modified: rowHost.modified
+                        readonly property string formattedSize: rowHost.formattedSize
+                        readonly property string formattedDate: rowHost.formattedDate
+                        readonly property string mimeType: rowHost.mimeType
+                        readonly property string mimeDescription: rowHost.mimeDescription
+                        readonly property string iconName: rowHost.iconName
+                        readonly property bool isDir: rowHost.isDir
+                        readonly property bool isSymlink: rowHost.isSymlink
+                        readonly property bool isHidden: rowHost.isHidden
+                        readonly property bool isThumbnailable: rowHost.isThumbnailable
+                        readonly property bool selected: rowHost.selected
+                        readonly property int treeDepth: rowHost.treeDepth
+                        readonly property bool isExpanded: rowHost.isExpanded
+                        readonly property bool hasChildren: rowHost.hasChildren
+                        readonly property bool isGroupFirst: rowHost.isGroupFirst
+                        readonly property bool isGroupLast: rowHost.isGroupLast
+
+                        readonly property bool isVideo: {
+                            if (isDir)
+                                return false;
+                            if (mimeType.toLowerCase().startsWith("video/"))
+                                return true;
+                            const low = name.toLowerCase();
+                            const dot = low.lastIndexOf(".");
+                            if (dot < 0)
+                                return false;
+                            return ["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv"].includes(low.substring(dot + 1));
+                        }
+                        readonly property bool isAudio: {
+                            if (isDir || isVideo)
+                                return false;
+                            if (mimeType.toLowerCase().startsWith("audio/"))
+                                return true;
+                            const low = name.toLowerCase();
+                            const dot = low.lastIndexOf(".");
+                            if (dot < 0)
+                                return false;
+                            return ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "alac", "wma", "aiff"].includes(low.substring(dot + 1));
+                        }
+                        readonly property bool isFirst: index === 0
+                        readonly property bool isLast: index === listView.count - 1
+                        readonly property bool isDirPickerDisabled: root.dirPickerOnly && !isDir
+                        readonly property bool isCut: AppController.hasClipboardFiles && AppController.isPathCut(path)
+                        readonly property bool isRenaming: root.renamingPath === path
+                        readonly property bool isContextTarget: index >= 0 && root.contextTargetIndex === index
+                        readonly property bool isBeingDragged: root.dragController !== null && root.dragController.anyActive
+                            && root.dragController.effectivePaths.includes(path)
+                        readonly property bool isDropTarget: isDir && !root.fileModel.isTrash && !root.fileModel.isArchive && !root.fileModel.isRecent
+                            && root.dragController !== null && root.dragController.anyActive
+                            && root.dragController.hoveredTargetZone === "folder"
+                            && root.dragController.hoveredTargetPath === path
+                        readonly property alias thumbVisualItem: listIconBox
+
+                        x: rowHost.indentX
+                        width: Math.max(Tokens.dp(120), rowHost.width - rowHost.indentX)
+                        height: rowHost.height
+                        opacity: (isCut || isBeingDragged) ? 0.45 : 1.0
+                        scale: rowState.pressMode === "dragReady" ? 0.985 : 1.0
+
+                        Behavior on x {
+                            NumberAnimation {
+                                duration: Tokens.animationsEnabled ? 180 : 0
+                                easing.type: Easing.OutCubic
+                            }
+                        }
 
                     Behavior on scale {
                         Anim {
@@ -710,17 +872,17 @@ Item {
                             return Colours.palette.m3primaryContainer;
                         if (selected)
                             return Colours.palette.m3secondaryContainer;
-                        return AppController.showItemBackground ? Colours.layer(Colours.palette.m3surfaceContainerHigh, 1) : "transparent";
+                        return AppController.showItemBackground ? Colours.tPalette.m3surfaceContainer : "transparent";
                     }
                     border.width: (isDropTarget || isContextTarget) ? 1.5 : 0
                     border.color: isDropTarget
                         ? Colours.palette.m3primary
                         : Qt.alpha(Colours.palette.m3primary, 0.7)
 
-                    topLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
-                    topRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
-                    bottomLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
-                    bottomRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    topLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    topRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    bottomLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    bottomRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
 
                     RadiusBehavior on topLeftRadius {}
                     RadiusBehavior on topRightRadius {}
@@ -740,7 +902,7 @@ Item {
                         preventStealing: true
                         showHoverBackground: !rowCard.isDirPickerDisabled
                         color: rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
-                        cursorShape: Qt.ArrowCursor
+                        cursorShape: (AppController.singleClickOpen && !rowCard.isDirPickerDisabled) ? Qt.PointingHandCursor : Qt.ArrowCursor
 
                         property real dragStartX: 0
                         property real dragStartY: 0
@@ -856,7 +1018,12 @@ Item {
                             if (!wasSuppressed && mouse.button === Qt.LeftButton) {
                                 const ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0;
                                 const shift = (mouse.modifiers & Qt.ShiftModifier) !== 0;
-                                root.fileModel.selectItem(rowCard.index, ctrl, shift);
+                                if (AppController.singleClickOpen && !ctrl && !shift && !root.dirPickerOnly) {
+                                    root.fileModel.selectOnly(rowCard.index);
+                                    root.itemActivated(rowCard.index, root.fileModel.get(rowCard.index));
+                                } else {
+                                    root.fileModel.selectItem(rowCard.index, ctrl, shift);
+                                }
                             } else if (mouse.button === Qt.MiddleButton) {
                                 root.itemMiddleClicked(rowCard.index, root.fileModel.get(rowCard.index));
                             }
@@ -865,7 +1032,7 @@ Item {
                         onDoubleClicked: mouse => {
                             rowDragHoldTimer.stop();
                             pressMode = "idle";
-                            if (rowCard.isDirPickerDisabled)
+                            if (rowCard.isDirPickerDisabled || AppController.singleClickOpen)
                                 return;
                             if (mouse.button === Qt.LeftButton)
                                 root.itemActivated(rowCard.index, root.fileModel.get(rowCard.index));
@@ -886,12 +1053,13 @@ Item {
                         Item {
                             id: listIconBox
 
-                            readonly property bool thumbReady: rowCard.isThumbnailable && rowThumb.status === Image.Ready
-                            readonly property bool videoThumbPending: rowCard.isVideo && rowCard.isThumbnailable && rowCard.size > 0
+                            readonly property bool allowThumb: AppController.showThumbnails && rowCard.isThumbnailable && rowCard.size > 0
+                            readonly property bool thumbReady: allowThumb && rowThumb.status === Image.Ready
+                            readonly property bool videoThumbPending: allowThumb && rowCard.isVideo
                                 && rowThumb.status !== Image.Ready && rowThumb.status !== Image.Error
 
-                            Layout.preferredWidth: Tokens.dp(28)
-                            Layout.preferredHeight: Tokens.dp(28)
+                            Layout.preferredWidth: root.iconBoxSize
+                            Layout.preferredHeight: root.iconBoxSize
                             opacity: rowCard.isHidden ? 0.52 : 1.0
 
                             Image {
@@ -900,14 +1068,14 @@ Item {
                                 readonly property bool shouldShow: !listIconBox.thumbReady && !listIconBox.videoThumbPending && status === Image.Ready
 
                                 anchors.centerIn: parent
-                                width: Tokens.dp(26)
-                                height: Tokens.dp(26)
+                                width: Math.round(Tokens.dp(26 * root.contentScale))
+                                height: Math.round(Tokens.dp(26 * root.contentScale))
                                 asynchronous: true
                                 cache: true
                                 smooth: true
                                 fillMode: Image.PreserveAspectFit
-                                sourceSize.width: 32
-                                sourceSize.height: 32
+                                sourceSize.width: Math.max(32, Math.round(32 * root.targetContentScale))
+                                sourceSize.height: Math.max(32, Math.round(32 * root.targetContentScale))
                                 opacity: shouldShow ? 1 : 0
                                 visible: opacity > 0
 
@@ -967,9 +1135,9 @@ Item {
                                     cache: false
                                     smooth: true
                                     fillMode: Image.PreserveAspectCrop
-                                    sourceSize.width: 48
-                                    sourceSize.height: 48
-                                    source: (rowCard.isThumbnailable && rowCard.size > 0)
+                                    sourceSize.width: Math.max(48, Math.round(48 * root.targetContentScale))
+                                    sourceSize.height: Math.max(48, Math.round(48 * root.targetContentScale))
+                                    source: listIconBox.allowThumb
                                         ? ("image://nest-thumb/" + encodeURIComponent(rowCard.path)
                                            + "?s=" + rowCard.size
                                            + "&m=" + (rowCard.modified ? rowCard.modified.getTime() : 0))
@@ -978,10 +1146,10 @@ Item {
 
                                 StyledRect {
                                     anchors.centerIn: parent
-                                    width: Tokens.dp(16)
-                                    height: Tokens.dp(16)
+                                    width: Math.round(Tokens.dp(16 * Math.max(0.85, root.contentScale)))
+                                    height: Math.round(Tokens.dp(16 * Math.max(0.85, root.contentScale)))
                                     radius: Tokens.rounding.full
-                                    visible: (rowCard.isVideo || rowCard.isAudio) && listIconBox.thumbReady
+                                    visible: AppController.showMediaBadges && (rowCard.isVideo || rowCard.isAudio) && listIconBox.thumbReady
                                     color: Qt.alpha("#000000", 0.58)
 
                                     MaterialIcon {
@@ -1021,7 +1189,8 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: Math.min(implicitWidth, Math.max(0, nameBox.width
                                         - (extLbl.visible ? extLbl.implicitWidth : 0)
-                                        - (symIcon.visible ? (symIcon.implicitWidth + 4) : 0)))
+                                        - (symIcon.visible ? (symIcon.implicitWidth + 4) : 0)
+                                        - (treeChevronBtn.visible ? (treeChevronBtn.width + Tokens.dp(4)) : 0)))
                                     textFormat: hasMatch ? Text.StyledText : Text.PlainText
                                     text: hasMatch
                                         ? root.highlightSliceHtml(parent.baseText, 0, parent.matchStart, parent.matchEnd, String(parent.hlCol))
@@ -1061,6 +1230,68 @@ Item {
                                     fontStyle: Tokens.font.icon.small
                                     color: Colours.palette.m3primary
                                 }
+
+                                Item {
+                                    width: Tokens.dp(4)
+                                    height: 1
+                                    visible: treeChevronBtn.visible
+                                }
+
+                                StyledRect {
+                                    id: treeChevronBtn
+
+                                    readonly property bool shown: rowCard.isExpanded || rowState.containsMouse || treeBtnState.containsMouse
+
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: root.treeActive && rowCard.isDir && rowCard.hasChildren && !rowCard.isRenaming
+                                    width: Tokens.dp(24)
+                                    height: Tokens.dp(24)
+                                    radius: Tokens.rounding.full
+                                    color: rowCard.isExpanded
+                                        ? Qt.alpha(Colours.palette.m3primary, rowCard.selected ? 0.16 : 0.12)
+                                        : "transparent"
+                                    opacity: shown ? 1 : 0
+                                    enabled: shown
+
+                                    Behavior on opacity {
+                                        NumberAnimation {
+                                            duration: Tokens.animationsEnabled ? 150 : 0
+                                            easing.type: Easing.OutCubic
+                                        }
+                                    }
+
+                                    StateLayer {
+                                        id: treeBtnState
+
+                                        radius: parent.radius
+                                        acceptedButtons: Qt.LeftButton
+                                        hoverEnabled: true
+                                        color: rowCard.isExpanded ? Colours.palette.m3primary : (rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface)
+                                        onPressed: mouse => {
+                                            mouse.accepted = true;
+                                            press(mouse.x, mouse.y);
+                                        }
+                                        onClicked: mouse => {
+                                            mouse.accepted = true;
+                                            root.fileModel.toggleExpanded(rowCard.index);
+                                        }
+                                    }
+
+                                    MaterialIcon {
+                                        anchors.centerIn: parent
+                                        text: "chevron_right"
+                                        fontStyle: Tokens.font.icon.small
+                                        color: rowCard.isExpanded ? Colours.palette.m3primary : (rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant)
+                                        rotation: rowCard.isExpanded ? 90 : 0
+
+                                        Behavior on rotation {
+                                            NumberAnimation {
+                                                duration: Tokens.animationsEnabled ? 180 : 0
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             Loader {
@@ -1089,40 +1320,36 @@ Item {
                             }
                         }
 
-                        StyledText {
-                            visible: AppController.showFileTypeColumn
-                            Layout.preferredWidth: root.colTypeWidth
-                            leftPadding: 6
-                            rightPadding: 6
-                            horizontalAlignment: Text.AlignHCenter
-                            text: AppController.showFileTypeColumn ? rowCard.mimeDescription : ""
-                            font: Tokens.font.label.small
-                            color: rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
-                            elide: Text.ElideRight
-                        }
+                        Repeater {
+                            model: root.visibleCols
 
-                        StyledText {
-                            Layout.preferredWidth: root.colSizeWidth
-                            leftPadding: 4
-                            rightPadding: 4
-                            horizontalAlignment: Text.AlignHCenter
-                            text: rowCard.formattedSize
-                            font: Tokens.font.mono.small
-                            color: rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
-                        }
+                            StyledText {
+                                required property int index
+                                required property var modelData
+                                readonly property string colId: String(modelData.id || "")
 
-                        StyledText {
-                            Layout.preferredWidth: root.colDateWidth
-                            leftPadding: 4
-                            horizontalAlignment: Text.AlignRight
-                            text: rowCard.formattedDate
-                            font: Tokens.font.label.small
-                            color: rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3outline
-                            elide: Text.ElideRight
+                                Layout.preferredWidth: root.metaColWidth
+                                leftPadding: 0
+                                rightPadding: 0
+                                horizontalAlignment: root.colAlignment(index, root.visibleCols.length)
+                                text: {
+                                    if (colId === "size")
+                                        return rowCard.formattedSize;
+                                    if (colId === "type")
+                                        return rowCard.mimeDescription;
+                                    return rowCard.formattedDate;
+                                }
+                                font: colId === "size" ? Tokens.font.mono.small : Tokens.font.label.small
+                                color: rowCard.selected
+                                    ? Colours.palette.m3onSecondaryContainer
+                                    : (colId === "size" ? Colours.palette.m3onSurfaceVariant : Colours.palette.m3outline)
+                                elide: Text.ElideRight
+                            }
                         }
                     }
                 }
             }
+        }
 
             StyledScrollBar {
                 flickable: listView

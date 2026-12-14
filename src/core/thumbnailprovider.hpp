@@ -8,6 +8,8 @@
 #include <qstringlist.h>
 #include <qthreadpool.h>
 
+#include <memory>
+
 namespace nest::core {
 
 class IconProvider : public QQuickImageProvider {
@@ -58,13 +60,22 @@ private:
 
 class ThumbnailProvider : public QQuickAsyncImageProvider {
 public:
+    struct CacheStore {
+        QMutex mutex;
+        QCache<QString, QImage> memCache;
+        QCache<QString, bool> missCache;
+    };
+
     ThumbnailProvider();
     ~ThumbnailProvider() override;
 
     QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
+    static void trimCaches();
+    static void setMaxCacheBytes(qsizetype bytes);
 
 private:
     QThreadPool m_pool;
+    std::shared_ptr<CacheStore> m_store;
 };
 
 } // namespace nest::core

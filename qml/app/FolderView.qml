@@ -24,6 +24,8 @@ Item {
     property real pendingMotionX: 0
     property real pendingMotionY: 0
     property bool hasPendingMotion: false
+    property bool pendingFocusOnLoad: false
+    property bool canAutoFocusView: true
     property bool showLoader: false
 
     signal contextMenuRequested(real winX, real winY, int index)
@@ -35,10 +37,40 @@ Item {
     signal openArchiveEntryRequested(string archivePath, string innerPath, string name)
     signal openArchiveRequested(string archivePath)
     signal openFolderInNewTabRequested(string path)
+    signal openFileInNewTabRequested(var entry)
     signal pickerEntryHighlighted(string path, string name, bool isDir)
+    signal scaleNoticeRequested(string text)
 
     readonly property FileModel activeModel: tabModel.activeModel
     readonly property bool typeAheadActive: viewLoader.item ? Boolean(viewLoader.item.typeAheadQuery && viewLoader.item.typeAheadQuery.length > 0) : false
+
+    function syncTreeEnabled(): void {
+        if (root.activeModel)
+            root.activeModel.treeEnabled = AppController.treeViewEnabled && root.tabModel.activeViewMode === "list";
+    }
+
+    function focusViewIfSafe(): void {
+        if (!root.visible || !root.enabled || !root.canAutoFocusView || root.renamingPath.length > 0 || !viewLoader.item)
+            return;
+        // qmllint disable missing-property
+        if (typeof viewLoader.item.focusListOrGrid === "function")
+            viewLoader.item.focusListOrGrid();
+        // qmllint enable missing-property
+    }
+
+    onActiveModelChanged: {
+        syncTreeEnabled();
+        Qt.callLater(focusViewIfSafe);
+    }
+    onVisibleChanged: if (visible) Qt.callLater(focusViewIfSafe)
+    onCanAutoFocusViewChanged: if (canAutoFocusView) Qt.callLater(focusViewIfSafe)
+
+    Connections {
+        target: AppController
+        function onSettingsChanged(): void {
+            root.syncTreeEnabled();
+        }
+    }
 
     Connections {
         target: root.activeModel
@@ -57,7 +89,7 @@ Item {
                 root.hasPendingMotion = false;
                 root.triggerPageMotion(root.pendingMotionX, root.pendingMotionY);
             } else if (pageCanvas.opacity < 0.99 && !pageAnim.running) {
-                root.triggerPageMotion(0, 16);
+                root.triggerPageMotion(0, Tokens.padding.large);
             }
         }
 
@@ -268,8 +300,10 @@ Item {
         function onNavigationTriggered(direction: int): void {
             root.renamingPath = "";
             root.lastTrackedViewMode = root.tabModel.activeViewMode;
-            const dx = direction > 0 ? 34 : (direction < 0 ? -34 : 0);
-            const dy = direction === 0 ? 22 : 0;
+            root.syncTreeEnabled();
+            Qt.callLater(root.focusViewIfSafe);
+            const dx = direction > 0 ? Tokens.dp(24) : (direction < 0 ? -Tokens.dp(24) : 0);
+            const dy = direction === 0 ? Tokens.padding.large : 0;
             if (root.activeModel && root.activeModel.loading) {
                 root.pendingMotionX = dx;
                 root.pendingMotionY = dy;
@@ -283,10 +317,11 @@ Item {
         }
 
         function onActiveStateChanged(): void {
+            root.syncTreeEnabled();
             if (root.tabModel.activeViewMode !== root.lastTrackedViewMode) {
                 root.lastTrackedViewMode = root.tabModel.activeViewMode;
                 if (!pageAnim.running)
-                    root.triggerPageMotion(0, 18);
+                    root.triggerPageMotion(0, Tokens.padding.large);
             }
         }
     }
@@ -306,13 +341,13 @@ Item {
             target: pageCanvas
             property: "opacity"
             to: 1
-            type: Anim.SlowEffects
+            type: Anim.DefaultEffects
         }
         Anim {
             target: pageTranslate
             properties: "x,y"
             to: 0
-            type: Anim.FastSpatial
+            type: Anim.DefaultEffects
         }
     }
 
@@ -330,6 +365,7 @@ Item {
                 id: pageCanvas
 
                 anchors.fill: parent
+                layer.enabled: opacity < 1
                 transform: Translate {
                     id: pageTranslate
                     x: 0
@@ -343,6 +379,7 @@ Item {
                     focus: true
                     active: root.activeModel !== null
                     sourceComponent: root.tabModel.activeViewMode === "list" ? listComp : gridComp
+                    onLoaded: Qt.callLater(root.focusViewIfSafe)
                 }
             }
 
@@ -358,8 +395,13 @@ Item {
                     contextTargetIndex: root.contextTargetIndex
                     onItemActivated: (idx, entry) => root.activateEntry(idx, entry)
                     onItemMiddleClicked: (idx, entry) => {
-                        if (entry && entry.isDir && !root.blockFileActivation && root.pickerMode === "")
+                        if (!entry || root.blockFileActivation || root.pickerMode !== "")
+                            return;
+                        if (entry.isDir) {
                             root.openFolderInNewTabRequested(String(entry.path || ""));
+                        } else if (root.activeModel && !root.activeModel.isTrash && !root.activeModel.isArchive) {
+                            root.openFileInNewTabRequested(entry);
+                        }
                     }
                     onContextMenuRequested: (wx, wy, idx) => root.contextMenuRequested(wx, wy, idx)
                     onRenameCommitted: (p, newName) => {
@@ -369,6 +411,7 @@ Item {
                     }
                     onRenameCancelled: root.renamingPath = ""
                     onFilesDropped: (paths, targetDir, copyMode) => root.handleDrop(paths, targetDir, copyMode)
+                    onScaleNoticeRequested: msg => root.scaleNoticeRequested(msg)
                 }
             }
 
@@ -384,8 +427,13 @@ Item {
                     contextTargetIndex: root.contextTargetIndex
                     onItemActivated: (idx, entry) => root.activateEntry(idx, entry)
                     onItemMiddleClicked: (idx, entry) => {
-                        if (entry && entry.isDir && !root.blockFileActivation && root.pickerMode === "")
+                        if (!entry || root.blockFileActivation || root.pickerMode !== "")
+                            return;
+                        if (entry.isDir) {
                             root.openFolderInNewTabRequested(String(entry.path || ""));
+                        } else if (root.activeModel && !root.activeModel.isTrash && !root.activeModel.isArchive) {
+                            root.openFileInNewTabRequested(entry);
+                        }
                     }
                     onContextMenuRequested: (wx, wy, idx) => root.contextMenuRequested(wx, wy, idx)
                     onRenameCommitted: (p, newName) => {
@@ -396,6 +444,7 @@ Item {
                     onRenameCancelled: root.renamingPath = ""
                     onFilesDropped: (paths, targetDir, copyMode) => root.handleDrop(paths, targetDir, copyMode)
                     onGoUpRequested: root.tabModel.goUp(true)
+                    onScaleNoticeRequested: msg => root.scaleNoticeRequested(msg)
                 }
             }
 

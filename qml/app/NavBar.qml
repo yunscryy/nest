@@ -88,6 +88,39 @@ RowLayout {
 
     signal crumbContextRequested(real winX, real winY, string path, string label)
     signal overflowMenuRequested(real winX, real winY)
+    signal scaleNoticeRequested(string text)
+    signal toggleSidebarRequested()
+    signal newTabRequested()
+
+    property bool showCompactTabControls: false
+    property bool showSidebarToggle: false
+    property bool sidebarHidden: false
+
+    function currentScalePercent(): int {
+        return (root.tabModel && root.tabModel.activeViewMode === "list")
+            ? AppController.listScale
+            : AppController.gridScale;
+    }
+
+    function stepScale(delta: int): void {
+        const isList = root.tabModel && root.tabModel.activeViewMode === "list";
+        const cur = isList ? AppController.listScale : AppController.gridScale;
+        const next = Math.max(70, Math.min(160, Math.round((cur + delta) / 10) * 10));
+        if (isList)
+            AppController.listScale = next;
+        else
+            AppController.gridScale = next;
+        root.scaleNoticeRequested(next + "%");
+    }
+
+    function resetScale(): void {
+        const isList = root.tabModel && root.tabModel.activeViewMode === "list";
+        if (isList)
+            AppController.listScale = 100;
+        else
+            AppController.gridScale = 100;
+        root.scaleNoticeRequested("100%");
+    }
 
     function hitTestDropTarget(wx: real, wy: real): var {
         if (root.editingPath || root.searchOpen)
@@ -191,18 +224,87 @@ RowLayout {
         }
     }
 
-    spacing: Tokens.spacing.small
-    implicitHeight: 40
+    spacing: Tokens.dp(5)
+    implicitHeight: Tokens.dp(38)
+
+    DragHandler {
+        target: null
+        enabled: !AppController.nativeTilingWm
+        dragThreshold: 4
+        onActiveChanged: {
+            if (active) {
+                const w = root.Window.window;
+                if (w)
+                    w.startSystemMove();
+            }
+        }
+    }
+
+    Item {
+        id: compactLeftWrap
+
+        readonly property bool shown: root.showCompactTabControls && root.showSidebarToggle
+        readonly property real naturalW: Tokens.dp(34) + Tokens.dp(5) + 1
+
+        visible: Layout.preferredWidth > 0.5 || opacity > 0.01
+        enabled: shown
+        clip: true
+        opacity: shown ? 1 : 0
+        Layout.alignment: Qt.AlignVCenter
+        Layout.preferredWidth: shown ? naturalW : 0
+        Layout.preferredHeight: Tokens.dp(34)
+        Layout.rightMargin: shown ? 0 : -root.spacing
+
+        Behavior on Layout.preferredWidth {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+        }
+        Behavior on Layout.rightMargin {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+        }
+        Behavior on opacity {
+            Anim {
+                type: Anim.FastEffects
+            }
+        }
+
+        Row {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Tokens.dp(5)
+
+            IconButton {
+                implicitWidth: Tokens.dp(34)
+                implicitHeight: Tokens.dp(34)
+                padding: 0
+                icon: root.sidebarHidden ? "arrow_right" : "arrow_left"
+                type: IconButton.Text
+                isRound: true
+                label.fill: 1
+                font: Tokens.font.icon.size(20 * Tokens.uiScale).build()
+                inactiveOnColour: hovered ? Colours.palette.m3onSurface : Colours.palette.m3onSurfaceVariant
+                onClicked: root.toggleSidebarRequested()
+            }
+
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 1
+                height: Tokens.dp(18)
+                color: Qt.alpha(Colours.palette.m3outlineVariant, 0.45)
+            }
+        }
+    }
 
     // History Back / Forward (M3E ButtonRow)
     ButtonRow {
         spacing: 2
 
         IconButton {
-            implicitWidth: 34
-            implicitHeight: 34
+            implicitWidth: Tokens.dp(34)
+            implicitHeight: Tokens.dp(34)
             padding: 0
-            font: Tokens.font.icon.size(18).build()
+            font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
             icon: "arrow_back"
             type: IconButton.Text
             isRound: true
@@ -211,10 +313,10 @@ RowLayout {
         }
 
         IconButton {
-            implicitWidth: 34
-            implicitHeight: 34
+            implicitWidth: Tokens.dp(34)
+            implicitHeight: Tokens.dp(34)
             padding: 0
-            font: Tokens.font.icon.size(18).build()
+            font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
             icon: "arrow_forward"
             type: IconButton.Text
             isRound: true
@@ -226,7 +328,7 @@ RowLayout {
     // Center Bar: Concentric Breadcrumbs / Inline Path Editor OR Expandable M3E Search
     Item {
         Layout.fillWidth: true
-        implicitHeight: 38
+        implicitHeight: Tokens.dp(36)
 
         // Breadcrumbs + Path Edit Capsule
         StyledRect {
@@ -238,7 +340,7 @@ RowLayout {
             opacity: root.searchOpen ? 0 : 1
             scale: root.searchOpen ? 0.97 : 1.0
             radius: root.editingPath ? Tokens.rounding.large : Tokens.rounding.full
-            color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+            color: Colours.tPalette.m3surfaceContainer
             border.width: root.editingPath ? 1.5 : 0
             border.color: Colours.palette.m3primary
 
@@ -263,9 +365,9 @@ RowLayout {
             RowLayout {
                 visible: !root.editingPath
                 anchors.fill: parent
-                anchors.leftMargin: 4
-                anchors.rightMargin: 4
-                spacing: 4
+                anchors.leftMargin: Tokens.dp(3)
+                anchors.rightMargin: Tokens.dp(3)
+                spacing: Tokens.dp(2)
 
                 HorizontalFadeFlickable {
                     id: crumbFlick
@@ -278,11 +380,21 @@ RowLayout {
                     onContentWidthChanged: contentX = Math.max(0, contentWidth - width)
                     onWidthChanged: contentX = Math.max(0, contentWidth - width)
 
+                    MouseArea {
+                        x: 0
+                        y: 0
+                        width: crumbFlick.contentWidth
+                        height: crumbFlick.height
+                        z: -1
+                        cursorShape: Qt.IBeamCursor
+                        onClicked: root.enterPathEdit()
+                    }
+
                     Row {
                         id: crumbRow
 
                         height: crumbFlick.height
-                        spacing: 2
+                        spacing: 1
 
                         Repeater {
                             id: crumbRep
@@ -300,10 +412,12 @@ RowLayout {
                                 readonly property bool isDropTarget: !crumb.modelData.isTrash && !crumb.modelData.isRecent
                                     && !crumb.modelData.isArchive && !AppController.isArchiveUri(crumb.modelData.path || "")
                                     && root.dragController !== null
-                                    && root.dragController.anyActive && root.dragController.hoveredTargetPath === crumb.modelData.path
+                                    && root.dragController.anyActive
+                                    && root.dragController.hoveredTargetZone === "crumb"
+                                    && root.dragController.hoveredTargetPath === crumb.modelData.path
 
                                 height: crumbRow.height
-                                spacing: 2
+                                spacing: 1
 
                                 StyledText {
                                     visible: crumb.index > 0
@@ -316,7 +430,7 @@ RowLayout {
                                 StyledRect {
                                     id: crumbPill
 
-                                    height: 30
+                                    height: Tokens.dp(28)
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: crumbInner.implicitWidth + crumbInner.anchors.leftMargin + crumbInner.anchors.rightMargin
                                     radius: Tokens.rounding.full
@@ -341,8 +455,7 @@ RowLayout {
                                             } else if (!crumb.isLast) {
                                                 root.tabModel.navigate(crumb.modelData.path);
                                             } else {
-                                                const pt = crumbPill.mapToItem(null, 0, crumbPill.height + 4);
-                                                root.crumbContextRequested(pt.x, pt.y, crumb.modelData.path, crumb.modelData.label);
+                                                root.enterPathEdit();
                                             }
                                         }
                                     }
@@ -351,9 +464,9 @@ RowLayout {
                                         id: crumbInner
 
                                         anchors.fill: parent
-                                        anchors.leftMargin: crumb.showLabel ? 8 : 6
-                                        anchors.rightMargin: crumb.showLabel ? 8 : 6
-                                        spacing: 6
+                                        anchors.leftMargin: crumb.showLabel ? Tokens.dp(6) : Tokens.dp(5)
+                                        anchors.rightMargin: crumb.showLabel ? Tokens.dp(6) : Tokens.dp(5)
+                                        spacing: Tokens.dp(4)
 
                                         MaterialIcon {
                                             visible: crumb.hasIcon
@@ -372,7 +485,7 @@ RowLayout {
                                                 return "home";
                                             }
                                             fill: 1
-                                            fontStyle: Tokens.font.icon.size(16).build()
+                                            fontStyle: Tokens.font.icon.size(16 * Tokens.uiScale).build()
                                             color: crumb.isLast ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
                                         }
 
@@ -401,15 +514,15 @@ RowLayout {
                 }
 
                 IconButton {
-                    implicitWidth: 30
-                    implicitHeight: 30
+                    implicitWidth: Tokens.dp(28)
+                    implicitHeight: Tokens.dp(28)
                     padding: 0
-                    font: Tokens.font.icon.size(16).build()
-                    icon: "edit"
+                    font: Tokens.font.icon.size(16 * Tokens.uiScale).build()
+                    icon: "search"
                     type: IconButton.Text
                     isRound: true
                     inactiveOnColour: Colours.palette.m3onSurfaceVariant
-                    onClicked: root.enterPathEdit()
+                    onClicked: root.openSearch()
                 }
             }
 
@@ -498,9 +611,9 @@ RowLayout {
                 StyledRect {
                     anchors.fill: parent
                     radius: parent.radius
-                    color: Colours.palette.m3surfaceContainerHigh
+                    color: Colours.palette.m3surfaceContainerLow
                     border.width: 1
-                    border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.25)
+                    border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
 
                     MouseArea {
                         anchors.fill: parent
@@ -582,7 +695,7 @@ RowLayout {
         }
 
         // Expandable M3E Search Bar Row
-        RowLayout {
+        Item {
             id: searchRow
 
             anchors.fill: parent
@@ -590,7 +703,6 @@ RowLayout {
             enabled: root.searchOpen
             opacity: root.searchOpen ? 1 : 0
             scale: root.searchOpen ? 1.0 : 0.97
-            spacing: Tokens.spacing.extraSmall
 
             Behavior on opacity {
                 Anim {
@@ -607,11 +719,13 @@ RowLayout {
             SearchBar {
                 id: searchInput
 
-                Layout.fillWidth: true
-                implicitHeight: 38
+                anchors.fill: parent
+                implicitHeight: Tokens.dp(36)
+                rightPadding: Tokens.dp(34)
+                clearIcon.visible: false
                 font: Tokens.font.body.small
                 placeholderText: Tr.empty + Tr.tr("search_placeholder")
-                bg.color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                bg.color: Colours.tPalette.m3surfaceContainer
 
                 onTextEdited: {
                     if (root.activeModel)
@@ -621,37 +735,67 @@ RowLayout {
             }
 
             IconButton {
-                implicitWidth: 36
-                implicitHeight: 36
+                anchors.right: parent.right
+                anchors.rightMargin: Tokens.dp(3)
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: Tokens.dp(28)
+                implicitHeight: Tokens.dp(28)
                 padding: 0
-                font: Tokens.font.icon.size(18).build()
+                font: Tokens.font.icon.size(16 * Tokens.uiScale).build()
                 icon: "close"
                 type: IconButton.Text
                 isRound: true
+                inactiveOnColour: Colours.palette.m3onSurfaceVariant
                 onClicked: root.closeSearch(true)
             }
         }
     }
 
-    // Compact M3E Search Trigger Button when search bar is collapsed
-    IconButton {
-        visible: !root.searchOpen
-        implicitWidth: 36
-        implicitHeight: 36
-        padding: 0
-        font: Tokens.font.icon.size(18).build()
-        icon: "search"
-        type: IconButton.Text
-        isRound: true
-        onClicked: root.openSearch()
+    // Compact New Tab Button when tab bar is auto-hidden
+    Item {
+        visible: Layout.preferredWidth > 0.5 || opacity > 0.01
+        enabled: root.showCompactTabControls
+        clip: true
+        opacity: root.showCompactTabControls ? 1 : 0
+        Layout.alignment: Qt.AlignVCenter
+        Layout.preferredWidth: root.showCompactTabControls ? Tokens.dp(34) : 0
+        Layout.preferredHeight: Tokens.dp(34)
+        Layout.leftMargin: root.showCompactTabControls ? 0 : -root.spacing
+
+        Behavior on Layout.preferredWidth {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+        }
+        Behavior on Layout.leftMargin {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+        }
+        Behavior on opacity {
+            Anim {
+                type: Anim.FastEffects
+            }
+        }
+
+        IconButton {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            implicitWidth: Tokens.dp(34)
+            implicitHeight: Tokens.dp(34)
+            padding: 0
+            font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
+            icon: "add"
+            type: IconButton.Text
+            isRound: true
+            onClicked: root.newTabRequested()
+        }
     }
 
     // Single M3E Grid / List Toggle Button (squircle proportions)
     IconButton {
-        implicitWidth: 36
-        implicitHeight: 36
+        implicitWidth: Tokens.dp(34)
+        implicitHeight: Tokens.dp(34)
         padding: 0
-        font: Tokens.font.icon.size(18).build()
+        font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
         icon: root.tabModel.activeViewMode === "grid" ? "grid_view" : "view_list"
         type: root.tabModel.activeViewMode === "grid" ? IconButton.Filled : IconButton.Tonal
         isRound: false
@@ -666,10 +810,10 @@ RowLayout {
     IconButton {
         id: optionsBtn
 
-        implicitWidth: 34
-        implicitHeight: 34
+        implicitWidth: Tokens.dp(34)
+        implicitHeight: Tokens.dp(34)
         padding: 0
-        font: Tokens.font.icon.size(18).build()
+        font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
         icon: root.hasPluginMenu ? "more_vert" : "tune"
         type: IconButton.Text
         isRound: true
@@ -773,7 +917,7 @@ RowLayout {
                 }
                 radius: Tokens.rounding.large
                 level: 3
-                implicitWidth: Tokens.dp(236)
+                implicitWidth: Tokens.dp(268)
                 implicitHeight: popCol.implicitHeight + popCol.anchors.margins * 2
 
                 transform: Scale {
@@ -815,7 +959,6 @@ RowLayout {
                             onTriggered: {
                                 if (root.activeModel)
                                     root.activeModel.sortField = FileModel.Name;
-                                optionsPopover.expanded = false;
                             }
                         }
 
@@ -826,7 +969,6 @@ RowLayout {
                             onTriggered: {
                                 if (root.activeModel)
                                     root.activeModel.sortField = FileModel.Size;
-                                optionsPopover.expanded = false;
                             }
                         }
 
@@ -837,7 +979,6 @@ RowLayout {
                             onTriggered: {
                                 if (root.activeModel)
                                     root.activeModel.sortField = FileModel.Modified;
-                                optionsPopover.expanded = false;
                             }
                         }
 
@@ -848,7 +989,6 @@ RowLayout {
                             onTriggered: {
                                 if (root.activeModel)
                                     root.activeModel.sortField = FileModel.Type;
-                                optionsPopover.expanded = false;
                             }
                         }
 
@@ -869,7 +1009,6 @@ RowLayout {
                                     root.activeModel.sortOrder = (root.activeModel.sortOrder === FileModel.Ascending)
                                         ? FileModel.Descending : FileModel.Ascending;
                                 }
-                                optionsPopover.expanded = false;
                             }
                         }
 
@@ -880,7 +1019,6 @@ RowLayout {
                             onTriggered: {
                                 if (root.activeModel)
                                     root.activeModel.foldersFirst = !root.activeModel.foldersFirst;
-                                optionsPopover.expanded = false;
                             }
                         }
 
@@ -891,7 +1029,105 @@ RowLayout {
                             onTriggered: {
                                 if (root.activeModel)
                                     root.activeModel.showHidden = !root.activeModel.showHidden;
-                                optionsPopover.expanded = false;
+                            }
+                        }
+
+                        Rectangle {
+                            visible: AppController.folderViewMode === "global" && root.tabModel.activePath.length > 0
+                            Layout.fillWidth: true
+                            Layout.topMargin: Tokens.spacing.extraSmall
+                            Layout.bottomMargin: Tokens.spacing.extraSmall
+                            implicitHeight: 1
+                            color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+                        }
+
+                        PopOptionRow {
+                            visible: AppController.folderViewMode === "global" && root.tabModel.activePath.length > 0
+                            iconName: "push_pin"
+                            textLabel: Tr.empty + Tr.tr("remember_for_folder")
+                            active: root.tabModel ? root.tabModel.currentFolderRemembered : false
+                            onTriggered: {
+                                if (root.tabModel)
+                                    root.tabModel.toggleRememberCurrentFolder();
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.topMargin: Tokens.spacing.extraSmall
+                            Layout.bottomMargin: Tokens.spacing.extraSmall
+                            implicitHeight: 1
+                            color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+                        }
+
+                        Item {
+                            Layout.fillWidth: true
+                            implicitHeight: Tokens.dp(34)
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: Tokens.padding.small
+                                anchors.rightMargin: Tokens.padding.small
+                                spacing: Tokens.spacing.extraSmall
+
+                                MaterialIcon {
+                                    text: "zoom_in"
+                                    fontStyle: Tokens.font.icon.small
+                                    color: Colours.palette.m3onSurfaceVariant
+                                }
+
+                                StyledText {
+                                    Layout.fillWidth: true
+                                    text: Tr.empty + Tr.tr("view_scale")
+                                    font: Tokens.font.body.small
+                                    color: Colours.palette.m3onSurface
+                                    elide: Text.ElideRight
+                                }
+
+                                IconButton {
+                                    implicitWidth: Tokens.dp(26)
+                                    implicitHeight: Tokens.dp(26)
+                                    padding: 0
+                                    font: Tokens.font.icon.size(16 * Tokens.uiScale).build()
+                                    icon: "remove"
+                                    type: IconButton.Text
+                                    isRound: true
+                                    disabled: root.currentScalePercent() <= 70
+                                    onClicked: root.stepScale(-10)
+                                }
+
+                                StyledRect {
+                                    implicitHeight: Tokens.dp(24)
+                                    implicitWidth: Math.max(Tokens.dp(42), scaleValLbl.implicitWidth + Tokens.padding.small)
+                                    radius: Tokens.rounding.full
+                                    color: Colours.palette.m3surfaceContainerHighest
+
+                                    StateLayer {
+                                        radius: parent.radius
+                                        onClicked: root.resetScale()
+                                    }
+
+                                    StyledText {
+                                        id: scaleValLbl
+
+                                        anchors.centerIn: parent
+                                        text: root.currentScalePercent() + "%"
+                                        font: Tokens.font.mono.small
+                                        color: Colours.palette.m3onSurface
+                                    }
+                                }
+
+                                IconButton {
+                                    implicitWidth: Tokens.dp(26)
+                                    implicitHeight: Tokens.dp(26)
+                                    padding: 0
+                                    font: Tokens.font.icon.size(16 * Tokens.uiScale).build()
+                                    icon: "add"
+                                    type: IconButton.Text
+                                    isRound: true
+                                    disabled: root.currentScalePercent() >= 160
+                                    onClicked: root.stepScale(10)
+                                }
                             }
                         }
                     }

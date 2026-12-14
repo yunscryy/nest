@@ -33,6 +33,7 @@ public:
     [[nodiscard]] bool playing() const { return m_playing; }
     void setPlaying(bool playing);
     [[nodiscard]] QVariantList values() const;
+    [[nodiscard]] const std::array<qreal, kBarCount>& rawBars() const { return m_bars; }
     Q_INVOKABLE QAudioBufferOutput* ensureOutput();
     Q_INVOKABLE void releaseOutput();
 
@@ -50,6 +51,9 @@ private:
     QTimer m_decayTimer;
     std::array<qreal, kBarCount> m_bars{};
     std::array<qreal, kBarCount> m_targets{};
+    std::array<double, 512> m_hannWindow{};
+    std::array<std::pair<int, int>, kBarCount> m_binRanges{};
+    int m_cachedSampleRate = 0;
     std::vector<double> m_monoBuf;
     std::vector<std::complex<double>> m_fftBuf;
     bool m_active = false;

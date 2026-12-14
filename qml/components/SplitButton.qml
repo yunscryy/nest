@@ -22,6 +22,7 @@ Row {
     property alias menuItems: menu.items
     property alias active: menu.active
     property alias expanded: menu.expanded
+    property alias maxMenuHeight: menu.maxHeight
     readonly property alias menu: menu
     readonly property alias iconLabel: iconLabel
     readonly property alias label: label

@@ -173,6 +173,11 @@ MouseArea {
                             color: menuEntry.isDestructive ? Colours.palette.m3error : Colours.palette.m3onSurface
                             onClicked: {
                                 if (menuEntry.hasChildren) {
+                                    if (typeof menuEntry.modelData.action === "function") {
+                                        root.close();
+                                        menuEntry.modelData.action();
+                                        return;
+                                    }
                                     const pt = menuEntry.mapToItem(root, 0, 0);
                                     root.openSubAnchorY = pt.y;
                                     root.openSubIndex = (root.openSubIndex === menuEntry.index) ? -1 : menuEntry.index;

@@ -36,6 +36,10 @@ class PropertiesHelper : public QObject {
     Q_PROPERTY(bool canToggleExecutable READ canToggleExecutable NOTIFY changed)
     Q_PROPERTY(bool calculating READ calculating NOTIFY sizeChanged)
     Q_PROPERTY(QString targetPath READ targetPath NOTIFY changed)
+    Q_PROPERTY(QString sha256Hash READ sha256Hash NOTIFY hashesChanged)
+    Q_PROPERTY(QString md5Hash READ md5Hash NOTIFY hashesChanged)
+    Q_PROPERTY(bool hashesLoading READ hashesLoading NOTIFY hashesChanged)
+    Q_PROPERTY(bool hashesCalculated READ hashesCalculated NOTIFY hashesChanged)
 
 public:
     explicit PropertiesHelper(QObject* parent = nullptr);
@@ -64,10 +68,15 @@ public:
     [[nodiscard]] bool canToggleExecutable() const { return m_canToggleExecutable; }
     [[nodiscard]] bool calculating() const { return m_calculating; }
     [[nodiscard]] QString targetPath() const { return m_targetPath; }
+    [[nodiscard]] QString sha256Hash() const { return m_sha256Hash; }
+    [[nodiscard]] QString md5Hash() const { return m_md5Hash; }
+    [[nodiscard]] bool hashesLoading() const { return m_hashesLoading; }
+    [[nodiscard]] bool hashesCalculated() const { return m_hashesCalculated; }
 
     static QVariantList extractMetadataSync(const QString& path, const QString& mimeType);
 
     Q_INVOKABLE void inspect(const QStringList& paths);
+    Q_INVOKABLE void calculateHashes();
     Q_INVOKABLE bool setExecutable(bool exec);
     Q_INVOKABLE bool setPermissionBit(int bit, bool enabled);
     Q_INVOKABLE void cancel();
@@ -76,6 +85,7 @@ signals:
     void changed();
     void sizeChanged();
     void metadataChanged();
+    void hashesChanged();
 
 private:
     void startSizeCalculation(const QStringList& paths);
@@ -108,6 +118,11 @@ private:
 
     quint64 m_generation = 0;
     quint64 m_metaGen = 0;
+    quint64 m_hashGen = 0;
+    QString m_sha256Hash;
+    QString m_md5Hash;
+    bool m_hashesLoading = false;
+    bool m_hashesCalculated = false;
     std::shared_ptr<std::atomic_bool> m_cancelFlag;
 };
 

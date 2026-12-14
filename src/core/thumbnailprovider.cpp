@@ -8,6 +8,7 @@
 #include <qguiapplication.h>
 #include <qicon.h>
 #include <qimagereader.h>
+#include <qmetaobject.h>
 #include <qmimedatabase.h>
 #include <qpainter.h>
 #include <qpalette.h>
@@ -19,6 +20,7 @@
 #include <qstandardpaths.h>
 #include <qsvgrenderer.h>
 #include <qtemporaryfile.h>
+#include <qthread.h>
 #include <qurl.h>
 #include <qurlquery.h>
 
@@ -757,14 +759,36 @@ QImage IconProvider::loadIconUnencoded(const QString& iconName, int w, int h,
 
 namespace {
 
+const std::shared_ptr<ThumbnailProvider::CacheStore>& sharedThumbStore() {
+    static const std::shared_ptr<ThumbnailProvider::CacheStore> s_store = []() {
+        auto s = std::make_shared<ThumbnailProvider::CacheStore>();
+        s->memCache.setMaxCost(16 * 1024 * 1024);
+        s->missCache.setMaxCost(512);
+        return s;
+    }();
+    return s_store;
+}
+
 class ThumbResponse : public QQuickImageResponse {
 public:
-    explicit ThumbResponse(QString path, QSize requestedSize, QThreadPool* pool)
+    ThumbResponse(QImage readyImage, QString error)
+        : m_image(std::move(readyImage))
+        , m_error(std::move(error)) {
+        QMetaObject::invokeMethod(this, [this]() {
+            emit finished();
+        }, Qt::QueuedConnection);
+    }
+
+    explicit ThumbResponse(QString path, QString cacheKey, QSize requestedSize, QThreadPool* pool,
+        std::shared_ptr<ThumbnailProvider::CacheStore> store)
         : m_path(std::move(path))
+        , m_cacheKey(std::move(cacheKey))
         , m_requestedSize(requestedSize)
-        , m_cancelled(std::make_shared<std::atomic_bool>(false)) {
-        m_pool = pool;
-        pool->start([this, cancelled = m_cancelled, path = m_path, req = m_requestedSize]() {
+        , m_cancelled(std::make_shared<std::atomic_bool>(false))
+        , m_pool(pool)
+        , m_store(std::move(store)) {
+        pool->start([this, cancelled = m_cancelled, path = m_path, cacheKey = m_cacheKey,
+                     req = m_requestedSize, store = m_store]() {
             if (cancelled->load()) {
                 finish(QImage(), QStringLiteral("Cancelled"));
                 return;
@@ -775,8 +799,19 @@ public:
                 return;
             }
             if (img.isNull()) {
+                if (store) {
+                    QMutexLocker lock(&store->mutex);
+                    store->missCache.insert(cacheKey, new bool(true));
+                }
                 finish(QImage(), QStringLiteral("Unavailable"));
             } else {
+                if (store) {
+                    const qsizetype bytes = std::max<qsizetype>(1, img.sizeInBytes());
+                    QMutexLocker lock(&store->mutex);
+                    store->missCache.remove(cacheKey);
+                    if (bytes <= store->memCache.maxCost())
+                        store->memCache.insert(cacheKey, new QImage(img), bytes);
+                }
                 finish(std::move(img), QString());
             }
         });
@@ -788,7 +823,10 @@ public:
 
     QString errorString() const override { return m_error; }
 
-    void cancel() override { m_cancelled->store(true); }
+    void cancel() override {
+        if (m_cancelled)
+            m_cancelled->store(true);
+    }
 
 private:
     void finish(QImage img, QString err) {
@@ -957,28 +995,55 @@ private:
     }
 
     QString m_path;
+    QString m_cacheKey;
     QSize m_requestedSize;
     std::shared_ptr<std::atomic_bool> m_cancelled;
     QThreadPool* m_pool = nullptr;
+    std::shared_ptr<ThumbnailProvider::CacheStore> m_store;
     QImage m_image;
     QString m_error;
 };
 
 } // namespace
 
-ThumbnailProvider::ThumbnailProvider() {
-    m_pool.setMaxThreadCount(4);
+ThumbnailProvider::ThumbnailProvider()
+    : m_store(sharedThumbStore()) {
+    m_pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount(), 4, 8));
 }
 
 ThumbnailProvider::~ThumbnailProvider() {
     m_pool.waitForDone(1500);
 }
 
+void ThumbnailProvider::trimCaches() {
+    const auto& store = sharedThumbStore();
+    QMutexLocker lock(&store->mutex);
+    store->memCache.clear();
+    store->missCache.clear();
+}
+
+void ThumbnailProvider::setMaxCacheBytes(qsizetype bytes) {
+    const auto& store = sharedThumbStore();
+    QMutexLocker lock(&store->mutex);
+    store->memCache.setMaxCost(std::max<qsizetype>(1024 * 1024, bytes));
+}
+
 QQuickImageResponse* ThumbnailProvider::requestImageResponse(const QString& id, const QSize& requestedSize) {
     const int qIdx = id.indexOf(QLatin1Char('?'));
     const QString rawPath = qIdx >= 0 ? id.left(qIdx) : id;
     const QString decodedPath = QUrl::fromPercentEncoding(rawPath.toUtf8());
-    return new ThumbResponse(decodedPath, requestedSize, &m_pool);
+    const int targetPx = std::clamp(std::max(requestedSize.width(), requestedSize.height()), 96, 256);
+    const QString cacheKey = id + QLatin1Char('@') + QString::number(targetPx);
+
+    if (m_store) {
+        QMutexLocker lock(&m_store->mutex);
+        if (const QImage* cached = m_store->memCache.object(cacheKey))
+            return new ThumbResponse(*cached, QString());
+        if (m_store->missCache.contains(cacheKey))
+            return new ThumbResponse(QImage(), QStringLiteral("Unavailable"));
+    }
+
+    return new ThumbResponse(decodedPath, cacheKey, requestedSize, &m_pool, m_store);
 }
 
 } // namespace nest::core

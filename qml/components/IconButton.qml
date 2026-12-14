@@ -35,7 +35,6 @@ ButtonBase {
         id: label
 
         anchors.centerIn: parent
-        anchors.verticalCenterOffset: 1
         color: root.onColour
         fontStyle: root.font
         fill: !root.isToggle || root.internalChecked ? 1 : 0

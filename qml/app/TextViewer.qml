@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Window
 import Nest.Core
 import Nest.Components
 
@@ -10,6 +11,8 @@ Item {
 
     property bool open: false
     property bool standalone: false
+    property bool hideBackButton: false
+    property bool closeTabMode: false
     property real topRightReserve: 0
     property real topHeaderTopMargin: Tokens.padding.medium
 
@@ -160,7 +163,7 @@ Item {
     }
 
     function startEditing(): void {
-        if (!open || readOnlyFile || loadError.length > 0)
+        if (!open || (readOnlyFile && !AppController.hasPkexec) || loadError.length > 0)
             return;
         editing = true;
         Qt.callLater(() => textEdit.forceActiveFocus());
@@ -279,7 +282,7 @@ Item {
     }
 
     function saveFile(): bool {
-        if (!open || !editing || readOnlyFile || loadError.length > 0)
+        if (!open || !editing || (readOnlyFile && !AppController.hasPkexec) || loadError.length > 0)
             return false;
         const payload = textEdit.text;
         const res = AppController.writeTextFile(filePath, payload);
@@ -289,6 +292,8 @@ Item {
             toastRequested(Tr.tr("text_saved_toast"));
             return true;
         }
+        if (res.cancelled)
+            return false;
         errorRequested(String(res.error || Tr.tr("text_save_error")));
         return false;
     }
@@ -350,6 +355,28 @@ Item {
         height: Tokens.dp(36)
         z: 20
 
+        MouseArea {
+            anchors.fill: parent
+            z: -1
+            visible: root.standalone && !AppController.nativeTilingWm
+            enabled: root.standalone && !AppController.nativeTilingWm
+            acceptedButtons: Qt.LeftButton
+            onPressed: {
+                const w = root.Window.window;
+                if (w)
+                    w.startSystemMove();
+            }
+            onDoubleClicked: {
+                const w = root.Window.window;
+                if (!w)
+                    return;
+                if (w.visibility === Window.Maximized)
+                    w.showNormal();
+                else
+                    w.showMaximized();
+            }
+        }
+
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: Tokens.padding.medium
@@ -359,8 +386,8 @@ Item {
             spacing: Tokens.spacing.small
 
             IconButton {
-                visible: !root.standalone
-                icon: "arrow_back"
+                visible: !root.standalone && !root.hideBackButton
+                icon: root.closeTabMode ? "close" : "arrow_back"
                 type: IconButton.Text
                 isRound: true
                 implicitWidth: Tokens.dp(36)
@@ -387,13 +414,15 @@ Item {
                 radius: Tokens.rounding.full
                 color: root.isDirty
                     ? Colours.palette.m3secondaryContainer
-                    : Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                    : Colours.tPalette.m3surfaceContainer
 
                 StyledText {
                     id: statusBadgeTxt
 
                     anchors.centerIn: parent
-                    text: Tr.empty + (root.isDirty ? Tr.tr("text_modified") : Tr.tr("text_readonly"))
+                    text: Tr.empty + (root.isDirty
+                        ? Tr.tr("text_modified")
+                        : (AppController.hasPkexec ? Tr.tr("text_admin_edit") : Tr.tr("text_readonly")))
                     font: Tokens.font.label.small
                     color: root.isDirty
                         ? Colours.palette.m3onSecondaryContainer
@@ -457,7 +486,7 @@ Item {
                         implicitHeight: Tokens.dp(36)
                         font: Tokens.font.body.small
                         placeholderText: Tr.empty + Tr.tr("text_search_placeholder")
-                        bg.color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                        bg.color: Colours.tPalette.m3surfaceContainer
                         onTextChanged: root.updateSearchMatches(true)
                         Keys.onReturnPressed: root.nextMatch()
                         Keys.onEnterPressed: root.nextMatch()

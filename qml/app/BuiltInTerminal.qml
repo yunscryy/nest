@@ -189,7 +189,7 @@ Item {
                         implicitHeight: Tokens.dp(36)
                         font: Tokens.font.body.small
                         placeholderText: Tr.empty + Tr.tr("terminal_find_placeholder")
-                        bg.color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
+                        bg.color: Colours.tPalette.m3surfaceContainer
                         onTextChanged: termView.search(text)
                         Keys.onReturnPressed: termView.nextMatch()
                         Keys.onEnterPressed: termView.nextMatch()

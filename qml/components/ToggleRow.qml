@@ -31,7 +31,10 @@ StyledSwitch {
         id: bg
 
         color: root.flat ? "transparent" : Colours.tPalette.m3surfaceContainer
-        radius: root.flat ? Tokens.rounding.medium : topLeftRadius
+        topLeftRadius: root.flat ? Tokens.rounding.medium : (first ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
+        topRightRadius: root.flat ? Tokens.rounding.medium : (first ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
+        bottomLeftRadius: root.flat ? Tokens.rounding.medium : (last ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
+        bottomRightRadius: root.flat ? Tokens.rounding.medium : (last ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
 
         StateLayer {
             id: stateLayer

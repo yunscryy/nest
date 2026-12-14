@@ -56,7 +56,7 @@ QVariant TabModel::data(const QModelIndex& index, int role) const {
     case PathRole:
         return t.path;
     case IconRole:
-        return t.icon;
+        return t.customIcon.isEmpty() ? t.icon : t.customIcon;
     case ActiveRole:
         return index.row() == m_activeIndex;
     case ViewModeRole:
@@ -66,7 +66,9 @@ QVariant TabModel::data(const QModelIndex& index, int role) const {
     case IsPluginTabRole:
         return isPluginUri(t.path);
     case IconSourceRole:
-        return t.iconSource;
+        return t.customIcon.isEmpty() ? t.iconSource : QString();
+    case MediaPlayingRole:
+        return t.mediaPlaying;
     default:
         return {};
     }
@@ -82,6 +84,7 @@ QHash<int, QByteArray> TabModel::roleNames() const {
         { IdRole, "tabId" },
         { IsPluginTabRole, "isPluginTab" },
         { IconSourceRole, "iconSource" },
+        { MediaPlayingRole, "mediaPlaying" },
     };
 }
 
@@ -154,37 +157,180 @@ QString TabModel::iconForPath(const QString& path) {
         return QStringLiteral("folder_zip");
     if (path == QDir::homePath())
         return QStringLiteral("home");
-    if (path == QStandardPaths::writableLocation(QStandardPaths::DownloadLocation))
-        return QStringLiteral("download");
-    if (path == QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
-        return QStringLiteral("description");
-    if (path == QStandardPaths::writableLocation(QStandardPaths::PicturesLocation))
-        return QStringLiteral("image");
-    if (path == QStandardPaths::writableLocation(QStandardPaths::MusicLocation))
-        return QStringLiteral("music_note");
-    if (path == QStandardPaths::writableLocation(QStandardPaths::MoviesLocation))
-        return QStringLiteral("movie");
-    if (path == QStandardPaths::writableLocation(QStandardPaths::DesktopLocation))
-        return QStringLiteral("desktop_windows");
-    const QString pub = AppController::resolveStandardPlacePath(QStringLiteral("public"));
-    if (!pub.isEmpty() && path == pub)
-        return QStringLiteral("folder_shared");
-    const QString proj = AppController::resolveStandardPlacePath(QStringLiteral("projects"));
-    if (!proj.isEmpty() && path == proj)
-        return QStringLiteral("code");
-    const QString tmpl = AppController::resolveStandardPlacePath(QStringLiteral("templates"));
-    if (!tmpl.isEmpty() && path == tmpl)
-        return QStringLiteral("file_copy");
     if (path == QLatin1String("/"))
         return QStringLiteral("hard_drive");
     return QStringLiteral("folder");
 }
 
-static bool isDownloadsFolder(const QString& normalizedPath) {
-    const QString downloadsRaw = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
-    if (downloadsRaw.isEmpty())
-        return false;
-    return normalizedPath == QDir::cleanPath(downloadsRaw);
+static QVariantMap makePrefMap(const QString& viewMode, FileModel::SortField sf, FileModel::SortOrder so,
+    bool ff, bool showHidden) {
+    return {
+        { QStringLiteral("viewMode"), viewMode == QLatin1String("list") ? QStringLiteral("list") : QStringLiteral("grid") },
+        { QStringLiteral("sortField"), static_cast<int>(sf) },
+        { QStringLiteral("sortOrder"), static_cast<int>(so) },
+        { QStringLiteral("foldersFirst"), ff },
+        { QStringLiteral("showHidden"), showHidden },
+    };
+}
+
+void TabModel::connectTabModelSignals(FileModel* model) {
+    auto onMetaChanged = [this, model]() {
+        if (m_suppressPrefSync)
+            return;
+        for (int i = 0; i < m_tabs.size(); ++i) {
+            if (m_tabs.at(i).model == model) {
+                syncActiveFolderPrefIfNeeded(i);
+                break;
+            }
+        }
+    };
+    connect(model, &FileModel::sortFieldChanged, this, onMetaChanged);
+    connect(model, &FileModel::sortOrderChanged, this, onMetaChanged);
+    connect(model, &FileModel::foldersFirstChanged, this, onMetaChanged);
+    connect(model, &FileModel::showHiddenChanged, this, onMetaChanged);
+}
+
+void TabModel::syncActiveFolderPrefIfNeeded(int index) {
+    if (m_suppressPrefSync || index < 0 || index >= m_tabs.size())
+        return;
+    const TabItem& t = m_tabs.at(index);
+    if (!t.model || isPluginUri(t.path))
+        return;
+    const bool perFolder = (m_folderViewMode == QLatin1String("per_folder"));
+    if (perFolder || t.usingRememberedPref) {
+        AppController::instance()->setFolderPref(t.path,
+            makePrefMap(t.viewMode, t.model->sortField(), t.model->sortOrder(), t.model->foldersFirst(), t.model->showHidden()),
+            perFolder);
+        return;
+    }
+    // Global mode (unpinned folder): persist sort/view options so they survive restart.
+    if (t.path == QLatin1String("recent:///"))
+        return;
+    const int sf = std::clamp(static_cast<int>(t.model->sortField()), 0, 3);
+    const int so = std::clamp(static_cast<int>(t.model->sortOrder()), 0, 1);
+    if (m_defaultSortField != sf || m_defaultSortOrder != so) {
+        m_defaultSortField = sf;
+        m_defaultSortOrder = so;
+        emit sortPreferenceChanged(m_defaultSortField, m_defaultSortOrder);
+    }
+    if (m_defaultFoldersFirst != t.model->foldersFirst()) {
+        m_defaultFoldersFirst = t.model->foldersFirst();
+        emit foldersFirstPreferenceChanged(m_defaultFoldersFirst);
+    }
+    if (m_defaultShowHidden != t.model->showHidden()) {
+        m_defaultShowHidden = t.model->showHidden();
+        emit showHiddenPreferenceChanged(m_defaultShowHidden);
+    }
+}
+
+void TabModel::applyFolderPolicyForTab(int index, const QString& path, bool isNewOrRestored, bool preserveViewMode) {
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    TabItem& t = m_tabs[index];
+    FileModel* model = t.model;
+    if (!model)
+        return;
+    const bool pluginTab = isPluginUri(path);
+    if (pluginTab) {
+        if (isNewOrRestored && !preserveViewMode)
+            t.viewMode = m_defaultViewMode;
+        t.wasRecentSort = false;
+        return;
+    }
+
+    auto* ctrl = AppController::instance();
+    const bool wasRecentSort = t.wasRecentSort;
+    const QString prevViewMode = t.viewMode;
+    const FileModel::SortField prevField = model->sortField();
+    const FileModel::SortOrder prevOrder = model->sortOrder();
+    const bool prevFoldersFirst = model->foldersFirst();
+    const bool prevShowHidden = model->showHidden();
+
+    auto applyPrefMap = [&](const QVariantMap& pref) {
+        m_suppressPrefSync = true;
+        if (!preserveViewMode) {
+            const QString vm = pref.value(QStringLiteral("viewMode")).toString();
+            if (vm == QLatin1String("list") || vm == QLatin1String("grid"))
+                t.viewMode = vm;
+        }
+        const int sf = pref.value(QStringLiteral("sortField"), static_cast<int>(FileModel::SortField::Name)).toInt();
+        const int so = pref.value(QStringLiteral("sortOrder"), static_cast<int>(FileModel::SortOrder::Ascending)).toInt();
+        model->setSortField(static_cast<FileModel::SortField>(std::clamp(sf, 0, 3)));
+        model->setSortOrder(static_cast<FileModel::SortOrder>(std::clamp(so, 0, 1)));
+        if (pref.contains(QStringLiteral("foldersFirst")))
+            model->setFoldersFirst(pref.value(QStringLiteral("foldersFirst"), m_defaultFoldersFirst).toBool());
+        if (pref.contains(QStringLiteral("showHidden")))
+            model->setShowHidden(pref.value(QStringLiteral("showHidden"), m_defaultShowHidden).toBool());
+        m_suppressPrefSync = false;
+    };
+
+    if (m_folderViewMode == QLatin1String("per_folder")) {
+        t.usingRememberedPref = false;
+        t.hasSavedPreOverride = false;
+        t.wasRecentSort = false;
+        if (ctrl->hasFolderPref(path, true)) {
+            applyPrefMap(ctrl->folderPref(path, true));
+        } else {
+            m_suppressPrefSync = true;
+            if (!preserveViewMode)
+                t.viewMode = m_defaultViewMode;
+            model->setSortField(FileModel::SortField::Name);
+            model->setSortOrder(FileModel::SortOrder::Ascending);
+            model->setFoldersFirst(m_defaultFoldersFirst);
+            model->setShowHidden(m_defaultShowHidden);
+            m_suppressPrefSync = false;
+        }
+        return;
+    }
+
+    // "global" mode
+    if (ctrl->hasFolderPref(path, false)) {
+        if (!t.hasSavedPreOverride) {
+            t.hasSavedPreOverride = true;
+            t.preOverrideViewMode = isNewOrRestored ? m_defaultViewMode : prevViewMode;
+            t.preOverrideSortField = isNewOrRestored ? static_cast<FileModel::SortField>(m_defaultSortField) : prevField;
+            t.preOverrideSortOrder = isNewOrRestored ? static_cast<FileModel::SortOrder>(m_defaultSortOrder) : prevOrder;
+            t.preOverrideFoldersFirst = isNewOrRestored ? m_defaultFoldersFirst : prevFoldersFirst;
+            t.preOverrideShowHidden = isNewOrRestored ? m_defaultShowHidden : prevShowHidden;
+        }
+        t.usingRememberedPref = true;
+        t.wasRecentSort = false;
+        applyPrefMap(ctrl->folderPref(path, false));
+        return;
+    }
+
+    if (t.usingRememberedPref && t.hasSavedPreOverride) {
+        m_suppressPrefSync = true;
+        if (!preserveViewMode)
+            t.viewMode = t.preOverrideViewMode;
+        model->setSortField(t.preOverrideSortField);
+        model->setSortOrder(t.preOverrideSortOrder);
+        model->setFoldersFirst(t.preOverrideFoldersFirst);
+        model->setShowHidden(t.preOverrideShowHidden);
+        m_suppressPrefSync = false;
+        t.usingRememberedPref = false;
+        t.hasSavedPreOverride = false;
+    } else if (isNewOrRestored) {
+        m_suppressPrefSync = true;
+        if (!preserveViewMode)
+            t.viewMode = m_defaultViewMode;
+        model->setSortField(static_cast<FileModel::SortField>(m_defaultSortField));
+        model->setSortOrder(static_cast<FileModel::SortOrder>(m_defaultSortOrder));
+        model->setFoldersFirst(m_defaultFoldersFirst);
+        model->setShowHidden(m_defaultShowHidden);
+        m_suppressPrefSync = false;
+        t.usingRememberedPref = false;
+        t.hasSavedPreOverride = false;
+    }
+
+    const bool enteringRecent = (path == QLatin1String("recent:///"));
+    if (wasRecentSort && !enteringRecent) {
+        m_suppressPrefSync = true;
+        model->setSortField(static_cast<FileModel::SortField>(m_defaultSortField));
+        model->setSortOrder(static_cast<FileModel::SortOrder>(m_defaultSortOrder));
+        m_suppressPrefSync = false;
+    }
+    t.wasRecentSort = enteringRecent;
 }
 
 int TabModel::addTab(const QString& path, bool activate) {
@@ -197,22 +343,12 @@ int TabModel::addTab(const QString& path, bool activate) {
     const int newIdx = static_cast<int>(m_tabs.size());
 
     auto* model = new FileModel(this);
+    model->setSortField(static_cast<FileModel::SortField>(m_defaultSortField));
+    model->setSortOrder(static_cast<FileModel::SortOrder>(m_defaultSortOrder));
     model->setShowHidden(m_defaultShowHidden);
     model->setFoldersFirst(m_defaultFoldersFirst);
     model->setShowFileExtensions(m_showFileExtensions);
-
-    connect(model, &FileModel::modelResetCompleted, this, [this, model]() {
-        for (int i = 0; i < m_tabs.size(); ++i) {
-            if (m_tabs.at(i).model == model) {
-                if (m_tabs[i].pendingSmartEval) {
-                    m_tabs[i].pendingSmartEval = false;
-                    if (m_smartViewEnabled && !m_smartStickyGrid)
-                        applySmartViewForTab(i);
-                }
-                break;
-            }
-        }
-    });
+    connectTabModelSignals(model);
 
     TabItem item;
     item.id = m_nextTabId++;
@@ -225,41 +361,12 @@ int TabModel::addTab(const QString& path, bool activate) {
         const QVariantMap pi = PluginManager::instance()->pageInfo(target);
         item.iconSource = pi.value(QStringLiteral("iconSource")).toString();
     }
-    const bool isDownloads = !pluginTab && isDownloadsFolder(target);
-    item.autoSortedModified = isDownloads;
-    if (pluginTab) {
-        item.viewMode = m_defaultViewMode;
-        item.pendingSmartEval = false;
-    } else if (m_smartViewEnabled && !m_smartStickyGrid) {
-        if (isDownloads) {
-            item.viewMode = QStringLiteral("list");
-            item.pendingSmartEval = false;
-        } else if (FileModel::isMediaHomeFolder(target)) {
-            item.viewMode = QStringLiteral("grid");
-            item.pendingSmartEval = false;
-        } else if (target == QLatin1String("trash:///") || target == QLatin1String("recent:///") ||
-                   ArchiveHelper::isArchiveUri(target)) {
-            item.viewMode = QStringLiteral("list");
-            item.pendingSmartEval = false;
-        } else {
-            item.viewMode = QStringLiteral("list");
-            item.pendingSmartEval = true;
-        }
-    } else {
-        item.viewMode = m_defaultViewMode;
-        item.pendingSmartEval = false;
-    }
-
-    if (!pluginTab) {
-        model->setPath(target);
-        if (item.autoSortedModified) {
-            model->setSortField(FileModel::SortField::Modified);
-            model->setSortOrder(FileModel::SortOrder::Descending);
-        }
-    }
 
     beginInsertRows(QModelIndex(), newIdx, newIdx);
     m_tabs.append(item);
+    applyFolderPolicyForTab(newIdx, target, true, false);
+    if (!pluginTab)
+        model->setPath(target);
     endInsertRows();
     emit countChanged();
 
@@ -307,8 +414,11 @@ void TabModel::closeTab(int index) {
         nextActive = (mruIdx >= 0) ? mruIdx : std::min(index, static_cast<int>(m_tabs.size()) - 1);
     }
 
+    const bool activeTabWasClosed = (index == oldActive);
     m_activeIndex = -1;
     setActiveIndex(nextActive);
+    if (activeTabWasClosed)
+        emit navigationTriggered(0);
 }
 
 void TabModel::moveTab(int fromIndex, int toIndex) {
@@ -427,6 +537,47 @@ void TabModel::setTabCustomTitle(int tabId, const QString& title) {
     }
 }
 
+void TabModel::setTabCustomIcon(int tabId, const QString& icon) {
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs.at(i).id == tabId) {
+            const QString clean = icon.trimmed();
+            if (m_tabs[i].customIcon == clean)
+                break;
+            m_tabs[i].customIcon = clean;
+            emitTabDataChanged(i);
+            if (i == m_activeIndex)
+                emit activeStateChanged();
+            break;
+        }
+    }
+}
+
+void TabModel::setTabMediaPlaying(int tabId, bool playing) {
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs.at(i).id == tabId) {
+            if (m_tabs[i].mediaPlaying == playing)
+                break;
+            m_tabs[i].mediaPlaying = playing;
+            emitTabDataChanged(i);
+            break;
+        }
+    }
+}
+
+void TabModel::clearTabOverride(int tabId) {
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs.at(i).id == tabId) {
+            m_tabs[i].customTitle.clear();
+            m_tabs[i].customIcon.clear();
+            m_tabs[i].title = titleForPath(m_tabs.at(i).path);
+            emitTabDataChanged(i);
+            if (i == m_activeIndex)
+                emit activeStateChanged();
+            break;
+        }
+    }
+}
+
 QString TabModel::activeViewMode() const {
     if (m_activeIndex < 0 || m_activeIndex >= m_tabs.size())
         return m_defaultViewMode;
@@ -438,33 +589,18 @@ void TabModel::setActiveViewMode(const QString& mode) {
         return;
     const QString norm = (mode == QLatin1String("list")) ? QStringLiteral("list") : QStringLiteral("grid");
     TabItem& tab = m_tabs[m_activeIndex];
-    tab.pendingSmartEval = false;
 
-    const bool isMedia = tab.model && tab.model->predominantlyMedia();
-    if (m_smartViewEnabled) {
-        if (norm == QLatin1String("grid")) {
-            if (!isMedia) {
-                m_smartStickyGrid = true;
-                setDefaultViewMode(QStringLiteral("grid"));
-                emit viewPreferenceChanged(QStringLiteral("grid"));
-            }
-        } else {
-            m_smartStickyGrid = false;
-            if (!isMedia) {
-                setDefaultViewMode(QStringLiteral("list"));
-                emit viewPreferenceChanged(QStringLiteral("list"));
-            }
-        }
-    } else {
+    if (m_folderViewMode == QLatin1String("global") && !tab.usingRememberedPref) {
         setDefaultViewMode(norm);
         emit viewPreferenceChanged(norm);
     }
 
-    if (tab.viewMode == norm)
-        return;
-    tab.viewMode = norm;
-    emitTabDataChanged(m_activeIndex);
-    emit activeStateChanged();
+    if (tab.viewMode != norm) {
+        tab.viewMode = norm;
+        emitTabDataChanged(m_activeIndex);
+        emit activeStateChanged();
+    }
+    syncActiveFolderPrefIfNeeded(m_activeIndex);
 }
 
 void TabModel::setDefaultViewMode(const QString& mode) {
@@ -475,10 +611,50 @@ void TabModel::setDefaultViewMode(const QString& mode) {
     emit defaultViewModeChanged();
 }
 
+void TabModel::setDefaultSortField(int field) {
+    const int norm = std::clamp(field, 0, 3);
+    if (m_defaultSortField == norm)
+        return;
+    m_defaultSortField = norm;
+    if (m_folderViewMode == QLatin1String("global")) {
+        m_suppressPrefSync = true;
+        for (const TabItem& t : std::as_const(m_tabs)) {
+            if (t.model && !t.usingRememberedPref && t.path != QLatin1String("recent:///"))
+                t.model->setSortField(static_cast<FileModel::SortField>(norm));
+        }
+        m_suppressPrefSync = false;
+    }
+    emit defaultSettingsChanged();
+}
+
+void TabModel::setDefaultSortOrder(int order) {
+    const int norm = std::clamp(order, 0, 1);
+    if (m_defaultSortOrder == norm)
+        return;
+    m_defaultSortOrder = norm;
+    if (m_folderViewMode == QLatin1String("global")) {
+        m_suppressPrefSync = true;
+        for (const TabItem& t : std::as_const(m_tabs)) {
+            if (t.model && !t.usingRememberedPref && t.path != QLatin1String("recent:///"))
+                t.model->setSortOrder(static_cast<FileModel::SortOrder>(norm));
+        }
+        m_suppressPrefSync = false;
+    }
+    emit defaultSettingsChanged();
+}
+
 void TabModel::setDefaultShowHidden(bool v) {
     if (m_defaultShowHidden == v)
         return;
     m_defaultShowHidden = v;
+    if (m_folderViewMode == QLatin1String("global")) {
+        m_suppressPrefSync = true;
+        for (const TabItem& t : std::as_const(m_tabs)) {
+            if (t.model && !t.usingRememberedPref)
+                t.model->setShowHidden(v);
+        }
+        m_suppressPrefSync = false;
+    }
     emit defaultSettingsChanged();
 }
 
@@ -486,25 +662,89 @@ void TabModel::setDefaultFoldersFirst(bool v) {
     if (m_defaultFoldersFirst == v)
         return;
     m_defaultFoldersFirst = v;
+    if (m_folderViewMode == QLatin1String("global")) {
+        m_suppressPrefSync = true;
+        for (const TabItem& t : std::as_const(m_tabs)) {
+            if (t.model && !t.usingRememberedPref)
+                t.model->setFoldersFirst(v);
+        }
+        m_suppressPrefSync = false;
+    }
     emit defaultSettingsChanged();
 }
 
 void TabModel::setSmartViewEnabled(bool v) {
-    if (m_smartViewEnabled == v)
+    Q_UNUSED(v)
+    setFolderViewMode(QStringLiteral("global"));
+}
+
+void TabModel::setFolderViewMode(const QString& mode) {
+    const QString clean = mode.trimmed().toLower();
+    const QString norm = (clean == QLatin1String("per_folder")) ? QStringLiteral("per_folder") : QStringLiteral("global");
+    if (m_folderViewMode == norm && !m_smartViewEnabled)
         return;
-    m_smartViewEnabled = v;
-    if (v) {
-        m_smartStickyGrid = false;
-        for (int i = 0; i < m_tabs.size(); ++i) {
-            if (m_tabs.at(i).model && m_tabs.at(i).model->hasLoadedOnce())
-                applySmartViewForTab(i);
-            else
-                m_tabs[i].pendingSmartEval = true;
+
+    m_folderViewMode = norm;
+    m_smartViewEnabled = false;
+
+    const bool switchingToGlobal = (norm == QLatin1String("global"));
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        const QString p = m_tabs.at(i).path;
+        applyFolderPolicyForTab(i, p, switchingToGlobal, false);
+        emitTabDataChanged(i);
+    }
+    emit folderViewModeChanged();
+    emit smartViewEnabledChanged();
+    emit activeStateChanged();
+}
+
+bool TabModel::isCurrentFolderRemembered() const {
+    if (m_activeIndex < 0 || m_activeIndex >= m_tabs.size())
+        return false;
+    if (m_folderViewMode != QLatin1String("global"))
+        return false;
+    const QString p = m_tabs.at(m_activeIndex).path;
+    if (isPluginUri(p) || p == QLatin1String("trash:///") || p == QLatin1String("recent:///"))
+        return false;
+    return AppController::instance()->hasFolderPref(p, false);
+}
+
+void TabModel::toggleRememberCurrentFolder() {
+    if (m_activeIndex < 0 || m_activeIndex >= m_tabs.size() || m_folderViewMode != QLatin1String("global"))
+        return;
+    TabItem& t = m_tabs[m_activeIndex];
+    if (!t.model || isPluginUri(t.path) || t.path == QLatin1String("trash:///") || t.path == QLatin1String("recent:///"))
+        return;
+
+    auto* ctrl = AppController::instance();
+    if (ctrl->hasFolderPref(t.path, false)) {
+        ctrl->removeFolderPref(t.path, false);
+        t.usingRememberedPref = false;
+        if (t.hasSavedPreOverride) {
+            m_suppressPrefSync = true;
+            t.viewMode = t.preOverrideViewMode;
+            t.model->setSortField(t.preOverrideSortField);
+            t.model->setSortOrder(t.preOverrideSortOrder);
+            t.model->setFoldersFirst(t.preOverrideFoldersFirst);
+            t.model->setShowHidden(t.preOverrideShowHidden);
+            m_suppressPrefSync = false;
+            t.hasSavedPreOverride = false;
+            emitTabDataChanged(m_activeIndex);
         }
     } else {
-        m_smartStickyGrid = false;
+        if (!t.hasSavedPreOverride) {
+            t.hasSavedPreOverride = true;
+            t.preOverrideViewMode = t.viewMode;
+            t.preOverrideSortField = t.model->sortField();
+            t.preOverrideSortOrder = t.model->sortOrder();
+            t.preOverrideFoldersFirst = t.model->foldersFirst();
+            t.preOverrideShowHidden = t.model->showHidden();
+        }
+        t.usingRememberedPref = true;
+        ctrl->setFolderPref(t.path,
+            makePrefMap(t.viewMode, t.model->sortField(), t.model->sortOrder(), t.model->foldersFirst(), t.model->showHidden()),
+            false);
     }
-    emit smartViewEnabledChanged();
     emit activeStateChanged();
 }
 
@@ -541,21 +781,6 @@ void TabModel::clearHiddenPathsInAllTabs() {
     for (TabItem& t : m_tabs) {
         if (t.model)
             t.model->clearHiddenPaths();
-    }
-}
-
-void TabModel::applySmartViewForTab(int index) {
-    if (index < 0 || index >= m_tabs.size())
-        return;
-    TabItem& t = m_tabs[index];
-    if (!t.model)
-        return;
-    const QString targetMode = t.model->predominantlyMedia() ? QStringLiteral("grid") : QStringLiteral("list");
-    if (t.viewMode != targetMode) {
-        t.viewMode = targetMode;
-        emitTabDataChanged(index);
-        if (index == m_activeIndex)
-            emit activeStateChanged();
     }
 }
 
@@ -614,6 +839,8 @@ void TabModel::applyPathToTab(int index, const QString& normalizedPath, bool pus
 
     t.path = normalizedPath;
     t.customTitle.clear();
+    t.customIcon.clear();
+    t.mediaPlaying = false;
     t.title = titleForPath(normalizedPath);
     t.icon = iconForPath(normalizedPath);
     const bool pluginTab = isPluginUri(normalizedPath);
@@ -677,37 +904,9 @@ void TabModel::applyPathToTab(int index, const QString& normalizedPath, bool pus
         t.model->clearPendingScrollPath();
     }
 
-    const bool isDownloads = !pluginTab && isDownloadsFolder(normalizedPath);
-    const bool wasAutoSorted = t.autoSortedModified;
-    t.autoSortedModified = isDownloads;
-    if (pluginTab) {
-        t.pendingSmartEval = false;
-    } else if (m_smartViewEnabled && !m_smartStickyGrid) {
-        if (isDownloads) {
-            t.viewMode = QStringLiteral("list");
-            t.pendingSmartEval = false;
-        } else if (FileModel::isMediaHomeFolder(normalizedPath)) {
-            t.viewMode = QStringLiteral("grid");
-            t.pendingSmartEval = false;
-        } else if (normalizedPath == QLatin1String("trash:///") || normalizedPath == QLatin1String("recent:///") ||
-                   ArchiveHelper::isArchiveUri(normalizedPath)) {
-            t.viewMode = QStringLiteral("list");
-            t.pendingSmartEval = false;
-        } else {
-            t.pendingSmartEval = true;
-        }
-    } else {
-        t.pendingSmartEval = false;
-    }
+    applyFolderPolicyForTab(index, normalizedPath, false, false);
     if (!pluginTab) {
         t.model->setPath(normalizedPath);
-        if (t.autoSortedModified) {
-            t.model->setSortField(FileModel::SortField::Modified);
-            t.model->setSortOrder(FileModel::SortOrder::Descending);
-        } else if (wasAutoSorted && normalizedPath != QLatin1String("recent:///")) {
-            t.model->setSortField(FileModel::SortField::Name);
-            t.model->setSortOrder(FileModel::SortOrder::Ascending);
-        }
         if (restoreScrollY > 0.0 && !revealExited)
             t.model->setSavedScrollY(restoreScrollY);
     }
@@ -807,13 +1006,13 @@ void TabModel::setViewModeAt(int index, const QString& mode) {
         return;
     const QString norm = (mode == QLatin1String("list")) ? QStringLiteral("list") : QStringLiteral("grid");
     TabItem& tab = m_tabs[index];
-    tab.pendingSmartEval = false;
     if (tab.viewMode == norm)
         return;
     tab.viewMode = norm;
     emitTabDataChanged(index);
     if (index == m_activeIndex)
         emit activeStateChanged();
+    syncActiveFolderPrefIfNeeded(index);
 }
 
 QString TabModel::titleAt(int index) const {
@@ -1018,21 +1217,12 @@ void TabModel::restoreTabs(const QVariantList& tabs, int activeIndex) {
 
     for (const ValidSpec& spec : specs) {
         auto* model = new FileModel(this);
+        model->setSortField(static_cast<FileModel::SortField>(m_defaultSortField));
+        model->setSortOrder(static_cast<FileModel::SortOrder>(m_defaultSortOrder));
         model->setShowHidden(m_defaultShowHidden);
         model->setFoldersFirst(m_defaultFoldersFirst);
         model->setShowFileExtensions(m_showFileExtensions);
-        connect(model, &FileModel::modelResetCompleted, this, [this, model]() {
-            for (int i = 0; i < m_tabs.size(); ++i) {
-                if (m_tabs.at(i).model == model) {
-                    if (m_tabs[i].pendingSmartEval) {
-                        m_tabs[i].pendingSmartEval = false;
-                        if (m_smartViewEnabled && !m_smartStickyGrid)
-                            applySmartViewForTab(i);
-                    }
-                    break;
-                }
-            }
-        });
+        connectTabModelSignals(model);
 
         TabItem item;
         item.id = m_nextTabId++;
@@ -1040,21 +1230,15 @@ void TabModel::restoreTabs(const QVariantList& tabs, int activeIndex) {
         item.path = spec.path;
         item.title = titleForPath(spec.path);
         item.icon = iconForPath(spec.path);
-        const bool pluginTab = isPluginUri(spec.path);
-        const bool isDownloads = !pluginTab && isDownloadsFolder(spec.path);
-        item.autoSortedModified = isDownloads;
-        if (pluginTab) {
-            item.iconSource = PluginManager::instance()->pageInfo(spec.path).value(QStringLiteral("iconSource")).toString();
-        } else {
-            model->setPath(spec.path);
-            if (isDownloads) {
-                model->setSortField(FileModel::SortField::Modified);
-                model->setSortOrder(FileModel::SortOrder::Descending);
-            }
-        }
         item.viewMode = spec.viewMode;
-        item.pendingSmartEval = false;
+        const bool pluginTab = isPluginUri(spec.path);
+        if (pluginTab)
+            item.iconSource = PluginManager::instance()->pageInfo(spec.path).value(QStringLiteral("iconSource")).toString();
+        const int idx = static_cast<int>(m_tabs.size());
         m_tabs.append(item);
+        applyFolderPolicyForTab(idx, spec.path, true, true);
+        if (!pluginTab)
+            model->setPath(spec.path);
     }
 
     m_activeIndex = std::clamp(activeIndex, 0, static_cast<int>(m_tabs.size()) - 1);

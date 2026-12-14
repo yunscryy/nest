@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Window
 import Nest.Core
 import Nest.Components
 
@@ -11,6 +12,8 @@ Item {
     property bool open: false
     property bool isFullscreen: false
     property bool standalone: false
+    property bool hideBackButton: false
+    property bool closeTabMode: false
     property bool hudVisible: true
     property real topRightReserve: 0
     property real topHeaderTopMargin: Tokens.padding.medium
@@ -56,6 +59,19 @@ Item {
     property int _skipAttempts: 0
 
     readonly property color fsLightOnDark: Colours.light ? Colours.palette.m3surfaceBright : Colours.palette.m3onSurface
+
+    readonly property bool animShouldPlay: root.open && root.visible && !root.isVideo && root.isAnimatedImage
+    onAnimShouldPlayChanged: Qt.callLater(restartAnimPlayback)
+
+    function restartAnimPlayback(): void {
+        if (!animShouldPlay || animImg.status !== AnimatedImage.Ready) {
+            animImg.playing = false;
+            return;
+        }
+        animImg.playing = false;
+        animImg.currentFrame = 0;
+        animImg.playing = true;
+    }
 
     onVideoPlayingChanged: syncVideoMpris()
     onVideoDurationChanged: syncVideoMpris()
@@ -439,6 +455,15 @@ Item {
         loadCurrentItem(0, true);
     }
 
+    function jumpToIndex(idx: int): void {
+        if (!playlist || idx < 0 || idx >= playlist.length || idx === currentIndex)
+            return;
+        _stepDirection = idx > currentIndex ? 1 : -1;
+        _skipAttempts = 0;
+        currentIndex = idx;
+        loadCurrentItem(0, true);
+    }
+
     function toggleFullscreen(): void {
         isFullscreen = !isFullscreen;
         fullscreenToggled(isFullscreen);
@@ -601,6 +626,28 @@ Item {
             id: topHeaderHover
         }
 
+        MouseArea {
+            anchors.fill: parent
+            z: -1
+            visible: root.standalone && !root.isFullscreen && !AppController.nativeTilingWm
+            enabled: root.standalone && !root.isFullscreen && !AppController.nativeTilingWm
+            acceptedButtons: Qt.LeftButton
+            onPressed: {
+                const w = root.Window.window;
+                if (w)
+                    w.startSystemMove();
+            }
+            onDoubleClicked: {
+                const w = root.Window.window;
+                if (!w)
+                    return;
+                if (w.visibility === Window.Maximized)
+                    w.showNormal();
+                else
+                    w.showMaximized();
+            }
+        }
+
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: Tokens.padding.medium
@@ -610,8 +657,8 @@ Item {
             spacing: Tokens.spacing.small
 
             IconButton {
-                visible: !root.standalone || root.isFullscreen
-                icon: "arrow_back"
+                visible: (!root.standalone && !root.hideBackButton) || root.isFullscreen
+                icon: root.isFullscreen ? "arrow_back" : (root.closeTabMode ? "close" : "arrow_back")
                 type: IconButton.Text
                 isRound: true
                 implicitWidth: Tokens.dp(36)
@@ -638,14 +685,221 @@ Item {
             }
 
             TextButton {
+                id: mediaCounterPill
+
                 visible: root.playlistCount > 1
                 type: TextButton.Tonal
                 isRound: true
                 font: Tokens.font.label.medium
                 horizontalPadding: Tokens.padding.medium
                 verticalPadding: Tokens.padding.extraSmall
-                stateLayer.enabled: false
+                stateLayer.enabled: true
                 text: (root.currentIndex + 1) + " / " + root.playlistCount
+                onClicked: mediaJumpPopover.expanded = !mediaJumpPopover.expanded
+
+                MouseArea {
+                    id: mediaJumpPopover
+
+                    property bool expanded: false
+                    property int anchorTick: 0
+
+                    parent: mediaCounterPill.Window.window ? mediaCounterPill.Window.window.contentItem : root
+                    anchors.fill: parent
+                    z: 960
+                    enabled: expanded
+                    visible: opacity > 0.01
+                    opacity: expanded ? 1 : 0
+                    acceptedButtons: Qt.AllButtons
+                    hoverEnabled: expanded
+                    onClicked: expanded = false
+                    onExpandedChanged: {
+                        if (expanded) {
+                            anchorTick++;
+                            Qt.callLater(() => {
+                                if (root.currentIndex >= 0 && root.currentIndex < mediaJumpList.count)
+                                    mediaJumpList.positionViewAtIndex(root.currentIndex, ListView.Center);
+                            });
+                        }
+                    }
+
+                    Behavior on opacity {
+                        Anim {
+                            type: Anim.FastEffects
+                        }
+                    }
+
+                    Elevation {
+                        x: {
+                            const _t = mediaJumpPopover.anchorTick;
+                            if (!mediaJumpPopover.parent)
+                                return 0;
+                            const raw = mediaCounterPill.mapToItem(mediaJumpPopover.parent, mediaCounterPill.width - width, 0).x;
+                            return Math.max(Tokens.padding.small, Math.min(raw, mediaJumpPopover.parent.width - width - Tokens.padding.small));
+                        }
+                        y: {
+                            const _t = mediaJumpPopover.anchorTick;
+                            if (!mediaJumpPopover.parent)
+                                return 0;
+                            const raw = mediaCounterPill.mapToItem(mediaJumpPopover.parent, 0, mediaCounterPill.height).y + Tokens.spacing.small;
+                            return Math.max(Tokens.padding.small, Math.min(raw, mediaJumpPopover.parent.height - height - Tokens.padding.small));
+                        }
+                        radius: Tokens.rounding.large
+                        level: 3
+                        implicitWidth: Tokens.dp(276)
+                        implicitHeight: Math.min(Tokens.dp(320), mediaJumpList.contentHeight) + Tokens.padding.small * 2
+
+                        transform: Scale {
+                            yScale: mediaJumpPopover.expanded ? 1 : 0.85
+                            origin.y: 0
+
+                            Behavior on yScale {
+                                Anim {
+                                    type: Anim.FastSpatial
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            acceptedButtons: Qt.AllButtons
+                            onWheel: e => e.accepted = true
+                        }
+
+                        StyledRect {
+                            anchors.fill: parent
+                            radius: parent.radius
+                            color: Colours.palette.m3surfaceContainerLow
+                            border.width: 1
+                            border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+
+                            VerticalFadeListView {
+                                id: mediaJumpList
+
+                                anchors.fill: parent
+                                anchors.margins: Tokens.padding.small
+                                spacing: 2
+                                clip: true
+                                model: root.playlist
+
+                                SmoothWheelHandler {
+                                    flickable: mediaJumpList
+                                }
+
+                                StyledScrollBar.vertical: StyledScrollBar {
+                                    flickable: mediaJumpList
+                                }
+
+                                delegate: StyledRect {
+                                    id: mediaJumpRow
+
+                                    required property int index
+                                    required property var modelData
+                                    readonly property bool isCurrent: index === root.currentIndex
+                                    readonly property string itemPath: String((modelData && modelData.path) || "")
+                                    readonly property bool itemIsVideo: Boolean(modelData && modelData.isVideo)
+                                    readonly property string cleanLabel: {
+                                        if (!modelData)
+                                            return "";
+                                        if (modelData.baseName && String(modelData.baseName).length > 0)
+                                            return String(modelData.baseName);
+                                        const raw = String(modelData.displayName || modelData.name || "");
+                                        const dot = raw.lastIndexOf(".");
+                                        if (dot > 0) {
+                                            const ext = raw.substring(dot + 1);
+                                            if (ext.length >= 1 && ext.length <= 12 && !/\s/.test(ext) && /[a-zA-Z]/.test(ext))
+                                                return raw.substring(0, dot);
+                                        }
+                                        return raw;
+                                    }
+
+                                    width: mediaJumpList.width
+                                    height: Tokens.dp(40)
+                                    radius: Tokens.rounding.medium
+                                    color: isCurrent ? Colours.palette.m3secondaryContainer : "transparent"
+
+                                    StateLayer {
+                                        radius: parent.radius
+                                        color: mediaJumpRow.isCurrent ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                                        onClicked: {
+                                            root.jumpToIndex(mediaJumpRow.index);
+                                            mediaJumpPopover.expanded = false;
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: Tokens.padding.small
+                                        anchors.rightMargin: Tokens.padding.small
+                                        spacing: Tokens.spacing.small
+
+                                        StyledClippingRect {
+                                            Layout.preferredWidth: Tokens.dp(28)
+                                            Layout.preferredHeight: Tokens.dp(28)
+                                            Layout.alignment: Qt.AlignVCenter
+                                            radius: Tokens.rounding.small
+                                            color: Colours.palette.m3surfaceContainerHighest
+
+                                            MaterialIcon {
+                                                anchors.centerIn: parent
+                                                visible: jumpThumbImg.status !== Image.Ready
+                                                text: mediaJumpRow.itemIsVideo ? "movie" : "image"
+                                                fontStyle: Tokens.font.icon.small
+                                                color: mediaJumpRow.isCurrent ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                                            }
+
+                                            Image {
+                                                id: jumpThumbImg
+
+                                                anchors.fill: parent
+                                                asynchronous: true
+                                                cache: true
+                                                smooth: true
+                                                fillMode: Image.PreserveAspectCrop
+                                                sourceSize.width: 64
+                                                sourceSize.height: 64
+                                                source: mediaJumpRow.itemPath.length > 0
+                                                    ? ("image://nest-thumb/" + encodeURIComponent(mediaJumpRow.itemPath))
+                                                    : ""
+                                            }
+
+                                            StyledRect {
+                                                anchors.centerIn: parent
+                                                width: Tokens.dp(15)
+                                                height: Tokens.dp(15)
+                                                radius: Tokens.rounding.full
+                                                visible: mediaJumpRow.itemIsVideo && jumpThumbImg.status === Image.Ready
+                                                color: Qt.alpha("#000000", 0.58)
+
+                                                MaterialIcon {
+                                                    anchors.centerIn: parent
+                                                    text: "play_arrow"
+                                                    fill: 1
+                                                    fontStyle: Tokens.font.icon.size(10 * Tokens.uiScale).build()
+                                                    color: "#ffffff"
+                                                }
+                                            }
+                                        }
+
+                                        StyledText {
+                                            Layout.fillWidth: true
+                                            text: mediaJumpRow.cleanLabel
+                                            font: mediaJumpRow.isCurrent ? Tokens.font.label.medium : Tokens.font.body.small
+                                            color: mediaJumpRow.isCurrent ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                                            elide: Text.ElideRight
+                                        }
+
+                                        StyledText {
+                                            text: (mediaJumpRow.index + 1)
+                                            font: Tokens.font.mono.small
+                                            color: mediaJumpRow.isCurrent ? Colours.palette.m3primary : Colours.palette.m3outline
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -823,7 +1077,9 @@ Item {
                     width: root.baseW * root.visualZoom
                     height: root.baseH * root.visualZoom
                     visible: root.isAnimatedImage
-                    playing: root.open && !root.isVideo && root.isAnimatedImage
+                    playing: false
+                    paused: !root.animShouldPlay
+                    asynchronous: true
                     cache: false
                     smooth: true
                     fillMode: Image.PreserveAspectFit
@@ -839,6 +1095,7 @@ Item {
                         Anim { type: Anim.FastEffects }
                     }
 
+                    onSourceChanged: Qt.callLater(root.restartAnimPlayback)
                     onStatusChanged: {
                         if (status === AnimatedImage.Error) {
                             root.handleMediaLoadError();
@@ -846,6 +1103,7 @@ Item {
                             root._stepDirection = 0;
                             root._skipAttempts = 0;
                             root.clampPan(root.zoom);
+                            Qt.callLater(root.restartAnimPlayback);
                         }
                     }
                 }
