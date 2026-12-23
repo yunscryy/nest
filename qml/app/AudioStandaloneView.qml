@@ -108,6 +108,8 @@ Item {
             anchors.right: parent.right
             visible: root.dock !== null && root.dock.tracks && root.dock.tracks.length > 1
             type: TextButton.Tonal
+            inactiveColour: Colours.ui.mediaCounterBg
+            inactiveOnColour: Colours.ui.mediaCounterFg
             isRound: true
             font: Tokens.font.label.medium
             horizontalPadding: Tokens.padding.medium
@@ -188,19 +190,19 @@ Item {
                         if (!audioJumpPopover.parent)
                             return 0;
                         const raw = counterPill.mapToItem(audioJumpPopover.parent, counterPill.width - width, 0).x;
-                        return Math.max(Tokens.padding.small, Math.min(raw, audioJumpPopover.parent.width - width - Tokens.padding.small));
+                        return Math.round(Math.max(Tokens.padding.small, Math.min(raw, audioJumpPopover.parent.width - width - Tokens.padding.small)));
                     }
                     y: {
                         const _t = audioJumpPopover.anchorTick;
                         if (!audioJumpPopover.parent)
                             return 0;
                         const raw = counterPill.mapToItem(audioJumpPopover.parent, 0, counterPill.height).y + Tokens.spacing.small;
-                        return Math.max(Tokens.padding.small, Math.min(raw, audioJumpPopover.parent.height - height - Tokens.padding.small));
+                        return Math.round(Math.max(Tokens.padding.small, Math.min(raw, audioJumpPopover.parent.height - height - Tokens.padding.small)));
                     }
                     radius: Tokens.rounding.large
                     level: 3
-                    implicitWidth: Tokens.dp(276)
-                    implicitHeight: Math.min(Tokens.dp(320), audioJumpList.contentHeight) + Tokens.padding.small * 2
+                    implicitWidth: Math.round(Tokens.dp(276))
+                    implicitHeight: Math.round(Math.min(Tokens.dp(320), audioJumpList.contentHeight) + Tokens.padding.small * 2)
 
                     transform: Scale {
                         yScale: audioJumpPopover.expanded ? 1 : 0.85
@@ -223,7 +225,7 @@ Item {
                     StyledRect {
                         anchors.fill: parent
                         radius: parent.radius
-                        color: Colours.palette.m3surfaceContainerLow
+                        color: Colours.ui.popoverBg
                         border.width: 1
                         border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
 
@@ -294,7 +296,7 @@ Item {
 
                                             anchors.fill: parent
                                             asynchronous: true
-                                            cache: true
+                                            cache: false
                                             smooth: true
                                             fillMode: Image.PreserveAspectCrop
                                             sourceSize.width: 64
@@ -451,7 +453,7 @@ Item {
                     coverSize: root.coverSize
                     barSpacing: Tokens.spacing.medium * root.scaleFactor
                     strokeWidth: Math.max(2.0, (360.0 / root.barCount - Tokens.spacing.small / 4.0) * root.scaleFactor)
-                    color: Colours.palette.m3primary
+                    color: Colours.ui.audioSpectrumColor
                     roundedCaps: Tokens.rounding.scale !== 0
                 }
 
@@ -505,7 +507,7 @@ Item {
                         anchors.fill: parent
                         visible: root.hasCover
                         asynchronous: true
-                        cache: true
+                        cache: false
                         smooth: true
                         fillMode: Image.PreserveAspectCrop
                         sourceSize.width: 512

@@ -78,6 +78,6 @@ sudo cmake --install build
 
 - **[Caelestia Shell](https://github.com/caelestia-dots/shell)** (`GPL-3.0`): Material 3 Expressive QML UI components (`qml/components/`), motion/token architecture (`src/theme/`), and SDF organic blob window styling & shaders (`src/blobs/`). All derived and modified components in `nest` are distributed under `GPL-3.0`.
 - **[Google Material Symbols Rounded](https://fonts.google.com/icons)** (`Apache-2.0`): Bundled icon fonts in `data/fonts/`.
-- **[Nunito](https://fonts.google.com/specimen/Nunito)** (`SIL OFL-1.1`): Bundled rounded ExtraBold typeface in `data/fonts/`.
+- **KittyTuneFlex** (based on [Google Sans Flex](https://fonts.google.com/specimen/Google+Sans+Flex), `SIL OFL-1.1`): Bundled variable UI typeface with Latin & Cyrillic support in `data/fonts/`.
 - **M3Shapes** (`Apache-2.0`): Material 3 rounded polygon morphing ported to C++20 / Qt 6 in `src/ui/m3shapes/`.
 - **System Libraries**: Qt 6 (`LGPL-3.0` / `GPL-3.0`), KF6WindowSystem (`LGPL-2.1+`), libarchive (`BSD-2-Clause`), TagLib (`LGPL-2.1` / `MPL-1.1`), md4c (`MIT`), `ffmpegthumbnailer` / FFmpeg (`GPL-2.0+` / `LGPL-2.1+`), and Poppler (`GPL-2.0+`).

@@ -4,6 +4,7 @@
 #include <qfilesystemwatcher.h>
 #include <qfont.h>
 #include <qobject.h>
+#include <qproperty.h>
 #include <qqmlintegration.h>
 #include <qtimer.h>
 
@@ -352,6 +353,10 @@ public:
     explicit FontTokens(QObject* parent = nullptr);
 
     void setScale(qreal scale);
+    void setStyle(const QString& style);
+    [[nodiscard]] QString style() const { return m_style; }
+    [[nodiscard]] QString sansFamily() const { return m_sansFamily; }
+    Q_INVOKABLE QFont badge(qreal pixelSize, int weight = 700) const;
 
     [[nodiscard]] FontStyle* headline() const { return m_headline; }
     [[nodiscard]] FontStyle* title() const { return m_title; }
@@ -361,12 +366,14 @@ public:
     [[nodiscard]] IconFontStyle* icon() const { return m_icon; }
 
 private:
-    static QFont makeFont(const QString& family, qreal pointSize, QFont::Weight weight, bool applyRond = true);
+    static QFont makeFont(const QStringList& families, qreal pointSize, float weight, float rond = -1.0f);
     void applyScale();
 
+    QStringList m_sansFamilies;
     QString m_sansFamily;
     QString m_monoFamily;
     QString m_iconFamily;
+    QString m_style = QStringLiteral("default");
     qreal m_scale = 1.0;
 
     FontStyle* m_headline;
@@ -422,7 +429,7 @@ class Tokens : public QObject {
     QML_ELEMENT
     QML_SINGLETON
 
-    Q_PROPERTY(qreal uiScale READ uiScale WRITE setUiScale NOTIFY uiScaleChanged)
+    Q_PROPERTY(qreal uiScale READ uiScale WRITE setUiScale BINDABLE bindableUiScale NOTIFY uiScaleChanged)
     Q_PROPERTY(bool animationsEnabled READ animationsEnabled WRITE setAnimationsEnabled NOTIFY animationsEnabledChanged)
     Q_PROPERTY(nest::theme::RoundingTokens* rounding READ rounding CONSTANT FINAL)
     Q_PROPERTY(nest::theme::SpacingTokens* spacing READ spacing CONSTANT FINAL)
@@ -435,8 +442,10 @@ public:
     static Tokens* instance();
     static Tokens* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
 
-    [[nodiscard]] qreal uiScale() const { return m_uiScale; }
+    [[nodiscard]] qreal uiScale() const { return m_uiScale.value(); }
+    QBindable<qreal> bindableUiScale() { return &m_uiScale; }
     void setUiScale(qreal scale);
+    void setFontStyle(const QString& style);
     [[nodiscard]] bool animationsEnabled() const { return m_animationsEnabled; }
     void setAnimationsEnabled(bool enabled);
     Q_INVOKABLE int dp(qreal px) const;
@@ -455,7 +464,7 @@ signals:
 private:
     explicit Tokens(QObject* parent = nullptr);
 
-    qreal m_uiScale = 1.0;
+    Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(Tokens, qreal, m_uiScale, 1.0, &Tokens::uiScaleChanged)
     bool m_animationsEnabled = true;
     RoundingTokens* m_rounding;
     SpacingTokens* m_spacing;

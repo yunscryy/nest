@@ -117,6 +117,7 @@ public:
     Q_INVOKABLE void nextTab();
     Q_INVOKABLE void prevTab();
     Q_INVOKABLE void navigate(const QString& path);
+    Q_INVOKABLE void navigateWithDirection(const QString& path, int directionHint);
     Q_INVOKABLE void navigateTab(int index, const QString& path);
     Q_INVOKABLE void goBack();
     Q_INVOKABLE void goForward();

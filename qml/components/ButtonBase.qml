@@ -68,6 +68,7 @@ StyledRect {
     StateLayer {
         id: stateLayer
 
+        preventStealing: true
         color: root.internalChecked ? root.activeOnColour : root.inactiveOnColour
         disabled: root.disabled
         onClicked: {

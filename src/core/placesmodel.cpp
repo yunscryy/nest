@@ -151,8 +151,7 @@ bool isPseudoFs(const QByteArray& fsType, const QString& mountPoint) {
         return true;
     }
 
-    if (mountPoint == QLatin1String("/boot") || mountPoint == QLatin1String("/boot/efi") ||
-        mountPoint.startsWith(QLatin1String("/snap/")) || mountPoint.startsWith(QLatin1String("/sys")) ||
+    if (mountPoint.startsWith(QLatin1String("/snap/")) || mountPoint.startsWith(QLatin1String("/sys")) ||
         mountPoint.startsWith(QLatin1String("/proc")) || mountPoint.startsWith(QLatin1String("/dev")) ||
         mountPoint.startsWith(QLatin1String("/run/user/")) || mountPoint == gvfsRoot) {
         return true;
@@ -166,6 +165,12 @@ bool isPseudoFs(const QByteArray& fsType, const QString& mountPoint) {
             return true;
     }
     return false;
+}
+
+bool isAutoHiddenMountPoint(const QString& mountPoint) {
+    return mountPoint == QLatin1String("/boot") ||
+           mountPoint == QLatin1String("/boot/efi") ||
+           mountPoint == QLatin1String("/efi");
 }
 
 QString extractPreferredMountPoint(const QVariant& mountPointsVar) {
@@ -278,6 +283,7 @@ PlacesModel::PlacesModel(QObject* parent)
 
     setupWatchers();
     refreshPlaces();
+    connect(AppController::instance(), &AppController::bookmarkIconsChanged, this, &PlacesModel::refreshBookmarks);
     refreshBookmarks();
     refreshDrives();
 
@@ -286,6 +292,7 @@ PlacesModel::PlacesModel(QObject* parent)
         refreshDrives();
     });
     connect(AppController::instance(), &AppController::sidebarPlacesConfigChanged, this, &PlacesModel::refreshPlaces);
+    connect(AppController::instance(), &AppController::sidebarDrivesConfigChanged, this, &PlacesModel::refreshDrives);
 }
 
 void PlacesModel::scheduleDriveRefresh() {
@@ -481,10 +488,12 @@ void PlacesModel::refreshBookmarks() {
     for (const auto& pair : raw) {
         if (!QFileInfo::exists(pair.first))
             continue;
+        const QString customIcon = AppController::instance()->bookmarkIcon(pair.first);
         list.append(QVariantMap{
             { QStringLiteral("label"), pair.second },
             { QStringLiteral("path"), pair.first },
-            { QStringLiteral("icon"), QStringLiteral("bookmark") },
+            { QStringLiteral("customIcon"), customIcon },
+            { QStringLiteral("icon"), customIcon.isEmpty() ? QStringLiteral("bookmark") : customIcon },
         });
     }
     m_bookmarks = std::move(list);
@@ -527,9 +536,18 @@ void PlacesModel::removeBookmark(const QString& path) {
     const auto before = raw.size();
     raw.erase(std::remove_if(raw.begin(), raw.end(), [&](const auto& p) { return p.first == clean; }), raw.end());
     if (raw.size() != before && saveBookmarksList(raw)) {
+        AppController::instance()->setBookmarkIcon(clean, QString());
         refreshBookmarks();
         emit toastMessage(I18n::instance()->tr(QStringLiteral("toast_bookmark_removed")));
     }
+}
+
+QString PlacesModel::bookmarkIcon(const QString& path) const {
+    return AppController::instance()->bookmarkIcon(path);
+}
+
+void PlacesModel::setBookmarkIcon(const QString& path, const QString& iconName) {
+    AppController::instance()->setBookmarkIcon(path, iconName);
 }
 
 void PlacesModel::moveBookmark(int fromIndex, int toIndex) {
@@ -560,6 +578,38 @@ void PlacesModel::moveBookmark(int fromIndex, int toIndex) {
 
 void PlacesModel::movePlace(const QString& fromId, const QString& toId) {
     AppController::instance()->moveSidebarPlaceById(fromId, toId);
+}
+
+void PlacesModel::moveDrive(const QString& fromId, const QString& toId) {
+    if (fromId.isEmpty() || toId.isEmpty() || fromId == toId)
+        return;
+    QStringList ids;
+    int fromIdx = -1;
+    int toIdx = -1;
+    for (int i = 0; i < m_drives.size(); ++i) {
+        const QString id = m_drives.at(i).toMap().value(QStringLiteral("driveId")).toString();
+        if (id.isEmpty())
+            continue;
+        if (id == fromId)
+            fromIdx = ids.size();
+        else if (id == toId)
+            toIdx = ids.size();
+        ids.append(id);
+    }
+    if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx)
+        AppController::instance()->reorderSidebarDrives(ids, fromIdx, toIdx);
+}
+
+void PlacesModel::moveEditableDrive(int fromIndex, int toIndex) {
+    if (fromIndex < 0 || fromIndex >= m_editableDrives.size() ||
+        toIndex < 0 || toIndex >= m_editableDrives.size() || fromIndex == toIndex) {
+        return;
+    }
+    QStringList ids;
+    ids.reserve(m_editableDrives.size());
+    for (const QVariant& v : std::as_const(m_editableDrives))
+        ids.append(v.toMap().value(QStringLiteral("id")).toString());
+    AppController::instance()->reorderSidebarDrives(ids, fromIndex, toIndex);
 }
 
 void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
@@ -632,6 +682,14 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         return meta;
     };
 
+    auto isSwapPartition = [](const QVariantMap& part, const QByteArray& fsType) {
+        if (fsType == QByteArrayLiteral("swap"))
+            return true;
+        const QString pt = part.value(QStringLiteral("Type")).toString().trimmed().toLower();
+        return pt == QLatin1String("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f") ||
+               pt == QLatin1String("0x82") || pt == QLatin1String("82");
+    };
+
     auto isSystemReservedPartition = [](const QVariantMap& part, const QByteArray& fsType) {
         if (fsType == QByteArrayLiteral("swap"))
             return true;
@@ -644,6 +702,8 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
                pt == QLatin1String("0x82") || pt == QLatin1String("82");
     };
 
+    const bool showFree = (AppController::instance()->driveSpaceMode() == QLatin1String("free"));
+
     for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) {
         const QString objPath = it.key().path();
         const UDisksInterfaceMap& ifaces = it.value();
@@ -653,8 +713,15 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             continue;
 
         const QVariantMap block = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Block"));
-        if (block.value(QStringLiteral("HintIgnore")).toBool())
-            continue;
+        const bool hintIgnore = block.value(QStringLiteral("HintIgnore")).toBool();
+        const QString idUsage = block.value(QStringLiteral("IdUsage")).toString();
+        const QByteArray fsType = block.value(QStringLiteral("IdType")).toByteArray();
+        bool autoHidden = false;
+        if (hintIgnore) {
+            if (!hasFs || fsType == QByteArrayLiteral("swap") || idUsage != QLatin1String("filesystem"))
+                continue;
+            autoHidden = true;
+        }
 
         if (hasEncrypted && !hasFs) {
             if (backingToCleartext.contains(objPath))
@@ -663,6 +730,10 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             const QString canonDev = canonicalDevicePath(devPath);
             if (!canonDev.isEmpty() && seenDevices.contains(canonDev))
                 continue;
+            const QString uuid = block.value(QStringLiteral("IdUUID")).toString().trimmed();
+            const QString driveId = !uuid.isEmpty()
+                ? (QStringLiteral("uuid:") + uuid)
+                : (!objPath.isEmpty() ? objPath : (QStringLiteral("dev:") + canonDev));
             const QString driveObj = block.value(QStringLiteral("Drive")).value<QDBusObjectPath>().path();
             const DriveMeta drvMeta = readDriveMeta(driveObj);
             const QString label = block.value(QStringLiteral("IdLabel")).toString().trimmed();
@@ -675,6 +746,9 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             const qint64 bytesTotal = block.value(QStringLiteral("Size")).toLongLong();
 
             outDrives.append(QVariantMap{
+                { QStringLiteral("driveId"), driveId },
+                { QStringLiteral("autoHidden"), autoHidden },
+                { QStringLiteral("ejectState"), QString() },
                 { QStringLiteral("name"), displayName },
                 { QStringLiteral("mountPoint"), QString() },
                 { QStringLiteral("devicePath"), devPath },
@@ -702,9 +776,10 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
 
         const QVariantMap fs = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Filesystem"));
         const QString mountPoint = extractPreferredMountPoint(fs.value(QStringLiteral("MountPoints")));
-        const QByteArray fsType = block.value(QStringLiteral("IdType")).toByteArray();
         if (!mountPoint.isEmpty() && isPseudoFs(fsType, mountPoint))
             continue;
+        if (isAutoHiddenMountPoint(mountPoint))
+            autoHidden = true;
 
         const QString devPath = decodeBlockDev(block);
         const bool isLoop = ifaces.contains(QStringLiteral("org.freedesktop.UDisks2.Loop"))
@@ -731,15 +806,16 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         qint64 bytesTotal = block.value(QStringLiteral("Size")).toLongLong();
 
         if (mountPoint.isEmpty()) {
-            const QString idUsage = block.value(QStringLiteral("IdUsage")).toString();
             if (idUsage != QLatin1String("filesystem"))
                 continue;
             const QVariantMap part = ifaces.value(QStringLiteral("org.freedesktop.UDisks2.Partition"));
-            if (isSystemReservedPartition(part, fsType))
+            if (isSwapPartition(part, fsType))
                 continue;
+            if (isSystemReservedPartition(part, fsType))
+                autoHidden = true;
             if (hintSystem && !drvMeta.removable && hintName.isEmpty() && label.isEmpty() &&
                 bytesTotal < (512LL * 1024 * 1024)) {
-                continue;
+                autoHidden = true;
             }
         }
 
@@ -750,13 +826,19 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         if (cryptoBacking == QLatin1String("/"))
             cryptoBacking.clear();
 
+        const QString uuid = block.value(QStringLiteral("IdUUID")).toString().trimmed();
+        const QString driveId = !uuid.isEmpty()
+            ? (QStringLiteral("uuid:") + uuid)
+            : (!objPath.isEmpty() ? objPath : (!canonDev.isEmpty() ? (QStringLiteral("dev:") + canonDev) : (QStringLiteral("mp:") + mountPoint)));
+
         QString displayName = !hintName.isEmpty() ? hintName : (!label.isEmpty() ? label : drvMeta.vendorModel);
         if (mountPoint == QLatin1String("/"))
             displayName = t->tr(QStringLiteral("drive_system"));
         else if (displayName.isEmpty())
-            displayName = QFileInfo(devPath).fileName();
+            displayName = !mountPoint.isEmpty() ? mountPoint : QFileInfo(devPath).fileName();
 
         qint64 bytesUsed = 0;
+        qint64 bytesFree = 0;
         if (!mountPoint.isEmpty()) {
             seenMounts.insert(mountPoint);
             const QStorageInfo si(mountPoint);
@@ -764,9 +846,11 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
                 const qint64 imgUsed = (si.isValid() && si.bytesTotal() > 0) ? si.bytesTotal() : bytesTotal;
                 bytesTotal = (drvMeta.size > imgUsed) ? drvMeta.size : imgUsed;
                 bytesUsed = imgUsed;
+                bytesFree = std::max<qint64>(0, bytesTotal - bytesUsed);
             } else if (si.isValid() && si.bytesTotal() > 0) {
                 bytesTotal = si.bytesTotal();
-                bytesUsed = (isLoop || isReadOnly) ? qint64(0) : (si.bytesTotal() - si.bytesAvailable());
+                bytesFree = (isLoop || isReadOnly) ? qint64(0) : std::max<qint64>(0, si.bytesAvailable());
+                bytesUsed = (isLoop || isReadOnly) ? qint64(0) : std::max<qint64>(0, bytesTotal - bytesFree);
             }
         } else if (isPhysicalUsb && isOpticalFs && drvMeta.size > bytesTotal) {
             bytesTotal = drvMeta.size;
@@ -779,11 +863,15 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             !mountPoint.isEmpty()
                 ? ((isLoop || isReadOnly)
                     ? formatBytes(bytesTotal)
-                    : t->arg2(QStringLiteral("drive_free_of"), formatBytes(bytesUsed),
+                    : t->arg2(QStringLiteral("drive_free_of"),
+                          formatBytes(showFree ? bytesFree : bytesUsed),
                           formatBytes(bytesTotal)))
                 : t->arg1(QStringLiteral("drive_click_mount"), formatBytes(bytesTotal));
 
         outDrives.append(QVariantMap{
+            { QStringLiteral("driveId"), driveId },
+            { QStringLiteral("autoHidden"), autoHidden },
+            { QStringLiteral("ejectState"), QString() },
             { QStringLiteral("name"), displayName },
             { QStringLiteral("mountPoint"), mountPoint },
             { QStringLiteral("devicePath"), devPath },
@@ -849,8 +937,12 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
         const qreal ratio = (!isLoop && !isReadOnly && total > 0)
             ? static_cast<qreal>(used) / static_cast<qreal>(total)
             : 0.0;
+        const QString driveId = !canonDev.isEmpty() ? (QStringLiteral("dev:") + canonDev) : (QStringLiteral("mp:") + mp);
 
         outDrives.append(QVariantMap{
+            { QStringLiteral("driveId"), driveId },
+            { QStringLiteral("autoHidden"), isAutoHiddenMountPoint(mp) },
+            { QStringLiteral("ejectState"), QString() },
             { QStringLiteral("name"), name },
             { QStringLiteral("mountPoint"), mp },
             { QStringLiteral("devicePath"), devPath },
@@ -871,7 +963,7 @@ void PlacesModel::queryUDisksDrives(QVariantList& outDrives) {
             { QStringLiteral("bytesUsed"), used },
             { QStringLiteral("usageRatio"), ratio },
             { QStringLiteral("formattedUsage"), (isLoop || isReadOnly) ? formatBytes(total)
-                : t->arg2(QStringLiteral("drive_free_of"), formatBytes(used), formatBytes(total)) },
+                : t->arg2(QStringLiteral("drive_free_of"), formatBytes(showFree ? avail : used), formatBytes(total)) },
             { QStringLiteral("icon"), (isLoop || isOpticalFs) ? QStringLiteral("album") : QStringLiteral("hard_drive") },
         });
     }
@@ -910,13 +1002,17 @@ void PlacesModel::queryGvfsDrives(QVariantList& outDrives) {
                 total = si.bytesTotal();
                 avail = si.bytesAvailable();
             }
+            const bool showFreeGvfs = (AppController::instance()->driveSpaceMode() == QLatin1String("free"));
             const qint64 used = std::max<qint64>(0, total - avail);
             const qreal ratio = total > 0 ? static_cast<qreal>(used) / static_cast<qreal>(total) : 0.0;
             const QString usage = total > 0
-                ? t->arg2(QStringLiteral("drive_free_of"), formatBytes(used), formatBytes(total))
+                ? t->arg2(QStringLiteral("drive_free_of"), formatBytes(showFreeGvfs ? avail : used), formatBytes(total))
                 : disp;
 
             outDrives.append(QVariantMap{
+                { QStringLiteral("driveId"), QStringLiteral("gvfs:") + raw },
+                { QStringLiteral("autoHidden"), false },
+                { QStringLiteral("ejectState"), QString() },
                 { QStringLiteral("name"), disp },
                 { QStringLiteral("mountPoint"), mp },
                 { QStringLiteral("devicePath"), raw },
@@ -981,6 +1077,9 @@ void PlacesModel::probeGioVolumesAsync() {
                         lowRoot.startsWith(QLatin1String("afc://"))) {
                         const QString disp = curName.isEmpty() ? formatGvfsDisplayName(curActRoot) : curName;
                         found.append(QVariantMap{
+                            { QStringLiteral("driveId"), QStringLiteral("gvfs:") + curActRoot },
+                            { QStringLiteral("autoHidden"), false },
+                            { QStringLiteral("ejectState"), QString() },
                             { QStringLiteral("name"), disp },
                             { QStringLiteral("mountPoint"), QString() },
                             { QStringLiteral("devicePath"), curActRoot },
@@ -1050,6 +1149,7 @@ void PlacesModel::refreshDrives() {
 
     if (list.isEmpty()) {
         const auto* t = I18n::instance();
+        const bool showFreeFallback = (AppController::instance()->driveSpaceMode() == QLatin1String("free"));
         QSet<QString> seenDevices;
         QList<QStorageInfo> vols = QStorageInfo::mountedVolumes();
         std::sort(vols.begin(), vols.end(), [](const QStorageInfo& a, const QStorageInfo& b) {
@@ -1076,7 +1176,11 @@ void PlacesModel::refreshDrives() {
             const qint64 total = si.bytesTotal();
             const qint64 avail = si.bytesAvailable();
             const qint64 used = std::max<qint64>(0, total - avail);
+            const QString driveId = !canonDev.isEmpty() ? (QStringLiteral("dev:") + canonDev) : (QStringLiteral("mp:") + mp);
             list.append(QVariantMap{
+                { QStringLiteral("driveId"), driveId },
+                { QStringLiteral("autoHidden"), isAutoHiddenMountPoint(mp) },
+                { QStringLiteral("ejectState"), QString() },
                 { QStringLiteral("name"), name },
                 { QStringLiteral("mountPoint"), mp },
                 { QStringLiteral("devicePath"), QFile::decodeName(si.device()) },
@@ -1094,20 +1198,36 @@ void PlacesModel::refreshDrives() {
                 { QStringLiteral("bytesTotal"), total },
                 { QStringLiteral("bytesUsed"), used },
                 { QStringLiteral("usageRatio"), total > 0 ? static_cast<qreal>(used) / static_cast<qreal>(total) : 0.0 },
-                { QStringLiteral("formattedUsage"), t->arg2(QStringLiteral("drive_free_of"), formatBytes(used), formatBytes(total)) },
+                { QStringLiteral("formattedUsage"), t->arg2(QStringLiteral("drive_free_of"), formatBytes(showFreeFallback ? avail : used), formatBytes(total)) },
                 { QStringLiteral("icon"), QStringLiteral("hard_drive") },
             });
         }
     }
 
-    if (!m_ejectingPaths.isEmpty()) {
+    if (!m_ejectingDrives.isEmpty()) {
         list.erase(std::remove_if(list.begin(), list.end(), [this](const QVariant& v) {
             const QVariantMap m = v.toMap();
+            const QString id = m.value(QStringLiteral("driveId")).toString();
             const QString obj = m.value(QStringLiteral("dbusObjectPath")).toString();
             const QString drv = m.value(QStringLiteral("driveObjectPath")).toString();
-            return (!obj.isEmpty() && m_ejectingPaths.contains(obj)) ||
-                   (!drv.isEmpty() && m_ejectingPaths.contains(drv));
+            const QString cry = m.value(QStringLiteral("cryptoBackingPath")).toString();
+            for (const EjectingEntry& e : std::as_const(m_ejectingDrives)) {
+                if ((!id.isEmpty() && id == e.driveId) ||
+                    (!obj.isEmpty() && e.matchPaths.contains(obj)) ||
+                    (!drv.isEmpty() && e.matchPaths.contains(drv)) ||
+                    (!cry.isEmpty() && e.matchPaths.contains(cry))) {
+                    return true;
+                }
+            }
+            return false;
         }), list.end());
+
+        for (const EjectingEntry& e : std::as_const(m_ejectingDrives)) {
+            QVariantMap snap = e.snapshot;
+            snap.insert(QStringLiteral("ejectState"), e.state);
+            snap.insert(QStringLiteral("autoHidden"), false);
+            list.append(snap);
+        }
     }
 
     auto driveTier = [](const QVariantMap& m) -> int {
@@ -1141,10 +1261,75 @@ void PlacesModel::refreshDrives() {
                    mb.value(QStringLiteral("name")).toString(), Qt::CaseInsensitive) < 0;
     });
 
-    if (list == m_drives)
+    const auto* app = AppController::instance();
+    const QStringList customOrder = app->driveOrder();
+    if (!customOrder.isEmpty() && list.size() > 1) {
+        QList<int> slotsIdx;
+        QList<QVariant> slotItems;
+        for (int i = 0; i < list.size(); ++i) {
+            const QString id = list.at(i).toMap().value(QStringLiteral("driveId")).toString();
+            if (!id.isEmpty() && customOrder.contains(id)) {
+                slotsIdx.append(i);
+                slotItems.append(list.at(i));
+            }
+        }
+        if (slotItems.size() > 1) {
+            std::stable_sort(slotItems.begin(), slotItems.end(), [&customOrder](const QVariant& a, const QVariant& b) {
+                const QString ia = a.toMap().value(QStringLiteral("driveId")).toString();
+                const QString ib = b.toMap().value(QStringLiteral("driveId")).toString();
+                return customOrder.indexOf(ia) < customOrder.indexOf(ib);
+            });
+            for (int k = 0; k < slotsIdx.size(); ++k)
+                list[slotsIdx.at(k)] = slotItems.at(k);
+        }
+    }
+
+    const QStringList disabledIds = app->disabledDriveIds();
+    const QStringList removedIds = app->removedDriveIds();
+    const QStringList revealedIds = app->revealedDriveIds();
+
+    QVariantList nextDrives;
+    QVariantList nextEditable;
+    QVariantList nextAddable;
+    for (const QVariant& v : std::as_const(list)) {
+        const QVariantMap m = v.toMap();
+        const QString id = m.value(QStringLiteral("driveId")).toString();
+        const bool isEjecting = !m.value(QStringLiteral("ejectState")).toString().isEmpty();
+        const bool autoHidden = m.value(QStringLiteral("autoHidden")).toBool();
+        const bool isAddable = !isEjecting && ((autoHidden && !revealedIds.contains(id)) || removedIds.contains(id));
+        if (isAddable) {
+            const QString mp = m.value(QStringLiteral("mountPoint")).toString();
+            const qint64 total = m.value(QStringLiteral("bytesTotal")).toLongLong();
+            QString sub = !mp.isEmpty() ? mp : m.value(QStringLiteral("devicePath")).toString();
+            if (total > 0)
+                sub = sub.isEmpty() ? formatBytes(total) : (sub + QStringLiteral(" · ") + formatBytes(total));
+            nextAddable.append(QVariantMap{
+                { QStringLiteral("id"), id },
+                { QStringLiteral("label"), m.value(QStringLiteral("name")).toString() },
+                { QStringLiteral("icon"), m.value(QStringLiteral("icon")).toString() },
+                { QStringLiteral("subtitle"), sub },
+                { QStringLiteral("isAutoHidden"), autoHidden },
+            });
+            continue;
+        }
+        const bool enabled = isEjecting || !disabledIds.contains(id);
+        nextEditable.append(QVariantMap{
+            { QStringLiteral("id"), id },
+            { QStringLiteral("label"), m.value(QStringLiteral("name")).toString() },
+            { QStringLiteral("icon"), m.value(QStringLiteral("icon")).toString() },
+            { QStringLiteral("enabled"), enabled },
+            { QStringLiteral("isAutoHidden"), autoHidden },
+        });
+        if (enabled)
+            nextDrives.append(m);
+    }
+
+    if (nextDrives == m_drives && nextEditable == m_editableDrives && nextAddable == m_addableDrives)
         return;
 
-    m_drives = std::move(list);
+    m_drives = std::move(nextDrives);
+    m_editableDrives = std::move(nextEditable);
+    m_addableDrives = std::move(nextAddable);
     emit drivesChanged();
 }
 
@@ -1326,7 +1511,63 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
         return;
     if (dbusObjectPath.startsWith(QLatin1String("gvfs-mp://")) ||
         dbusObjectPath.startsWith(QLatin1String("gvfs-uri://"))) {
-        unmountDrive(dbusObjectPath);
+        QList<EjectingEntry> added;
+        for (const QVariant& v : std::as_const(m_drives)) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("dbusObjectPath")).toString() == dbusObjectPath) {
+                EjectingEntry entry;
+                entry.driveId = m.value(QStringLiteral("driveId")).toString();
+                entry.matchPaths = { dbusObjectPath };
+                entry.snapshot = m;
+                entry.state = QStringLiteral("ejecting");
+                added.append(entry);
+            }
+        }
+        for (const EjectingEntry& e : std::as_const(added))
+            m_ejectingDrives.append(e);
+        if (!added.isEmpty())
+            refreshDrives();
+
+        const QString target = dbusObjectPath.startsWith(QLatin1String("gvfs-mp://"))
+            ? dbusObjectPath.mid(10) : dbusObjectPath.mid(11);
+        const QString gioBin = QStandardPaths::findExecutable(QStringLiteral("gio"));
+        if (gioBin.isEmpty()) {
+            m_ejectingDrives.erase(std::remove_if(m_ejectingDrives.begin(), m_ejectingDrives.end(),
+                [&dbusObjectPath](const EjectingEntry& e) { return e.matchPaths.contains(dbusObjectPath); }),
+                m_ejectingDrives.end());
+            refreshDrives();
+            return;
+        }
+        auto* proc = new QProcess(this);
+        connect(proc, &QProcess::finished, this, [this, proc, dbusObjectPath](int exitCode, QProcess::ExitStatus) {
+            proc->deleteLater();
+            if (exitCode != 0) {
+                m_ejectingDrives.erase(std::remove_if(m_ejectingDrives.begin(), m_ejectingDrives.end(),
+                    [&dbusObjectPath](const EjectingEntry& e) { return e.matchPaths.contains(dbusObjectPath); }),
+                    m_ejectingDrives.end());
+                refreshDrives();
+                const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                if (!isUserCancelledAuthError(QString(), err))
+                    emit driveError(err.isEmpty() ? I18n::instance()->tr(QStringLiteral("toast_drive_error")) : err);
+                return;
+            }
+            for (EjectingEntry& e : m_ejectingDrives) {
+                if (e.matchPaths.contains(dbusObjectPath))
+                    e.state = QStringLiteral("ejected");
+            }
+            refreshDrives();
+            emit toastMessage(I18n::instance()->tr(QStringLiteral("toast_drive_unmounted")));
+            QPointer<PlacesModel> self(this);
+            QTimer::singleShot(1100, this, [self, dbusObjectPath]() {
+                if (!self)
+                    return;
+                self->m_ejectingDrives.erase(std::remove_if(self->m_ejectingDrives.begin(), self->m_ejectingDrives.end(),
+                    [&dbusObjectPath](const EjectingEntry& e) { return e.matchPaths.contains(dbusObjectPath); }),
+                    self->m_ejectingDrives.end());
+                self->refreshDrives();
+            });
+        });
+        proc->start(gioBin, { QStringLiteral("mount"), QStringLiteral("-u"), target });
         return;
     }
 
@@ -1337,6 +1578,7 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
         QStringList mountedFsPaths;
         QStringList cryptoLockPaths;
         QStringList suppressedPaths;
+        QStringList ejectingDriveIds;
     };
     auto plan = std::make_shared<RemovePlan>();
     plan->driveObj = dbusObjectPath;
@@ -1364,41 +1606,66 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
         const bool sameDrive = (!plan->driveObj.isEmpty() && drv == plan->driveObj) || (obj == dbusObjectPath);
         if (!sameDrive)
             continue;
-        if (!obj.isEmpty())
+        if (!obj.isEmpty() && !plan->suppressedPaths.contains(obj))
             plan->suppressedPaths.append(obj);
         if (m.value(QStringLiteral("isMounted")).toBool() && !obj.isEmpty())
             plan->mountedFsPaths.append(obj);
         const QString backing = m.value(QStringLiteral("cryptoBackingPath")).toString();
         if (!backing.isEmpty() && !m.value(QStringLiteral("locked")).toBool() && !plan->cryptoLockPaths.contains(backing)) {
             plan->cryptoLockPaths.append(backing);
-            plan->suppressedPaths.append(backing);
+            if (!plan->suppressedPaths.contains(backing))
+                plan->suppressedPaths.append(backing);
         }
+
+        const QString id = m.value(QStringLiteral("driveId")).toString();
+        if (!id.isEmpty())
+            plan->ejectingDriveIds.append(id);
+        EjectingEntry entry;
+        entry.driveId = id;
+        if (!obj.isEmpty()) entry.matchPaths.append(obj);
+        if (!drv.isEmpty()) entry.matchPaths.append(drv);
+        if (!backing.isEmpty()) entry.matchPaths.append(backing);
+        entry.snapshot = m;
+        entry.state = QStringLiteral("ejecting");
+        m_ejectingDrives.append(entry);
     }
 
-    for (const QString& sp : std::as_const(plan->suppressedPaths)) {
-        if (!sp.isEmpty())
-            m_ejectingPaths.insert(sp);
-    }
+    refreshDrives();
 
-    // Immediately hide the ejecting drive from the UI so it never flashes as unmounted ("Mount")
-    const int beforeSize = m_drives.size();
-    m_drives.erase(std::remove_if(m_drives.begin(), m_drives.end(), [this](const QVariant& v) {
-        const QVariantMap m = v.toMap();
-        const QString obj = m.value(QStringLiteral("dbusObjectPath")).toString();
-        const QString drv = m.value(QStringLiteral("driveObjectPath")).toString();
-        return (!obj.isEmpty() && m_ejectingPaths.contains(obj)) ||
-               (!drv.isEmpty() && m_ejectingPaths.contains(drv));
-    }), m_drives.end());
-    if (m_drives.size() != beforeSize)
-        emit drivesChanged();
+    auto matchesPlan = [plan](const EjectingEntry& e) {
+        if (!e.driveId.isEmpty() && plan->ejectingDriveIds.contains(e.driveId))
+            return true;
+        for (const QString& p : std::as_const(plan->suppressedPaths)) {
+            if (!p.isEmpty() && e.matchPaths.contains(p))
+                return true;
+        }
+        return false;
+    };
 
-    auto clearSuppressed = [this, plan]() {
-        for (const QString& sp : std::as_const(plan->suppressedPaths))
-            m_ejectingPaths.remove(sp);
+    auto clearSuppressed = [this, matchesPlan]() {
+        m_ejectingDrives.erase(std::remove_if(m_ejectingDrives.begin(), m_ejectingDrives.end(), matchesPlan),
+            m_ejectingDrives.end());
+    };
+
+    auto markEjectedAndClearLater = [this, matchesPlan, clearSuppressed](const QString& toastMsg) {
+        for (EjectingEntry& e : m_ejectingDrives) {
+            if (matchesPlan(e))
+                e.state = QStringLiteral("ejected");
+        }
+        refreshDrives();
+        if (!toastMsg.isEmpty())
+            emit toastMessage(toastMsg);
+        QPointer<PlacesModel> self(this);
+        QTimer::singleShot(1100, this, [self, clearSuppressed]() {
+            if (!self)
+                return;
+            clearSuppressed();
+            self->refreshDrives();
+        });
     };
 
     auto runStep = std::make_shared<std::function<void()>>();
-    *runStep = [this, plan, runStep, clearSuppressed]() {
+    *runStep = [this, plan, runStep, clearSuppressed, markEjectedAndClearLater]() {
         auto bus = QDBusConnection::systemBus();
         if (!plan->mountedFsPaths.isEmpty()) {
             const QString fsObj = plan->mountedFsPaths.takeFirst();
@@ -1451,24 +1718,22 @@ void PlacesModel::safelyRemoveDrive(const QString& dbusObjectPath) {
                 QStringLiteral("org.freedesktop.UDisks2.Drive"), method);
             msg << QVariantMap{};
             auto* w = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
-            connect(w, &QDBusPendingCallWatcher::finished, this, [this, w, clearSuppressed](QDBusPendingCallWatcher*) {
+            connect(w, &QDBusPendingCallWatcher::finished, this, [this, w, clearSuppressed, markEjectedAndClearLater](QDBusPendingCallWatcher*) {
                 w->deleteLater();
                 QDBusPendingReply<> reply = *w;
-                clearSuppressed();
-                refreshDrives();
                 if (reply.isError()) {
+                    clearSuppressed();
+                    refreshDrives();
                     if (!isUserCancelledAuthError(reply.error().name(), reply.error().message()))
                         emit driveError(reply.error().message());
                     return;
                 }
-                emit toastMessage(I18n::instance()->tr(QStringLiteral("toast_drive_ejected")));
+                markEjectedAndClearLater(I18n::instance()->tr(QStringLiteral("toast_drive_ejected")));
             });
             return;
         }
 
-        clearSuppressed();
-        refreshDrives();
-        emit toastMessage(I18n::instance()->tr(QStringLiteral("toast_drive_unmounted")));
+        markEjectedAndClearLater(I18n::instance()->tr(QStringLiteral("toast_drive_unmounted")));
     };
     (*runStep)();
 }

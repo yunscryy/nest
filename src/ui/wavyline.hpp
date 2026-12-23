@@ -1,11 +1,12 @@
 #pragma once
 
+#include <qcolor.h>
 #include <qqmlintegration.h>
-#include <qquickpainteditem.h>
+#include <qquickitem.h>
 
 namespace nest::ui {
 
-class WavyLine : public QQuickPaintedItem {
+class WavyLine : public QQuickItem {
     Q_OBJECT
     QML_NAMED_ELEMENT(WavyLine)
 
@@ -72,8 +73,6 @@ public:
     [[nodiscard]] qreal value() const;
     void setValue(qreal value);
 
-    void paint(QPainter* painter) override;
-
 signals:
     void lineWidthChanged();
     void amplitudeMultiplierChanged();
@@ -89,10 +88,11 @@ signals:
     void radiusChanged();
     void valueChanged();
 
-private:
-    void paintLinear(QPainter* painter);
-    void paintArc(QPainter* painter);
+protected:
+    QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) override;
+    void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
 
+private:
     int m_lineWidth;
     qreal m_amplitudeMultiplier;
     int m_frequency;

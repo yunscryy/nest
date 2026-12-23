@@ -8,9 +8,12 @@
 #include <qguiapplication.h>
 #include <qicon.h>
 #include <qimagereader.h>
+#include <qjsondocument.h>
+#include <qjsonobject.h>
 #include <qmetaobject.h>
 #include <qmimedatabase.h>
 #include <qpainter.h>
+#include <qpainterpath.h>
 #include <qpalette.h>
 #include <qprocess.h>
 #include <qregularexpression.h>
@@ -24,9 +27,15 @@
 #include <qurl.h>
 #include <qurlquery.h>
 
+#ifdef NEST_HAS_LIBARCHIVE
+#include <archive.h>
+#include <archive_entry.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <memory>
 
 #include "pluginmanager.hpp"
@@ -218,6 +227,16 @@ QStringList collectSystemIconThemeSeeds() {
     if (QFileInfo::exists(qt5ctConf))
         push(QSettings(qt5ctConf, QSettings::IniFormat).value(QStringLiteral("Appearance/icon_theme")).toString());
 
+    const QString qtengineConf = cfgHome + QStringLiteral("/qtengine/config.json");
+    if (QFileInfo::exists(qtengineConf)) {
+        QFile f(qtengineConf);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            if (doc.isObject())
+                push(doc.object().value(QStringLiteral("theme")).toObject().value(QStringLiteral("iconTheme")).toString());
+        }
+    }
+
     push(QIcon::themeName());
     return ordered;
 }
@@ -236,7 +255,7 @@ bool isValidHexColor(const QString& s) {
 
 IconProvider::IconProvider()
     : QQuickImageProvider(QQuickImageProvider::Image)
-    , m_imageCache(64)
+    , m_imageCache(96)
     , m_generation(s_themeGeneration.load()) {
     {
         QMutexLocker lock(&s_providerRegistryMutex);
@@ -645,6 +664,7 @@ QImage IconProvider::requestImage(const QString& id, QSize* size, const QSize& r
 
     QString accentColor;
     bool preferNest = false;
+    bool isLight = false;
     if (qIdx >= 0) {
         const QUrlQuery query(id.mid(qIdx + 1));
         const QString a = QUrl::fromPercentEncoding(query.queryItemValue(QStringLiteral("a"), QUrl::FullyEncoded).toUtf8()).trimmed();
@@ -657,16 +677,17 @@ QImage IconProvider::requestImage(const QString& id, QSize* size, const QSize& r
         else if (isValidHexColor(p))
             accentColor = p;
         preferNest = query.queryItemValue(QStringLiteral("nest")) == QLatin1String("1");
+        isLight = query.queryItemValue(QStringLiteral("l")) == QLatin1String("1");
     }
 
-    QImage img = loadIconUnencoded(decoded, w, h, accentColor, preferNest);
+    QImage img = loadIconUnencoded(decoded, w, h, accentColor, preferNest, isLight);
     if (size)
         *size = img.size();
     return img;
 }
 
 QImage IconProvider::loadIconUnencoded(const QString& iconName, int w, int h,
-                                       const QString& accentColor, bool preferNest) {
+                                       const QString& accentColor, bool preferNest, bool isLight) {
     const int target = std::max(w, h);
     const QString decoded = iconName.trimmed();
 
@@ -680,16 +701,23 @@ QImage IconProvider::loadIconUnencoded(const QString& iconName, int w, int h,
         gen = m_generation;
     }
 
-    // Only Nest folder SVGs (scalable/places/) recolor dynamically inside Nest.
-    // Archives (scalable/mimetypes/) and files always keep their own MD3 colors.
-    const bool recolorFolder = (nestActive || preferNest) && !accentColor.isEmpty()
+    // Only Nest folder SVGs (scalable/places/) recolor dynamically to the user's accent color.
+    // Nest file icons (scalable/mimetypes/) keep their own hues, with richer tones on light themes.
+    const bool isNestPlaceSvg = (nestActive || preferNest)
         && filePath.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive)
         && filePath.contains(QLatin1String("/Nest/scalable/places/"));
+    const bool isNestMimeSvg = (nestActive || preferNest)
+        && filePath.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive)
+        && filePath.contains(QLatin1String("/Nest/scalable/mimetypes/"));
+    const bool recolorFolder = isNestPlaceSvg && !accentColor.isEmpty();
+    const bool recolorLightMime = isNestMimeSvg && isLight;
 
     const QString cacheKey = recolorFolder
-        ? QStringLiteral("%1@%2x%3#%4:%5:%6").arg(decoded).arg(w).arg(h).arg(gen).arg(accentColor, preferNest ? QStringLiteral("N") : QStringLiteral("S"))
-        : (preferNest ? QStringLiteral("N:%1@%2x%3#%4").arg(decoded).arg(w).arg(h).arg(gen)
-                      : QStringLiteral("%1@%2x%3#%4").arg(decoded).arg(w).arg(h).arg(gen));
+        ? QStringLiteral("%1@%2x%3#%4:%5:%6:%7").arg(decoded).arg(w).arg(h).arg(gen).arg(accentColor, preferNest ? QStringLiteral("N") : QStringLiteral("S"), isLight ? QStringLiteral("L") : QStringLiteral("D"))
+        : (recolorLightMime
+            ? QStringLiteral("%1@%2x%3#%4:%5:L").arg(decoded).arg(w).arg(h).arg(gen).arg(preferNest ? QStringLiteral("N") : QStringLiteral("S"))
+            : (preferNest ? QStringLiteral("N:%1@%2x%3#%4").arg(decoded).arg(w).arg(h).arg(gen)
+                          : QStringLiteral("%1@%2x%3#%4").arg(decoded).arg(w).arg(h).arg(gen)));
 
     {
         QMutexLocker lock(&m_mutex);
@@ -704,7 +732,7 @@ QImage IconProvider::loadIconUnencoded(const QString& iconName, int w, int h,
             if (recolorFolder) {
                 QFile svgFile(filePath);
                 if (svgFile.open(QIODevice::ReadOnly)) {
-                    const auto [frontCol, backCol, glyphCol] = nest::theme::deriveFolderColors(QColor(accentColor));
+                    const auto [frontCol, backCol, glyphCol] = nest::theme::deriveFolderColors(QColor(accentColor), isLight);
                     const QByteArray backHex = backCol.name(QColor::HexRgb).toUtf8();
                     const QByteArray frontHex = frontCol.name(QColor::HexRgb).toUtf8();
                     const QByteArray glyphHex = glyphCol.name(QColor::HexRgb).toUtf8();
@@ -719,6 +747,41 @@ QImage IconProvider::loadIconUnencoded(const QString& iconName, int w, int h,
                     svgBytes.replace("#0054a4", backHex);
                     svgBytes.replace("#96BDFF", frontHex);
                     svgBytes.replace("#96bdff", frontHex);
+                    renderer = std::make_unique<QSvgRenderer>(svgBytes);
+                }
+            } else if (recolorLightMime) {
+                QFile svgFile(filePath);
+                if (svgFile.open(QIODevice::ReadOnly)) {
+                    QByteArray svgBytes = svgFile.readAll();
+                    static const struct { const char* from; const char* to; } kLightMimeMap[] = {
+                        // red
+                        { "#FFB4AB", "#FF9B90" }, { "#DB7267", "#C25E54" },
+                        // orange
+                        { "#FFB783", "#FF9F54" }, { "#D27B33", "#B96720" },
+                        // green
+                        { "#96D783", "#86C674" }, { "#629F53", "#4E8A40" },
+                        // teal
+                        { "#6DD8CC", "#5BC7BC" }, { "#2BA196", "#008B81" },
+                        // cyan
+                        { "#6BD6DF", "#58C5CF" }, { "#269FA8", "#008A92" },
+                        // sky
+                        { "#7DD1FB", "#6CC0E9" }, { "#419AC2", "#2485AC" },
+                        // blue
+                        { "#ACC7FF", "#91B6FF" }, { "#6690DE", "#507BC8" },
+                        // indigo
+                        { "#C3C0FF", "#B0AEFF" }, { "#8987DF", "#7573C9" },
+                        // purple
+                        { "#DCB8FF", "#CEA5F5" }, { "#A780CD", "#916CB7" },
+                        // pink
+                        { "#FFAFD6", "#FA97CA" }, { "#CF72A4", "#B75E8F" },
+                        // gray
+                        { "#C6C6C7", "#D6D7D9" }, { "#909192", "#A4A6A9" },
+                    };
+                    for (const auto& m : kLightMimeMap) {
+                        svgBytes.replace(m.from, m.to);
+                        const QByteArray low = QByteArray(m.from).toLower();
+                        svgBytes.replace(low, m.to);
+                    }
                     renderer = std::make_unique<QSvgRenderer>(svgBytes);
                 }
             } else {
@@ -762,11 +825,409 @@ namespace {
 const std::shared_ptr<ThumbnailProvider::CacheStore>& sharedThumbStore() {
     static const std::shared_ptr<ThumbnailProvider::CacheStore> s_store = []() {
         auto s = std::make_shared<ThumbnailProvider::CacheStore>();
-        s->memCache.setMaxCost(16 * 1024 * 1024);
+        s->memCache.setMaxCost(8 * 1024 * 1024);
         s->missCache.setMaxCost(512);
         return s;
     }();
     return s_store;
+}
+
+static inline quint16 readLe16(const uchar* p) {
+    return static_cast<quint16>(p[0]) | (static_cast<quint16>(p[1]) << 8);
+}
+static inline quint32 readLe32(const uchar* p) {
+    return static_cast<quint32>(p[0]) | (static_cast<quint32>(p[1]) << 8)
+         | (static_cast<quint32>(p[2]) << 16) | (static_cast<quint32>(p[3]) << 24);
+}
+static inline void writeLe16(QByteArray& out, quint16 v) {
+    out.append(static_cast<char>(v & 0xFFu));
+    out.append(static_cast<char>((v >> 8) & 0xFFu));
+}
+static inline void writeLe32(QByteArray& out, quint32 v) {
+    out.append(static_cast<char>(v & 0xFFu));
+    out.append(static_cast<char>((v >> 8) & 0xFFu));
+    out.append(static_cast<char>((v >> 16) & 0xFFu));
+    out.append(static_cast<char>((v >> 24) & 0xFFu));
+}
+
+static QImage extractPeExeIcon(const QString& filePath) {
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    const qint64 fsz = f.size();
+    if (fsz < 0x100 || fsz > 128LL * 1024 * 1024)
+        return {};
+    const uchar* mapped = f.map(0, fsz);
+    QByteArray fallbackBuf;
+    const uchar* data = mapped;
+    const quint64 len = static_cast<quint64>(fsz);
+    if (!data) {
+        if (fsz > 32LL * 1024 * 1024)
+            return {};
+        fallbackBuf = f.readAll();
+        if (static_cast<quint64>(fallbackBuf.size()) != len)
+            return {};
+        data = reinterpret_cast<const uchar*>(fallbackBuf.constData());
+    }
+
+    auto has = [len](quint64 off, quint64 n) -> bool {
+        return off <= len && n <= (len - off);
+    };
+    if (!has(0, 0x40) || data[0] != 'M' || data[1] != 'Z')
+        return {};
+    const quint32 peOff = readLe32(data + 0x3C);
+    if (!has(peOff, 24) || std::memcmp(data + peOff, "PE\0\0", 4) != 0)
+        return {};
+
+    const quint16 numSections = readLe16(data + peOff + 6);
+    const quint16 optSize = readLe16(data + peOff + 20);
+    const quint64 optOff = static_cast<quint64>(peOff) + 24;
+    if (!has(optOff, optSize) || optSize < 0x60)
+        return {};
+    const quint16 magic = readLe16(data + optOff);
+    quint64 ddOff = 0;
+    quint32 numDd = 0;
+    if (magic == 0x010B && optSize >= 0x78) {
+        numDd = readLe32(data + optOff + 0x5C);
+        ddOff = optOff + 0x60;
+    } else if (magic == 0x020B && optSize >= 0x88) {
+        numDd = readLe32(data + optOff + 0x6C);
+        ddOff = optOff + 0x70;
+    } else {
+        return {};
+    }
+    if (numDd <= 2 || !has(ddOff + 16, 8))
+        return {};
+    const quint32 rsrcRva = readLe32(data + ddOff + 16);
+    const quint32 rsrcSize = readLe32(data + ddOff + 20);
+    if (rsrcRva == 0 || rsrcSize < 16)
+        return {};
+
+    struct Sec { quint32 va, vsize, rawPtr, rawSize; };
+    const quint64 secTableOff = optOff + optSize;
+    if (!has(secTableOff, static_cast<quint64>(numSections) * 40))
+        return {};
+    QVector<Sec> sections;
+    const int secCount = std::min<int>(numSections, 96);
+    sections.reserve(secCount);
+    for (int i = 0; i < secCount; ++i) {
+        const uchar* s = data + secTableOff + i * 40;
+        sections.push_back({ readLe32(s + 12), readLe32(s + 8), readLe32(s + 20), readLe32(s + 16) });
+    }
+    auto rvaToOff = [&](quint32 rva, quint64 need) -> quint64 {
+        for (const Sec& s : sections) {
+            const quint32 span = std::max(s.vsize, s.rawSize);
+            if (rva >= s.va && rva < s.va + span) {
+                const quint32 delta = rva - s.va;
+                if (delta < s.rawSize && has(static_cast<quint64>(s.rawPtr) + delta, need))
+                    return static_cast<quint64>(s.rawPtr) + delta;
+            }
+        }
+        return 0;
+    };
+
+    const quint64 rsrcBase = rvaToOff(rsrcRva, 16);
+    if (rsrcBase == 0)
+        return {};
+
+    struct IconDataEntry { quint32 id; quint32 rva; quint32 size; };
+    QHash<quint32, IconDataEntry> icons;
+    QVector<IconDataEntry> groups;
+
+    auto readDataEntry = [&](quint32 relOff) -> IconDataEntry {
+        const quint64 o = rsrcBase + relOff;
+        if (!has(o, 16))
+            return { 0, 0, 0 };
+        return { 0, readLe32(data + o), readLe32(data + o + 4) };
+    };
+    auto walkLangDir = [&](quint32 langDirRel, quint32 resId, bool isGroup) {
+        const quint64 o = rsrcBase + langDirRel;
+        if (!has(o, 16))
+            return;
+        const int total = std::min<int>(readLe16(data + o + 12) + readLe16(data + o + 14), 64);
+        if (total <= 0 || !has(o + 16, static_cast<quint64>(total) * 8))
+            return;
+        const quint32 entryVal = readLe32(data + o + 16 + 4);
+        if (entryVal & 0x80000000u)
+            return;
+        IconDataEntry de = readDataEntry(entryVal);
+        de.id = resId;
+        if (de.rva == 0 || de.size == 0)
+            return;
+        if (isGroup)
+            groups.push_back(de);
+        else if (!icons.contains(resId))
+            icons.insert(resId, de);
+    };
+    auto walkNameDir = [&](quint32 dirRel, bool isGroup) {
+        const quint64 o = rsrcBase + dirRel;
+        if (!has(o, 16))
+            return;
+        const int total = std::min<int>(readLe16(data + o + 12) + readLe16(data + o + 14), 256);
+        if (!has(o + 16, static_cast<quint64>(total) * 8))
+            return;
+        for (int i = 0; i < total; ++i) {
+            const uchar* ent = data + o + 16 + i * 8;
+            const quint32 nameOrId = readLe32(ent);
+            const quint32 off = readLe32(ent + 4);
+            if (!(off & 0x80000000u))
+                continue;
+            walkLangDir(off & 0x7FFFFFFFu, nameOrId & 0xFFFFu, isGroup);
+        }
+    };
+
+    const int rootTotal = std::min<int>(readLe16(data + rsrcBase + 12) + readLe16(data + rsrcBase + 14), 128);
+    if (!has(rsrcBase + 16, static_cast<quint64>(rootTotal) * 8))
+        return {};
+    for (int i = 0; i < rootTotal; ++i) {
+        const uchar* ent = data + rsrcBase + 16 + i * 8;
+        const quint32 typeId = readLe32(ent);
+        const quint32 off = readLe32(ent + 4);
+        if (!(off & 0x80000000u))
+            continue;
+        if (typeId == 3u)
+            walkNameDir(off & 0x7FFFFFFFu, false);
+        else if (typeId == 14u)
+            walkNameDir(off & 0x7FFFFFFFu, true);
+    }
+
+    if (groups.isEmpty() || icons.isEmpty())
+        return {};
+
+    const IconDataEntry& grp = groups.first();
+    const quint64 grpOff = rvaToOff(grp.rva, grp.size);
+    if (grpOff == 0 || grp.size < 6)
+        return {};
+    const quint16 count = readLe16(data + grpOff + 4);
+    if (count == 0 || grp.size < 6u + static_cast<quint32>(count) * 14u)
+        return {};
+
+    int bestScore = -1;
+    IconDataEntry bestIcon{};
+    uchar bestHeader[12]{};
+    bool found = false;
+    for (quint16 i = 0; i < std::min<quint16>(count, 64); ++i) {
+        const uchar* e = data + grpOff + 6 + i * 14;
+        const quint16 iconId = readLe16(e + 12);
+        auto it = icons.constFind(iconId);
+        if (it == icons.constEnd())
+            continue;
+        const int w = (e[0] == 0) ? 256 : e[0];
+        const int h = (e[1] == 0) ? 256 : e[1];
+        const int bpp = readLe16(e + 6);
+        const int dim = std::max(w, h);
+        const int sizeScore = (dim >= 64 && dim <= 256) ? (10000 + dim) : dim;
+        const int score = sizeScore * 100 + std::min(bpp, 32);
+        if (score > bestScore) {
+            bestScore = score;
+            bestIcon = it.value();
+            std::memcpy(bestHeader, e, 12);
+            found = true;
+        }
+    }
+    if (!found)
+        return {};
+
+    const quint64 iconOff = rvaToOff(bestIcon.rva, bestIcon.size);
+    if (iconOff == 0 || bestIcon.size < 16 || bestIcon.size > 4u * 1024u * 1024u)
+        return {};
+
+    static const uchar kPngSig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    if (std::memcmp(data + iconOff, kPngSig, 8) == 0)
+        return QImage::fromData(data + iconOff, static_cast<int>(bestIcon.size), "PNG");
+
+    QByteArray ico;
+    ico.reserve(22 + static_cast<int>(bestIcon.size));
+    writeLe16(ico, 0);
+    writeLe16(ico, 1);
+    writeLe16(ico, 1);
+    ico.append(reinterpret_cast<const char*>(bestHeader), 8);
+    writeLe32(ico, bestIcon.size);
+    writeLe32(ico, 22);
+    ico.append(reinterpret_cast<const char*>(data + iconOff), static_cast<int>(bestIcon.size));
+    return QImage::fromData(reinterpret_cast<const uchar*>(ico.constData()), ico.size(), "ICO");
+}
+
+static bool isIconThumbSuffix(const QString& suffix) {
+    static const QSet<QString> kIconExts = {
+        QStringLiteral("exe"), QStringLiteral("dll"), QStringLiteral("scr"), QStringLiteral("ocx"),
+        QStringLiteral("desktop"), QStringLiteral("apk"),
+        QStringLiteral("ico"), QStringLiteral("icns"), QStringLiteral("cur"),
+        QStringLiteral("svg"), QStringLiteral("svgz"),
+    };
+    return kIconExts.contains(suffix.toLower());
+}
+
+static QImage extractDesktopEntryIcon(const QString& filePath) {
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return {};
+    bool inDesktopEntry = false;
+    QString iconVal;
+    int lines = 0;
+    while (!f.atEnd() && lines < 256) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        ++lines;
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+            continue;
+        if (line.startsWith(QLatin1Char('['))) {
+            if (inDesktopEntry)
+                break;
+            inDesktopEntry = (line == QLatin1String("[Desktop Entry]"));
+            continue;
+        }
+        if (inDesktopEntry && line.startsWith(QLatin1String("Icon="))) {
+            iconVal = line.mid(5).trimmed();
+            break;
+        }
+    }
+    if (iconVal.isEmpty())
+        return {};
+    if (iconVal.startsWith(QLatin1Char('/')) && QFileInfo::exists(iconVal)) {
+        if (iconVal.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive) ||
+            iconVal.endsWith(QLatin1String(".svgz"), Qt::CaseInsensitive)) {
+            QSvgRenderer renderer(iconVal);
+            if (renderer.isValid()) {
+                QSize def = renderer.defaultSize();
+                if (def.isEmpty())
+                    def = QSize(256, 256);
+                def.scale(256, 256, Qt::KeepAspectRatio);
+                QImage img(def, QImage::Format_ARGB32_Premultiplied);
+                img.fill(Qt::transparent);
+                QPainter painter(&img);
+                renderer.render(&painter);
+                return img;
+            }
+        }
+        QImageReader reader(iconVal);
+        reader.setAutoTransform(true);
+        QSize orig = reader.size();
+        if (orig.isValid() && (orig.width() > 256 || orig.height() > 256)) {
+            orig.scale(256, 256, Qt::KeepAspectRatio);
+            reader.setScaledSize(orig);
+        }
+        return reader.read();
+    }
+    return IconProvider::renderIconImage(iconVal, 256);
+}
+
+#ifdef NEST_HAS_LIBARCHIVE
+static QByteArray readCurrentArchiveEntryBytes(struct archive* a, qint64 maxBytes) {
+    QByteArray out;
+    out.reserve(64 * 1024);
+    char buf[16384];
+    for (;;) {
+        const la_ssize_t n = archive_read_data(a, buf, sizeof(buf));
+        if (n < 0)
+            return {};
+        if (n == 0)
+            break;
+        if (out.size() + n > maxBytes)
+            return {};
+        out.append(buf, static_cast<qsizetype>(n));
+    }
+    return out;
+}
+
+static QByteArray readArchiveEntryData(struct archive* a, struct archive_entry* e, qint64 maxBytes) {
+    if (archive_entry_size_is_set(e) && archive_entry_size(e) > maxBytes)
+        return {};
+    return readCurrentArchiveEntryBytes(a, maxBytes);
+}
+
+static struct archive* openZipArchive(const QString& filePath) {
+    struct archive* a = archive_read_new();
+    if (!a)
+        return nullptr;
+    archive_read_support_format_zip(a);
+    const QByteArray native = QFile::encodeName(filePath);
+    if (archive_read_open_filename(a, native.constData(), 65536) != ARCHIVE_OK) {
+        archive_read_free(a);
+        return nullptr;
+    }
+    return a;
+}
+
+static QImage extractApkIcon(const QString& filePath) {
+    struct archive* a = openZipArchive(filePath);
+    if (!a)
+        return {};
+    struct archive_entry* e = nullptr;
+    int scanned = 0;
+    int bestScore = -1;
+    QByteArray bestBytes;
+    while (scanned < 2048 && archive_read_next_header(a, &e) == ARCHIVE_OK) {
+        ++scanned;
+        const QString p = QString::fromUtf8(archive_entry_pathname_utf8(e)).toLower();
+        if (!p.startsWith(QLatin1String("res/")) || !p.endsWith(QLatin1String(".png")))
+            continue;
+        if (!p.contains(QLatin1String("mipmap")) && !p.contains(QLatin1String("drawable")))
+            continue;
+        if (p.contains(QLatin1String("background")) || p.contains(QLatin1String("monochrome")) ||
+            p.contains(QLatin1String("foreground")) || p.contains(QLatin1String("splash"))) {
+            continue;
+        }
+        const bool isLauncher = p.contains(QLatin1String("ic_launcher"));
+        const bool isIcon = isLauncher || p.contains(QLatin1String("icon"));
+        if (!isIcon)
+            continue;
+        int densityScore = 10;
+        if (p.contains(QLatin1String("xxxhdpi"))) densityScore = 60;
+        else if (p.contains(QLatin1String("xxhdpi"))) densityScore = 50;
+        else if (p.contains(QLatin1String("xhdpi"))) densityScore = 40;
+        else if (p.contains(QLatin1String("hdpi"))) densityScore = 30;
+        else if (p.contains(QLatin1String("mdpi"))) densityScore = 20;
+        const qint64 sz = archive_entry_size_is_set(e) ? archive_entry_size(e) : 0;
+        if (sz > 2 * 1024 * 1024)
+            continue;
+        const int score = (isLauncher ? 1000 : 0) + densityScore + static_cast<int>(std::min<qint64>(sz / 1024, 99));
+        if (score > bestScore) {
+            const QByteArray bytes = readArchiveEntryData(a, e, 2 * 1024 * 1024);
+            if (!bytes.isEmpty()) {
+                bestScore = score;
+                bestBytes = bytes;
+            }
+        }
+    }
+    archive_read_free(a);
+    QImage img;
+    if (!bestBytes.isEmpty())
+        img.loadFromData(bestBytes, "PNG");
+    return img;
+}
+#endif // NEST_HAS_LIBARCHIVE
+
+static QImage roundThumbImage(const QImage& src, int squarePx) {
+    if (src.isNull() || src.width() <= 0 || src.height() <= 0)
+        return src;
+    // Center-crop to square so rectangular photos/videos get uniform rounded corners under PreserveAspectCrop
+    const int side = std::min(src.width(), src.height());
+    const int cx = (src.width() - side) / 2;
+    const int cy = (src.height() - side) / 2;
+    QImage sq = (src.width() == src.height()) ? src : src.copy(cx, cy, side, side);
+    const int outPx = squarePx > 0 ? squarePx : std::max(16, side);
+    if (sq.width() != outPx || sq.height() != outPx)
+        sq = sq.scaled(outPx, outPx, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    QImage out(sq.size(), QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    const qreal r = std::max<qreal>(2.0, outPx * 0.20);
+    QPainter p(&out);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QBrush(sq));
+    p.drawRoundedRect(QRectF(0, 0, sq.width(), sq.height()), r, r);
+    p.end();
+    return out;
+}
+
+static int bucketTargetPx(const QSize& req) {
+    const int raw = std::max(req.width(), req.height());
+    if (raw <= 112)
+        return 96;
+    if (raw <= 192)
+        return 160;
+    return 256;
 }
 
 class ThumbResponse : public QQuickImageResponse {
@@ -779,21 +1240,26 @@ public:
         }, Qt::QueuedConnection);
     }
 
-    explicit ThumbResponse(QString path, QString cacheKey, QSize requestedSize, QThreadPool* pool,
-        std::shared_ptr<ThumbnailProvider::CacheStore> store)
+    explicit ThumbResponse(QString path, QString cacheKey, QSize requestedSize, bool roundSquare, QThreadPool* pool,
+        QThreadPool* diskPool, int lifoPriority, std::shared_ptr<ThumbnailProvider::CacheStore> store)
         : m_path(std::move(path))
         , m_cacheKey(std::move(cacheKey))
         , m_requestedSize(requestedSize)
         , m_cancelled(std::make_shared<std::atomic_bool>(false))
         , m_pool(pool)
+        , m_diskPool(diskPool)
         , m_store(std::move(store)) {
-        pool->start([this, cancelled = m_cancelled, path = m_path, cacheKey = m_cacheKey,
-                     req = m_requestedSize, store = m_store]() {
+        auto* task = QRunnable::create([this, cancelled = m_cancelled, path = m_path, cacheKey = m_cacheKey,
+                                        req = m_requestedSize, roundSquare, diskPool = m_diskPool, store = m_store]() {
             if (cancelled->load()) {
                 finish(QImage(), QStringLiteral("Cancelled"));
                 return;
             }
-            QImage img = loadOrGenerate(path, req, *cancelled);
+            QString pendingCacheFile;
+            QByteArray pendingUri;
+            qint64 pendingMtime = 0;
+            QImage pendingToCache;
+            QImage img = loadOrGenerate(path, req, roundSquare, *cancelled, &pendingCacheFile, &pendingUri, &pendingMtime, &pendingToCache);
             if (cancelled->load()) {
                 finish(QImage(), QStringLiteral("Cancelled"));
                 return;
@@ -813,8 +1279,29 @@ public:
                         store->memCache.insert(cacheKey, new QImage(img), bytes);
                 }
                 finish(std::move(img), QString());
+                if (!pendingCacheFile.isEmpty() && !pendingToCache.isNull() && diskPool) {
+                    diskPool->start([pendingCacheFile, pendingUri, pendingMtime, pendingToCache]() {
+                        const QString cacheDir = QFileInfo(pendingCacheFile).absolutePath();
+                        QDir().mkpath(cacheDir);
+                        QTemporaryFile cacheTmp(cacheDir + QStringLiteral("/.tmp_XXXXXX.png"));
+                        if (cacheTmp.open()) {
+                            QImage tagged = pendingToCache;
+                            tagged.setText(QStringLiteral("Thumb::URI"), QString::fromLatin1(pendingUri));
+                            tagged.setText(QStringLiteral("Thumb::MTime"), QString::number(pendingMtime));
+                            if (tagged.save(&cacheTmp, "PNG")) {
+                                const QString tmpPath = cacheTmp.fileName();
+                                cacheTmp.setAutoRemove(false);
+                                cacheTmp.close();
+                                QFile::remove(pendingCacheFile);
+                                if (!QFile::rename(tmpPath, pendingCacheFile))
+                                    QFile::remove(tmpPath);
+                            }
+                        }
+                    }, -10);
+                }
             }
         });
+        pool->start(task, lifoPriority);
     }
 
     QQuickTextureFactory* textureFactory() const override {
@@ -852,12 +1339,15 @@ private:
         return src.scaled(targetPx, targetPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
 
-    static QImage loadOrGenerate(const QString& path, const QSize& req, const std::atomic_bool& cancelled) {
+    static QImage loadOrGenerate(const QString& path, const QSize& req, bool roundSquare, const std::atomic_bool& cancelled,
+        QString* outCacheFile, QByteArray* outUri, qint64* outMtime, QImage* outToCache) {
         const QFileInfo fi(path);
         if (!fi.exists() || fi.isDir() || fi.size() <= 0)
             return {};
 
-        const int targetPx = std::clamp(std::max(req.width(), req.height()), 96, 256);
+        const int targetPx = bucketTargetPx(req);
+        const QString suffix = fi.suffix().toLower();
+        const bool isIconThumb = isIconThumbSuffix(suffix);
         const QByteArray fileUri = QUrl::fromLocalFile(fi.absoluteFilePath()).toEncoded(QUrl::FullyEncoded);
         const QByteArray md5 = QCryptographicHash::hash(fileUri, QCryptographicHash::Md5).toHex();
         const QString cacheDir = thumbCacheDir();
@@ -869,21 +1359,49 @@ private:
             const QString cachedMtime = cachedReader.text(QStringLiteral("Thumb::MTime"));
             if (!cachedMtime.isEmpty() && cachedMtime.toLongLong() == mtimeSec) {
                 QImage cached = cachedReader.read();
-                if (!cached.isNull())
+                if (!cached.isNull()) {
+                    if (roundSquare && !isIconThumb)
+                        return roundThumbImage(cached, targetPx);
                     return scaleKeepingAspect(cached, targetPx);
+                }
             }
         }
 
         if (cancelled.load())
             return {};
 
-        QMimeDatabase mimeDb;
-        const QString mime = mimeDb.mimeTypeForFile(fi, QMimeDatabase::MatchDefault).name();
-        const QString suffix = fi.suffix().toLower();
-        QImage result;
+        static const QSet<QString> kImgExts = {
+            QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("webp"),
+            QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("tif"), QStringLiteral("tiff"),
+            QStringLiteral("avif"), QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("jxl"),
+            QStringLiteral("ico"), QStringLiteral("icns"), QStringLiteral("cur")
+        };
+        static const QSet<QString> kVidExts = {
+            QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("mov"),
+            QStringLiteral("avi"), QStringLiteral("wmv"), QStringLiteral("flv"), QStringLiteral("m4v"),
+            QStringLiteral("mpg"), QStringLiteral("mpeg"), QStringLiteral("3gp"), QStringLiteral("ts")
+        };
+        static const QSet<QString> kAudioExts = {
+            QStringLiteral("mp3"), QStringLiteral("flac"), QStringLiteral("ogg"), QStringLiteral("oga"),
+            QStringLiteral("opus"), QStringLiteral("wav"), QStringLiteral("m4a"), QStringLiteral("aac"),
+            QStringLiteral("alac"), QStringLiteral("wma"), QStringLiteral("aiff")
+        };
 
-        if (mime == QLatin1String("image/svg+xml") || suffix == QLatin1String("svg") ||
-            suffix == QLatin1String("svgz")) {
+        QString mime;
+        QImage result;
+        bool shouldRound = !isIconThumb;
+
+        if (suffix == QLatin1String("exe") || suffix == QLatin1String("dll") ||
+            suffix == QLatin1String("scr") || suffix == QLatin1String("ocx")) {
+            result = extractPeExeIcon(fi.filePath());
+        } else if (suffix == QLatin1String("desktop")) {
+            result = extractDesktopEntryIcon(fi.filePath());
+#ifdef NEST_HAS_LIBARCHIVE
+        } else if (suffix == QLatin1String("apk")) {
+            result = extractApkIcon(fi.filePath());
+#endif
+        } else if (suffix == QLatin1String("svg") || suffix == QLatin1String("svgz")) {
+            shouldRound = false;
             QSvgRenderer renderer(fi.filePath());
             if (renderer.isValid()) {
                 QSize def = renderer.defaultSize();
@@ -896,7 +1414,9 @@ private:
                 renderer.render(&painter);
                 result = img;
             }
-        } else if (mime.startsWith(QLatin1String("image/"))) {
+        } else if (kImgExts.contains(suffix)) {
+            if (fi.size() > 150LL * 1024 * 1024)
+                return {};
             QImageReader reader(fi.filePath());
             reader.setAutoTransform(true);
             QSize orig = reader.size();
@@ -905,7 +1425,7 @@ private:
                 reader.setScaledSize(orig);
             }
             result = reader.read();
-        } else if (mime.startsWith(QLatin1String("video/"))) {
+        } else if (kVidExts.contains(suffix)) {
             const QString tool = QStandardPaths::findExecutable(QStringLiteral("ffmpegthumbnailer"));
             if (!tool.isEmpty()) {
                 QTemporaryFile tmp(QDir::tempPath() + QStringLiteral("/nest_thumb_XXXXXX.png"));
@@ -921,7 +1441,7 @@ private:
                     }
                 }
             }
-            if (result.isNull()) {
+            if (result.isNull() && !cancelled.load()) {
                 const QString ff = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
                 if (!ff.isEmpty()) {
                     QProcess proc;
@@ -938,59 +1458,83 @@ private:
                     }
                 }
             }
-        } else if (mime.startsWith(QLatin1String("audio/")) ||
-                   QSet<QString>{ QStringLiteral("mp3"), QStringLiteral("flac"), QStringLiteral("ogg"),
-                       QStringLiteral("oga"), QStringLiteral("opus"), QStringLiteral("wav"),
-                       QStringLiteral("m4a"), QStringLiteral("aac"), QStringLiteral("alac"),
-                       QStringLiteral("wma"), QStringLiteral("aiff") }
-                       .contains(suffix)) {
+        } else if (kAudioExts.contains(suffix)) {
             result = extractAudioCoverArt(fi.filePath(), suffix);
-        } else if (mime == QLatin1String("application/pdf")) {
-            const QString tool = QStandardPaths::findExecutable(QStringLiteral("pdftoppm"));
-            if (!tool.isEmpty()) {
-                QTemporaryFile tmp(QDir::tempPath() + QStringLiteral("/nest_pdf_XXXXXX"));
-                if (tmp.open()) {
-                    const QString prefix = tmp.fileName();
-                    tmp.close();
-                    QFile::remove(prefix);
-                    QProcess proc;
-                    proc.start(tool, { QStringLiteral("-png"), QStringLiteral("-singlefile"),
-                                         QStringLiteral("-f"), QStringLiteral("1"), QStringLiteral("-l"),
-                                         QStringLiteral("1"), QStringLiteral("-scale-to"), QStringLiteral("256"),
-                                         fi.filePath(), prefix });
-                    const QString outPng = prefix + QStringLiteral(".png");
-                    if (proc.waitForFinished(4000) && proc.exitStatus() == QProcess::NormalExit &&
-                        proc.exitCode() == 0 && QFileInfo::exists(outPng)) {
-                        result.load(outPng, "PNG");
+        } else {
+            QMimeDatabase mimeDb;
+            mime = mimeDb.mimeTypeForFile(fi, QMimeDatabase::MatchDefault).name();
+            if (mime.startsWith(QLatin1String("image/"))) {
+                QImageReader reader(fi.filePath());
+                reader.setAutoTransform(true);
+                QSize orig = reader.size();
+                if (orig.isValid() && (orig.width() > 256 || orig.height() > 256)) {
+                    orig.scale(256, 256, Qt::KeepAspectRatio);
+                    reader.setScaledSize(orig);
+                }
+                result = reader.read();
+            } else if (mime.startsWith(QLatin1String("video/"))) {
+                const QString tool = QStandardPaths::findExecutable(QStringLiteral("ffmpegthumbnailer"));
+                if (!tool.isEmpty()) {
+                    QTemporaryFile tmp(QDir::tempPath() + QStringLiteral("/nest_thumb_XXXXXX.png"));
+                    if (tmp.open()) {
+                        const QString tmpName = tmp.fileName();
+                        tmp.close();
+                        QProcess proc;
+                        proc.start(tool, { QStringLiteral("-i"), fi.filePath(), QStringLiteral("-o"), tmpName,
+                                             QStringLiteral("-s"), QStringLiteral("256") });
+                        if (proc.waitForFinished(4000) && proc.exitStatus() == QProcess::NormalExit &&
+                            proc.exitCode() == 0) {
+                            result.load(tmpName, "PNG");
+                        }
                     }
-                    QFile::remove(outPng);
+                }
+            } else if (mime.startsWith(QLatin1String("audio/"))) {
+                result = extractAudioCoverArt(fi.filePath(), suffix);
+            } else if (mime == QLatin1String("application/pdf")) {
+                const QString tool = QStandardPaths::findExecutable(QStringLiteral("pdftoppm"));
+                if (!tool.isEmpty()) {
+                    QTemporaryFile tmp(QDir::tempPath() + QStringLiteral("/nest_pdf_XXXXXX"));
+                    if (tmp.open()) {
+                        const QString prefix = tmp.fileName();
+                        tmp.close();
+                        QFile::remove(prefix);
+                        QProcess proc;
+                        proc.start(tool, { QStringLiteral("-png"), QStringLiteral("-singlefile"),
+                                             QStringLiteral("-f"), QStringLiteral("1"), QStringLiteral("-l"),
+                                             QStringLiteral("1"), QStringLiteral("-scale-to"), QStringLiteral("256"),
+                                             fi.filePath(), prefix });
+                        const QString outPng = prefix + QStringLiteral(".png");
+                        if (proc.waitForFinished(4000) && proc.exitStatus() == QProcess::NormalExit &&
+                            proc.exitCode() == 0 && QFileInfo::exists(outPng)) {
+                            result.load(outPng, "PNG");
+                        }
+                        QFile::remove(outPng);
+                    }
                 }
             }
         }
 
-        if (result.isNull() && !cancelled.load())
+        if (result.isNull() && !cancelled.load() && !isIconThumb) {
+            if (mime.isEmpty()) {
+                QMimeDatabase mimeDb;
+                mime = mimeDb.mimeTypeForFile(fi, QMimeDatabase::MatchDefault).name();
+            }
             result = PluginManager::instance()->generateThumbnail(fi.filePath(), mime, 256);
+        }
 
         if (result.isNull() || cancelled.load())
             return {};
 
         const QImage toCache = scaleKeepingAspect(result, 256);
-        QDir().mkpath(cacheDir);
-        QTemporaryFile cacheTmp(cacheDir + QStringLiteral("/.tmp_XXXXXX.png"));
-        if (cacheTmp.open()) {
-            QImage tagged = toCache;
-            tagged.setText(QStringLiteral("Thumb::URI"), QString::fromLatin1(fileUri));
-            tagged.setText(QStringLiteral("Thumb::MTime"), QString::number(mtimeSec));
-            if (tagged.save(&cacheTmp, "PNG")) {
-                const QString tmpPath = cacheTmp.fileName();
-                cacheTmp.setAutoRemove(false);
-                cacheTmp.close();
-                QFile::remove(cacheFile);
-                if (!QFile::rename(tmpPath, cacheFile))
-                    QFile::remove(tmpPath);
-            }
+        if (outCacheFile && outUri && outMtime && outToCache) {
+            *outCacheFile = cacheFile;
+            *outUri = fileUri;
+            *outMtime = mtimeSec;
+            *outToCache = toCache;
         }
 
+        if (roundSquare && shouldRound)
+            return roundThumbImage(result, targetPx);
         return scaleKeepingAspect(toCache, targetPx);
     }
 
@@ -999,6 +1543,7 @@ private:
     QSize m_requestedSize;
     std::shared_ptr<std::atomic_bool> m_cancelled;
     QThreadPool* m_pool = nullptr;
+    QThreadPool* m_diskPool = nullptr;
     std::shared_ptr<ThumbnailProvider::CacheStore> m_store;
     QImage m_image;
     QString m_error;
@@ -1009,10 +1554,12 @@ private:
 ThumbnailProvider::ThumbnailProvider()
     : m_store(sharedThumbStore()) {
     m_pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount(), 4, 8));
+    m_diskPool.setMaxThreadCount(2);
 }
 
 ThumbnailProvider::~ThumbnailProvider() {
     m_pool.waitForDone(1500);
+    m_diskPool.waitForDone(1000);
 }
 
 void ThumbnailProvider::trimCaches() {
@@ -1032,7 +1579,12 @@ QQuickImageResponse* ThumbnailProvider::requestImageResponse(const QString& id, 
     const int qIdx = id.indexOf(QLatin1Char('?'));
     const QString rawPath = qIdx >= 0 ? id.left(qIdx) : id;
     const QString decodedPath = QUrl::fromPercentEncoding(rawPath.toUtf8());
-    const int targetPx = std::clamp(std::max(requestedSize.width(), requestedSize.height()), 96, 256);
+    bool roundSquare = false;
+    if (qIdx >= 0) {
+        const QUrlQuery q(id.mid(qIdx + 1));
+        roundSquare = (q.queryItemValue(QStringLiteral("r")) == QLatin1String("1"));
+    }
+    const int targetPx = bucketTargetPx(requestedSize);
     const QString cacheKey = id + QLatin1Char('@') + QString::number(targetPx);
 
     if (m_store) {
@@ -1043,7 +1595,8 @@ QQuickImageResponse* ThumbnailProvider::requestImageResponse(const QString& id, 
             return new ThumbResponse(QImage(), QStringLiteral("Unavailable"));
     }
 
-    return new ThumbResponse(decodedPath, cacheKey, requestedSize, &m_pool, m_store);
+    const int lifoPrio = m_lifoSeq.fetch_add(1, std::memory_order_relaxed);
+    return new ThumbResponse(decodedPath, cacheKey, requestedSize, roundSquare, &m_pool, &m_diskPool, lifoPrio, m_store);
 }
 
 } // namespace nest::core

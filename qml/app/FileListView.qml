@@ -24,6 +24,33 @@ Item {
     signal goUpRequested()
     signal scaleNoticeRequested(string text)
 
+    property int _hdrSortField: fileModel ? fileModel.sortField : FileModel.Name
+    property int _hdrSortOrder: fileModel ? fileModel.sortOrder : FileModel.Ascending
+    property bool _hdrIsTrash: fileModel ? fileModel.isTrash : false
+
+    Connections {
+        target: root.fileModel
+        function onModelResetCompleted(): void {
+            if (!root.fileModel)
+                return;
+            root._hdrSortField = root.fileModel.sortField;
+            root._hdrSortOrder = root.fileModel.sortOrder;
+            root._hdrIsTrash = root.fileModel.isTrash;
+        }
+        function onSortFieldChanged(): void {
+            if (root.fileModel && !root.fileModel.loading)
+                root._hdrSortField = root.fileModel.sortField;
+        }
+        function onSortOrderChanged(): void {
+            if (root.fileModel && !root.fileModel.loading)
+                root._hdrSortOrder = root.fileModel.sortOrder;
+        }
+        function onPathChanged(): void {
+            if (root.fileModel && !root.fileModel.loading)
+                root._hdrIsTrash = root.fileModel.isTrash;
+        }
+    }
+
     property bool alive: false
     readonly property bool dirPickerOnly: winCfg.pickerMode === "open" && winCfg.pickerDirectory
     readonly property real targetContentScale: AppController.listScale / 100.0
@@ -46,6 +73,10 @@ Item {
     property var rubberBaseIndices: []
     property string typeAheadQuery: ""
     property double _lastArrowRepeatMs: 0
+    property double _lastClickMs: 0
+    property int _lastClickIdx: -1
+    property real _lastClickX: 0
+    property real _lastClickY: 0
 
     function canStepArrowRepeat(event: var): bool {
         if (!event.isAutoRepeat)
@@ -128,12 +159,12 @@ Item {
             root.selectAndCenterSmooth(subMatch);
     }
 
-    readonly property int rowHeight: Math.round(Tokens.dp(48 * root.contentScale))
+    readonly property int rowHeight: Math.round(48 * Tokens.uiScale * root.contentScale)
     readonly property int rowGap: 2
-    readonly property int iconBoxSize: Math.round(Tokens.dp(28 * root.contentScale))
+    readonly property int iconBoxSize: Math.round(28 * Tokens.uiScale * root.contentScale)
     readonly property bool treeActive: root.fileModel !== null && root.fileModel.treeEnabled && !root.fileModel.isTrash && !root.fileModel.isArchive
-    readonly property real indentPerLevel: Math.round(Tokens.dp(24 * root.contentScale))
-    readonly property int metaColWidth: Tokens.dp(118)
+    readonly property real indentPerLevel: Math.round(24 * Tokens.uiScale * root.contentScale)
+    readonly property int metaColWidth: Math.round(118 * Tokens.uiScale)
     readonly property var visibleCols: {
         const cfg = AppController.listColumnsConfig || [];
         const out = [];
@@ -304,7 +335,14 @@ Item {
     }
 
     onFileModelChanged: {
+        if (root.fileModel && !root.fileModel.loading) {
+            root._hdrSortField = root.fileModel.sortField;
+            root._hdrSortOrder = root.fileModel.sortOrder;
+            root._hdrIsTrash = root.fileModel.isTrash;
+        }
         root.typeAheadQuery = "";
+        root._lastClickMs = 0;
+        root._lastClickIdx = -1;
         root.restoringScroll = true;
         if (root.alive)
             syncScrollState();
@@ -449,7 +487,7 @@ Item {
 
         interval: 16
         repeat: true
-        running: root.draggingSelection || (root.dragController !== null && root.dragController.anyActive)
+        running: root.visible && (root.draggingSelection || (root.dragController !== null && root.dragController.anyActive))
         onTriggered: {
             if (root.draggingSelection) {
                 let dy = 0;
@@ -461,12 +499,18 @@ Item {
                     root.updateRubberSelection();
             } else if (root.dragController && root.dragController.anyActive && root.dragController.hasPointerPos) {
                 const pt = listView.mapFromItem(null, root.dragController.winX, root.dragController.winY);
-                if (pt.x >= 0 && pt.x <= listView.width) {
+                if (pt.x >= -Tokens.dp(12) && pt.x <= listView.width + Tokens.dp(12)) {
+                    const edgeZone = Tokens.dp(52);
+                    const topOut = Tokens.dp(40);
+                    const botOut = Tokens.dp(40);
                     let dy = 0;
-                    if (pt.y >= 0 && pt.y < 32)
-                        dy = -Math.max(4, (32 - pt.y) * 0.45);
-                    else if (pt.y <= listView.height && pt.y > listView.height - 32)
-                        dy = Math.max(4, (pt.y - (listView.height - 32)) * 0.45);
+                    if (pt.y >= -topOut && pt.y < edgeZone) {
+                        const t = Math.max(0, Math.min(1, (edgeZone - pt.y) / (edgeZone + topOut * 0.5)));
+                        dy = -(3.0 + t * t * 18.0);
+                    } else if (pt.y > listView.height - edgeZone && pt.y <= listView.height + botOut) {
+                        const t = Math.max(0, Math.min(1, (pt.y - (listView.height - edgeZone)) / (edgeZone + botOut * 0.5)));
+                        dy = 3.0 + t * t * 18.0;
+                    }
                     if (dy !== 0 && root.scrollBy(dy))
                         root.dragController.updateHover(root.dragController.winX, root.dragController.winY);
                 }
@@ -480,6 +524,7 @@ Item {
 
         // Clean borderless column headers without capsule backdrop
         StyledRect {
+            visible: AppController.showListColumnHeader
             Layout.fillWidth: true
             Layout.leftMargin: Tokens.padding.medium
             Layout.rightMargin: Tokens.padding.medium
@@ -503,8 +548,8 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         maxWidth: parent.width
                         label: Tr.empty + Tr.tr("col_name")
-                        active: root.fileModel.sortField === FileModel.Name
-                        ascending: root.fileModel.sortOrder === FileModel.Ascending
+                        active: root._hdrSortField === FileModel.Name
+                        ascending: root._hdrSortOrder === FileModel.Ascending
                         onClicked: root.toggleSort(FileModel.Name)
                     }
                 }
@@ -520,7 +565,7 @@ Item {
                         readonly property int align: root.colAlignment(index, root.visibleCols.length)
                         readonly property int field: root.colSortField(String(modelData.id || ""))
                         readonly property string colLabel: {
-                            if (modelData.id === "modified" && root.fileModel && root.fileModel.isTrash)
+                            if (modelData.id === "modified" && root._hdrIsTrash)
                                 return Tr.empty + Tr.tr("col_deleted");
                             return String(modelData.label || "");
                         }
@@ -537,8 +582,8 @@ Item {
                             anchors.rightMargin: hdrColWrap.align === Text.AlignRight ? -8 : 0
                             maxWidth: parent.width + 16
                             label: hdrColWrap.colLabel
-                            active: root.fileModel.sortField === hdrColWrap.field
-                            ascending: root.fileModel.sortOrder === FileModel.Ascending
+                            active: root._hdrSortField === hdrColWrap.field
+                            ascending: root._hdrSortOrder === FileModel.Ascending
                             onClicked: root.toggleSort(hdrColWrap.field)
                         }
                     }
@@ -564,6 +609,8 @@ Item {
 
                 onPressed: mouse => {
                     listView.forceActiveFocus();
+                    root._lastClickMs = 0;
+                    root._lastClickIdx = -1;
                     if (mouse.button === Qt.RightButton) {
                         const pt = bgListMouse.mapToItem(null, mouse.x, mouse.y);
                         root.contextMenuRequested(pt.x, pt.y, -1);
@@ -620,16 +667,30 @@ Item {
                 focus: true
                 interactive: false
                 boundsBehavior: Flickable.StopAtBounds
-                cacheBuffer: 480
+                cacheBuffer: AppController.performanceProfile === "low_memory" ? 160 : 360
 
                 model: root.fileModel
+
+                Timer {
+                    id: listSaveScrollTimer
+                    interval: 120
+                    repeat: false
+                    onTriggered: {
+                        if (!root.restoringScroll && root.fileModel && root.fileModel === root.lastSavedModel
+                                && root.fileModel.hasLoadedOnce && !root.fileModel.loading) {
+                            const minY = listView.originY - listView.topMargin;
+                            root.fileModel.savedScrollY = Math.max(0, listView.contentY - minY);
+                        }
+                    }
+                }
 
                 onContentYChanged: {
                     if (!root.restoringScroll && root.fileModel && root.fileModel === root.lastSavedModel
                             && root.fileModel.hasLoadedOnce && !root.fileModel.loading) {
-                        const minY = listView.originY - listView.topMargin;
-                        root.fileModel.savedScrollY = Math.max(0, listView.contentY - minY);
+                        listSaveScrollTimer.restart();
                     }
+                    if (root.visible && root.dragController && root.dragController.anyActive && root.dragController.hasPointerPos)
+                        root.dragController.updateHover(root.dragController.winX, root.dragController.winY);
                 }
 
                 SmoothWheelHandler {
@@ -771,12 +832,16 @@ Item {
                     required property bool isSymlink
                     required property bool isHidden
                     required property bool isThumbnailable
+                    required property bool isPartialDownload
+                    required property bool isDownloadingActively
                     required property bool selected
                     required property int treeDepth
                     required property bool isExpanded
                     required property bool hasChildren
                     required property bool isGroupFirst
                     required property bool isGroupLast
+                    required property bool selectedPrev
+                    required property bool selectedNext
 
                     ListView.delayRemove: rowState.pressMode === "rubber"
                     width: listView.width
@@ -805,12 +870,16 @@ Item {
                         readonly property bool isSymlink: rowHost.isSymlink
                         readonly property bool isHidden: rowHost.isHidden
                         readonly property bool isThumbnailable: rowHost.isThumbnailable
+                        readonly property bool isPartialDownload: rowHost.isPartialDownload
+                        readonly property bool isDownloadingActively: rowHost.isDownloadingActively
                         readonly property bool selected: rowHost.selected
                         readonly property int treeDepth: rowHost.treeDepth
                         readonly property bool isExpanded: rowHost.isExpanded
                         readonly property bool hasChildren: rowHost.hasChildren
                         readonly property bool isGroupFirst: rowHost.isGroupFirst
                         readonly property bool isGroupLast: rowHost.isGroupLast
+                        readonly property bool selectedPrev: rowHost.selectedPrev
+                        readonly property bool selectedNext: rowHost.selectedNext
 
                         readonly property bool isVideo: {
                             if (isDir)
@@ -872,17 +941,17 @@ Item {
                             return Colours.palette.m3primaryContainer;
                         if (selected)
                             return Colours.palette.m3secondaryContainer;
-                        return AppController.showItemBackground ? Colours.tPalette.m3surfaceContainer : "transparent";
+                        return AppController.showItemBackground ? Colours.ui.fileItemBg : "transparent";
                     }
                     border.width: (isDropTarget || isContextTarget) ? 1.5 : 0
                     border.color: isDropTarget
                         ? Colours.palette.m3primary
                         : Qt.alpha(Colours.palette.m3primary, 0.7)
 
-                    topLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
-                    topRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
-                    bottomLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
-                    bottomRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? Tokens.rounding.large : isGroupLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    topLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? (selectedPrev ? Tokens.rounding.extraSmall : Tokens.rounding.large) : isGroupFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    topRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? (selectedPrev ? Tokens.rounding.extraSmall : Tokens.rounding.large) : isGroupFirst ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    bottomLeftRadius: rowState.pressed ? Tokens.rounding.medium : selected ? (selectedNext ? Tokens.rounding.extraSmall : Tokens.rounding.large) : isGroupLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
+                    bottomRightRadius: rowState.pressed ? Tokens.rounding.medium : selected ? (selectedNext ? Tokens.rounding.extraSmall : Tokens.rounding.large) : isGroupLast ? Tokens.rounding.large : Tokens.rounding.extraSmall
 
                     RadiusBehavior on topLeftRadius {}
                     RadiusBehavior on topRightRadius {}
@@ -916,7 +985,7 @@ Item {
                             interval: 220
                             repeat: false
                             onTriggered: {
-                                if (rowState.pressMode === "unselectedPending")
+                                if (rowState.pressMode === "unselectedPending" && (rowState.pressModifiers & Qt.ControlModifier) === 0)
                                     rowState.pressMode = "dragReady";
                             }
                         }
@@ -940,7 +1009,9 @@ Item {
                                 return;
                             }
                             if (mouse.button === Qt.LeftButton) {
-                                if (rowCard.selected) {
+                                if ((mouse.modifiers & Qt.ControlModifier) !== 0) {
+                                    pressMode = "unselectedPending";
+                                } else if (rowCard.selected) {
                                     pressMode = "dragReady";
                                 } else {
                                     pressMode = "unselectedPending";
@@ -954,7 +1025,7 @@ Item {
                                 return;
                             const dist = Math.hypot(mouse.x - dragStartX, mouse.y - dragStartY);
                             if (pressMode === "unselectedPending") {
-                                if (dist <= 6)
+                                if (dist <= 8)
                                     return;
                                 rowDragHoldTimer.stop();
                                 suppressClick = true;
@@ -982,9 +1053,11 @@ Item {
                                 root.updateRubberSelection();
                                 return;
                             }
-                            if (pressMode === "dragReady" && dist > 6 && !root.fileModel.isTrash && root.dragController) {
+                            if (pressMode === "dragReady" && dist > 8 && !root.fileModel.isTrash && root.dragController) {
                                 suppressClick = true;
                                 pressMode = "idle";
+                                root._lastClickMs = 0;
+                                root._lastClickIdx = -1;
                                 if (!rowCard.selected) {
                                     if ((pressModifiers & Qt.ControlModifier) !== 0)
                                         root.fileModel.selectItem(rowCard.index, false, true);
@@ -992,7 +1065,8 @@ Item {
                                         root.fileModel.selectOnly(rowCard.index);
                                 }
                                 const dragPaths = root.fileModel.selectedPaths();
-                                root.dragController.startNativeDrag(dragPaths);
+                                const wpt = rowState.mapToItem(null, mouse.x, mouse.y);
+                                root.dragController.startNativeDrag(dragPaths, wpt.x, wpt.y);
                             }
                         }
 
@@ -1019,23 +1093,32 @@ Item {
                                 const ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0;
                                 const shift = (mouse.modifiers & Qt.ShiftModifier) !== 0;
                                 if (AppController.singleClickOpen && !ctrl && !shift && !root.dirPickerOnly) {
+                                    root._lastClickMs = 0;
+                                    root._lastClickIdx = -1;
                                     root.fileModel.selectOnly(rowCard.index);
                                     root.itemActivated(rowCard.index, root.fileModel.get(rowCard.index));
                                 } else {
-                                    root.fileModel.selectItem(rowCard.index, ctrl, shift);
+                                    const nowMs = Date.now();
+                                    const wpt = rowState.mapToItem(null, mouse.x, mouse.y);
+                                    const isDouble = !ctrl && !shift
+                                            && root._lastClickIdx === rowCard.index
+                                            && (nowMs - root._lastClickMs) <= 360
+                                            && Math.hypot(wpt.x - root._lastClickX, wpt.y - root._lastClickY) <= 10;
+                                    if (isDouble) {
+                                        root._lastClickMs = 0;
+                                        root._lastClickIdx = -1;
+                                        root.itemActivated(rowCard.index, root.fileModel.get(rowCard.index));
+                                    } else {
+                                        root._lastClickMs = nowMs;
+                                        root._lastClickIdx = rowCard.index;
+                                        root._lastClickX = wpt.x;
+                                        root._lastClickY = wpt.y;
+                                        root.fileModel.selectItem(rowCard.index, ctrl, shift);
+                                    }
                                 }
                             } else if (mouse.button === Qt.MiddleButton) {
                                 root.itemMiddleClicked(rowCard.index, root.fileModel.get(rowCard.index));
                             }
-                        }
-
-                        onDoubleClicked: mouse => {
-                            rowDragHoldTimer.stop();
-                            pressMode = "idle";
-                            if (rowCard.isDirPickerDisabled || AppController.singleClickOpen)
-                                return;
-                            if (mouse.button === Qt.LeftButton)
-                                root.itemActivated(rowCard.index, root.fileModel.get(rowCard.index));
                         }
                     }
 
@@ -1053,10 +1136,17 @@ Item {
                         Item {
                             id: listIconBox
 
-                            readonly property bool allowThumb: AppController.showThumbnails && rowCard.isThumbnailable && rowCard.size > 0
+                            readonly property bool isIconThumb: {
+                                if (rowCard.isDir)
+                                    return false;
+                                const low = rowCard.name.toLowerCase();
+                                return low.endsWith(".exe") || low.endsWith(".dll") || low.endsWith(".scr") || low.endsWith(".ocx")
+                                    || low.endsWith(".desktop") || low.endsWith(".apk") || low.endsWith(".ico")
+                                    || low.endsWith(".icns") || low.endsWith(".cur") || low.endsWith(".svg") || low.endsWith(".svgz");
+                            }
+                            readonly property bool allowThumb: AppController.showThumbnails && rowCard.isThumbnailable && rowCard.size > 0 && !rowCard.isPartialDownload
                             readonly property bool thumbReady: allowThumb && rowThumb.status === Image.Ready
-                            readonly property bool videoThumbPending: allowThumb && rowCard.isVideo
-                                && rowThumb.status !== Image.Ready && rowThumb.status !== Image.Error
+                            readonly property bool showDownloadSpinner: rowCard.isPartialDownload && rowCard.isDownloadingActively
 
                             Layout.preferredWidth: root.iconBoxSize
                             Layout.preferredHeight: root.iconBoxSize
@@ -1065,36 +1155,93 @@ Item {
                             Image {
                                 id: rowIconImg
 
-                                readonly property bool shouldShow: !listIconBox.thumbReady && !listIconBox.videoThumbPending && status === Image.Ready
+                                readonly property bool shouldShow: !rowCard.isPartialDownload && (!listIconBox.allowThumb || rowThumb.status === Image.Error) && status === Image.Ready
 
                                 anchors.centerIn: parent
-                                width: Math.round(Tokens.dp(26 * root.contentScale))
-                                height: Math.round(Tokens.dp(26 * root.contentScale))
+                                width: Math.round(26 * Tokens.uiScale * root.contentScale)
+                                height: Math.round(26 * Tokens.uiScale * root.contentScale)
                                 asynchronous: true
-                                cache: true
+                                cache: false
                                 smooth: true
+                                mipmap: true
                                 fillMode: Image.PreserveAspectFit
-                                sourceSize.width: Math.max(32, Math.round(32 * root.targetContentScale))
-                                sourceSize.height: Math.max(32, Math.round(32 * root.targetContentScale))
+                                sourceSize.width: 64
+                                sourceSize.height: 64
                                 opacity: shouldShow ? 1 : 0
                                 visible: opacity > 0
 
                                 Behavior on opacity {
-                                    enabled: rowCard.isVideo
                                     Anim {
                                         type: Anim.FastEffects
                                     }
                                 }
 
-                                source: "image://nest-icon/" + encodeURIComponent(rowCard.iconName)
-                                    + "?v=" + AppController.iconThemeRevision
-                                    + (AppController.isNestIconThemeActive && rowCard.isDir
-                                        ? "&a=" + encodeURIComponent(Colours.palette.m3primary.toString())
-                                        : "")
+                                source: (!listIconBox.allowThumb || rowThumb.status === Image.Error) && !rowCard.isPartialDownload
+                                    ? ("image://nest-icon/" + encodeURIComponent(rowCard.iconName)
+                                        + "?v=" + AppController.iconThemeRevision
+                                        + (AppController.isNestIconThemeActive
+                                            ? ((rowCard.isDir ? ("&a=" + encodeURIComponent(Colours.palette.m3primary.toString())) : "")
+                                                + (Colours.light ? "&l=1" : ""))
+                                            : ""))
+                                    : ""
+                            }
+
+                            // Lazy partial download visual (zero LoadingIndicator/FrameAnimation overhead on normal files)
+                            Loader {
+                                anchors.fill: parent
+                                active: rowCard.isPartialDownload
+                                asynchronous: false
+                                sourceComponent: Item {
+                                    anchors.fill: parent
+
+                                    Image {
+                                        anchors.centerIn: parent
+                                        width: Math.round(26 * Tokens.uiScale * root.contentScale)
+                                        height: Math.round(26 * Tokens.uiScale * root.contentScale)
+                                        asynchronous: true
+                                        cache: false
+                                        smooth: true
+                                        fillMode: Image.PreserveAspectFit
+                                        sourceSize.width: 48
+                                        sourceSize.height: 48
+                                        source: "image://nest-icon/application-x-partial-download?v=" + AppController.iconThemeRevision
+                                            + (AppController.isNestIconThemeActive && Colours.light ? "&l=1" : "")
+                                        opacity: !listIconBox.showDownloadSpinner ? 1 : 0
+                                        scale: !listIconBox.showDownloadSpinner ? 1 : 0.85
+                                        visible: opacity > 0.01
+
+                                        Behavior on opacity {
+                                            enabled: Tokens.animationsEnabled
+                                            NumberAnimation { duration: Math.round(180 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                                        }
+                                        Behavior on scale {
+                                            enabled: Tokens.animationsEnabled
+                                            NumberAnimation { duration: Math.round(180 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                                        }
+                                    }
+
+                                    LoadingIndicator {
+                                        anchors.centerIn: parent
+                                        implicitSize: Math.round(22 * Tokens.uiScale * root.contentScale)
+                                        animated: listIconBox.showDownloadSpinner
+                                        opacity: listIconBox.showDownloadSpinner ? 1 : 0
+                                        scale: listIconBox.showDownloadSpinner ? 1 : 0.85
+                                        visible: opacity > 0.01
+
+                                        Behavior on opacity {
+                                            enabled: Tokens.animationsEnabled
+                                            NumberAnimation { duration: Math.round(180 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                                        }
+                                        Behavior on scale {
+                                            enabled: Tokens.animationsEnabled
+                                            NumberAnimation { duration: Math.round(180 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                                        }
+                                    }
+                                }
                             }
 
                             MaterialIcon {
-                                readonly property bool shouldShow: !listIconBox.thumbReady && !listIconBox.videoThumbPending && rowIconImg.status !== Image.Ready
+                                readonly property bool shouldShow: !rowCard.isPartialDownload && (!listIconBox.allowThumb || rowThumb.status === Image.Error) && rowIconImg.status !== Image.Ready
 
                                 anchors.centerIn: parent
                                 opacity: shouldShow ? 1 : 0
@@ -1105,23 +1252,21 @@ Item {
                                 color: rowCard.isDir ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
 
                                 Behavior on opacity {
-                                    enabled: rowCard.isVideo
                                     Anim {
                                         type: Anim.FastEffects
                                     }
                                 }
                             }
 
-                            StyledClippingRect {
+                            // Zero-FBO thumbnail (pre-rounded in C++ ThumbnailProvider; .exe stays unclipped PreserveAspectFit)
+                            Item {
                                 id: rowThumbClip
 
                                 anchors.fill: parent
-                                radius: Tokens.rounding.small
                                 opacity: listIconBox.thumbReady ? 1 : 0
                                 visible: opacity > 0
 
                                 Behavior on opacity {
-                                    enabled: rowCard.isVideo
                                     Anim {
                                         type: Anim.FastEffects
                                     }
@@ -1134,20 +1279,22 @@ Item {
                                     asynchronous: true
                                     cache: false
                                     smooth: true
-                                    fillMode: Image.PreserveAspectCrop
-                                    sourceSize.width: Math.max(48, Math.round(48 * root.targetContentScale))
-                                    sourceSize.height: Math.max(48, Math.round(48 * root.targetContentScale))
+                                    mipmap: true
+                                    fillMode: listIconBox.isIconThumb ? Image.PreserveAspectFit : Image.PreserveAspectCrop
+                                    sourceSize.width: 96
+                                    sourceSize.height: 96
                                     source: listIconBox.allowThumb
                                         ? ("image://nest-thumb/" + encodeURIComponent(rowCard.path)
                                            + "?s=" + rowCard.size
-                                           + "&m=" + (rowCard.modified ? rowCard.modified.getTime() : 0))
+                                           + "&m=" + (rowCard.modified ? rowCard.modified.getTime() : 0)
+                                           + "&r=1")
                                         : ""
                                 }
 
                                 StyledRect {
                                     anchors.centerIn: parent
-                                    width: Math.round(Tokens.dp(16 * Math.max(0.85, root.contentScale)))
-                                    height: Math.round(Tokens.dp(16 * Math.max(0.85, root.contentScale)))
+                                    width: Math.round(16 * Tokens.uiScale * Math.max(0.85, root.contentScale))
+                                    height: Math.round(16 * Tokens.uiScale * Math.max(0.85, root.contentScale))
                                     radius: Tokens.rounding.full
                                     visible: AppController.showMediaBadges && (rowCard.isVideo || rowCard.isAudio) && listIconBox.thumbReady
                                     color: Qt.alpha("#000000", 0.58)
@@ -1175,7 +1322,7 @@ Item {
                                 readonly property int matchStart: root.typeAheadQuery.length > 0
                                     ? fullText.toLowerCase().indexOf(root.typeAheadQuery.toLowerCase()) : -1
                                 readonly property int matchEnd: matchStart >= 0 ? (matchStart + root.typeAheadQuery.length) : -1
-                                readonly property color hlCol: Colours.palette.m3primary
+                                readonly property color hlCol: Colours.ui.searchHighlight
 
                                 visible: !rowCard.isRenaming
                                 anchors.left: parent.left
@@ -1248,7 +1395,7 @@ Item {
                                     height: Tokens.dp(24)
                                     radius: Tokens.rounding.full
                                     color: rowCard.isExpanded
-                                        ? Qt.alpha(Colours.palette.m3primary, rowCard.selected ? 0.16 : 0.12)
+                                        ? Qt.alpha(Colours.ui.treeExpandedAccent, rowCard.selected ? 0.16 : 0.12)
                                         : "transparent"
                                     opacity: shown ? 1 : 0
                                     enabled: shown
@@ -1266,7 +1413,7 @@ Item {
                                         radius: parent.radius
                                         acceptedButtons: Qt.LeftButton
                                         hoverEnabled: true
-                                        color: rowCard.isExpanded ? Colours.palette.m3primary : (rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface)
+                                        color: rowCard.isExpanded ? Colours.ui.treeExpandedAccent : (rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface)
                                         onPressed: mouse => {
                                             mouse.accepted = true;
                                             press(mouse.x, mouse.y);
@@ -1281,7 +1428,7 @@ Item {
                                         anchors.centerIn: parent
                                         text: "chevron_right"
                                         fontStyle: Tokens.font.icon.small
-                                        color: rowCard.isExpanded ? Colours.palette.m3primary : (rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant)
+                                        color: rowCard.isExpanded ? Colours.ui.treeExpandedAccent : (rowCard.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant)
                                         rotation: rowCard.isExpanded ? 90 : 0
 
                                         Behavior on rotation {
@@ -1423,7 +1570,7 @@ Item {
             StyledText {
                 text: hdrBtn.label
                 font: Tokens.font.label.medium
-                color: hdrBtn.active ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                color: hdrBtn.active ? Colours.ui.listSortActive : Colours.palette.m3onSurfaceVariant
                 elide: Text.ElideRight
             }
 
@@ -1431,7 +1578,7 @@ Item {
                 visible: hdrBtn.active
                 text: hdrBtn.ascending ? "arrow_upward" : "arrow_downward"
                 fontStyle: Tokens.font.icon.size(13).build()
-                color: Colours.palette.m3primary
+                color: Colours.ui.listSortActive
             }
         }
     }

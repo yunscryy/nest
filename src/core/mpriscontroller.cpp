@@ -8,9 +8,11 @@
 #include <qfileinfo.h>
 #include <qimage.h>
 #include <qjsengine.h>
+#include <qpointer.h>
 #include <qqmlengine.h>
 #include <qstandardpaths.h>
 #include <qurl.h>
+#include <qtconcurrentrun.h>
 
 #ifdef NEST_HAS_TAGLIB
 #include <attachedpictureframe.h>
@@ -208,108 +210,125 @@ void MprisController::refreshArtFile(const QString& localPath) {
     if (!fi.exists())
         return;
 
-    QImage artImg;
-#ifdef NEST_HAS_TAGLIB
+    QString artDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (artDir.isEmpty())
+        artDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    artDir += QStringLiteral("/mpris_art");
+    const qint64 mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+    const QByteArray hash = QCryptographicHash::hash(
+        (localPath + QLatin1Char('|') + QString::number(mtimeMs)).toUtf8(),
+        QCryptographicHash::Md5).toHex();
+    const QString artPath = QDir(artDir).filePath(QString::fromLatin1(hash) + QStringLiteral(".png"));
+
+    // Fast cache hit: avoid TagLib/IO work completely
+    if (QFileInfo::exists(artPath)) {
+        m_artUrl = QUrl::fromLocalFile(artPath).toString(QUrl::FullyEncoded);
+        return;
+    }
+
+    // Async extraction on background thread so track switches never hitch the UI
+    QPointer<MprisController> self(this);
+    const int trackGen = m_trackCounter;
     const QString suffix = fi.suffix().toLower();
-    const QByteArray native = QFile::encodeName(localPath);
-    auto loadBytes = [&artImg](const TagLib::ByteVector& bv) {
-        if (!bv.isEmpty())
-            artImg.loadFromData(reinterpret_cast<const uchar*>(bv.data()), static_cast<int>(bv.size()));
-    };
-
-    if (suffix == QLatin1String("mp3")) {
-        TagLib::MPEG::File f(native.constData());
-        if (f.isValid() && f.ID3v2Tag()) {
-            const auto frames = f.ID3v2Tag()->frameListMap()["APIC"];
-            if (!frames.isEmpty()) {
-                if (const auto* apic = dynamic_cast<TagLib::ID3v2::AttachedPictureFrame*>(frames.front()))
-                    loadBytes(apic->picture());
-            }
-        }
-    } else if (suffix == QLatin1String("flac")) {
-        TagLib::FLAC::File f(native.constData());
-        if (f.isValid()) {
-            const auto pics = f.pictureList();
-            if (!pics.isEmpty() && pics.front())
-                loadBytes(pics.front()->data());
-        }
-    } else if (suffix == QLatin1String("m4a") || suffix == QLatin1String("mp4") || suffix == QLatin1String("aac")
-               || suffix == QLatin1String("alac")) {
-        TagLib::MP4::File f(native.constData());
-        if (f.isValid() && f.tag()) {
-            const auto& map = f.tag()->itemMap();
-            if (map.contains("covr")) {
-                const auto covList = map["covr"].toCoverArtList();
-                if (!covList.isEmpty())
-                    loadBytes(covList.front().data());
-            }
-        }
-    } else if (suffix == QLatin1String("ogg") || suffix == QLatin1String("oga")) {
-        TagLib::Ogg::Vorbis::File f(native.constData());
-        if (f.isValid() && f.tag()) {
-            const auto pics = f.tag()->pictureList();
-            if (!pics.isEmpty() && pics.front())
-                loadBytes(pics.front()->data());
-        }
-    } else if (suffix == QLatin1String("opus")) {
-        TagLib::Ogg::Opus::File f(native.constData());
-        if (f.isValid() && f.tag()) {
-            const auto pics = f.tag()->pictureList();
-            if (!pics.isEmpty() && pics.front())
-                loadBytes(pics.front()->data());
-        }
-    }
-#endif
-
-    // Sidecar cover fallback (cover.jpg, folder.png, etc.)
-    if (artImg.isNull()) {
-        const QDir dir = fi.dir();
-        static const QStringList kSidecars = {
-            QStringLiteral("cover.jpg"), QStringLiteral("cover.jpeg"), QStringLiteral("cover.png"),
-            QStringLiteral("cover.webp"), QStringLiteral("folder.jpg"), QStringLiteral("folder.jpeg"),
-            QStringLiteral("folder.png"), QStringLiteral("album.jpg"), QStringLiteral("album.png"),
-            QStringLiteral(".cover.jpg"), QStringLiteral(".cover.png")
+    const QString dirPath = fi.dir().absolutePath();
+    const QString canonical = fi.canonicalFilePath().isEmpty() ? localPath : fi.canonicalFilePath();
+    (void)QtConcurrent::run([self, localPath, trackGen, suffix, dirPath, canonical, artDir, artPath]() {
+        QImage artImg;
+#ifdef NEST_HAS_TAGLIB
+        const QByteArray native = QFile::encodeName(localPath);
+        auto loadBytes = [&artImg](const TagLib::ByteVector& bv) {
+            if (!bv.isEmpty())
+                artImg.loadFromData(reinterpret_cast<const uchar*>(bv.data()), static_cast<int>(bv.size()));
         };
-        for (const QString& cand : kSidecars) {
-            const QString p = dir.filePath(cand);
-            if (QFileInfo::exists(p) && artImg.load(p))
-                break;
-        }
-    }
 
-    // Freedesktop thumbnail cache fallback (covers videos too when generated)
-    if (artImg.isNull()) {
-        const QString uri = QUrl::fromLocalFile(fi.canonicalFilePath().isEmpty() ? localPath : fi.canonicalFilePath())
-                                .toString(QUrl::FullyEncoded);
-        const QString md5 = QString::fromLatin1(QCryptographicHash::hash(uri.toUtf8(), QCryptographicHash::Md5).toHex());
-        const QString thumbBase = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/thumbnails");
-        for (const char* sz : { "large", "normal" }) {
-            const QString cand = thumbBase + QLatin1Char('/') + QLatin1String(sz) + QLatin1Char('/') + md5 + QStringLiteral(".png");
-            if (QFileInfo::exists(cand) && artImg.load(cand))
-                break;
+        if (suffix == QLatin1String("mp3")) {
+            TagLib::MPEG::File f(native.constData());
+            if (f.isValid() && f.ID3v2Tag()) {
+                const auto frames = f.ID3v2Tag()->frameListMap()["APIC"];
+                if (!frames.isEmpty()) {
+                    if (const auto* apic = dynamic_cast<TagLib::ID3v2::AttachedPictureFrame*>(frames.front()))
+                        loadBytes(apic->picture());
+                }
+            }
+        } else if (suffix == QLatin1String("flac")) {
+            TagLib::FLAC::File f(native.constData());
+            if (f.isValid()) {
+                const auto pics = f.pictureList();
+                if (!pics.isEmpty() && pics.front())
+                    loadBytes(pics.front()->data());
+            }
+        } else if (suffix == QLatin1String("m4a") || suffix == QLatin1String("mp4") || suffix == QLatin1String("aac")
+                   || suffix == QLatin1String("alac")) {
+            TagLib::MP4::File f(native.constData());
+            if (f.isValid() && f.tag()) {
+                const auto& map = f.tag()->itemMap();
+                if (map.contains("covr")) {
+                    const auto covList = map["covr"].toCoverArtList();
+                    if (!covList.isEmpty())
+                        loadBytes(covList.front().data());
+                }
+            }
+        } else if (suffix == QLatin1String("ogg") || suffix == QLatin1String("oga")) {
+            TagLib::Ogg::Vorbis::File f(native.constData());
+            if (f.isValid() && f.tag()) {
+                const auto pics = f.tag()->pictureList();
+                if (!pics.isEmpty() && pics.front())
+                    loadBytes(pics.front()->data());
+            }
+        } else if (suffix == QLatin1String("opus")) {
+            TagLib::Ogg::Opus::File f(native.constData());
+            if (f.isValid() && f.tag()) {
+                const auto pics = f.tag()->pictureList();
+                if (!pics.isEmpty() && pics.front())
+                    loadBytes(pics.front()->data());
+            }
         }
-    }
-
-    if (!artImg.isNull()) {
-        QString artDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-        if (artDir.isEmpty())
-            artDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
-        artDir += QStringLiteral("/mpris_art");
+#endif
+        if (artImg.isNull()) {
+            const QDir dir(dirPath);
+            static const QStringList kSidecars = {
+                QStringLiteral("cover.jpg"), QStringLiteral("cover.jpeg"), QStringLiteral("cover.png"),
+                QStringLiteral("cover.webp"), QStringLiteral("folder.jpg"), QStringLiteral("folder.jpeg"),
+                QStringLiteral("folder.png"), QStringLiteral("album.jpg"), QStringLiteral("album.png"),
+                QStringLiteral(".cover.jpg"), QStringLiteral(".cover.png")
+            };
+            for (const QString& cand : kSidecars) {
+                const QString p = dir.filePath(cand);
+                if (QFileInfo::exists(p) && artImg.load(p))
+                    break;
+            }
+        }
+        if (artImg.isNull()) {
+            const QString uri = QUrl::fromLocalFile(canonical).toString(QUrl::FullyEncoded);
+            const QString md5 = QString::fromLatin1(QCryptographicHash::hash(uri.toUtf8(), QCryptographicHash::Md5).toHex());
+            const QString thumbBase = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/thumbnails");
+            for (const char* sz : { "large", "normal" }) {
+                const QString cand = thumbBase + QLatin1Char('/') + QLatin1String(sz) + QLatin1Char('/') + md5 + QStringLiteral(".png");
+                if (QFileInfo::exists(cand) && artImg.load(cand))
+                    break;
+            }
+        }
+        if (artImg.isNull())
+            return;
         QDir dirObj(artDir);
         dirObj.mkpath(QStringLiteral("."));
-
-        // Keep directory bounded to 24 recent art files
         const auto existing = dirObj.entryInfoList(QStringList{ QStringLiteral("*.png") }, QDir::Files, QDir::Time);
         for (int i = 24; i < existing.size(); ++i)
             QFile::remove(existing.at(i).absoluteFilePath());
-
-        const QByteArray hash = QCryptographicHash::hash(
-            (localPath + QLatin1Char('|') + QString::number(fi.lastModified().toMSecsSinceEpoch())).toUtf8(),
-            QCryptographicHash::Md5).toHex();
-        const QString artPath = dirObj.filePath(QString::fromLatin1(hash) + QStringLiteral(".png"));
-        if (QFileInfo::exists(artPath) || artImg.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(artPath, "PNG"))
-            m_artUrl = QUrl::fromLocalFile(artPath).toString(QUrl::FullyEncoded);
-    }
+        if (!QFileInfo::exists(artPath))
+            artImg.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(artPath, "PNG");
+        if (!QFileInfo::exists(artPath))
+            return;
+        const QString url = QUrl::fromLocalFile(artPath).toString(QUrl::FullyEncoded);
+        if (self) {
+            QMetaObject::invokeMethod(self.data(), [self, trackGen, url]() {
+                if (!self || self->m_trackCounter != trackGen)
+                    return;
+                self->m_artUrl = url;
+                self->emitPropertiesChanged({ { QStringLiteral("Metadata"), self->buildMetadata() } });
+            }, Qt::QueuedConnection);
+        }
+    });
 }
 
 QVariantMap MprisController::buildMetadata() const {

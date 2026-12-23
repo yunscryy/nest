@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(nest VERSION 1.1.0 LANGUAGES CXX)
+project(nest VERSION 1.2.0 LANGUAGES CXX)
 
 option(NEST_INSTALL_OFFICIAL_PLUGINS "Install official example plugins during cmake --install" OFF)
 
@@ -331,6 +331,7 @@ qt_add_qml_module(nest_components
 target_link_libraries(nest_components PRIVATE
     nest_blobs
     nest_core
+    m3shapes
 )
 
 # 4. Main nest executable & Nest.UI QML module
@@ -362,6 +363,7 @@ set(NEST_APP_QMLS
     qml/app/CompressDialog.qml
     qml/app/FormatDriveDialog.qml
     qml/app/WriteImageDialog.qml
+    qml/app/BookmarkIconDialog.qml
     qml/app/PropertiesDialog.qml
     qml/app/OpenWithDialog.qml
 )
@@ -445,7 +447,7 @@ install(FILES data/icons/dev.nest.FileManager.svg DESTINATION ${CMAKE_INSTALL_DA
 install(FILES
     data/fonts/MaterialSymbolsRounded.ttf
     data/fonts/MaterialSymbolsRoundedFilled.ttf
-    data/fonts/Nunito-ExtraBold.ttf
+    data/fonts/KittyTuneFlex.ttf
     DESTINATION ${CMAKE_INSTALL_DATADIR}/nest/fonts)
 install(DIRECTORY data/icon-theme/Nest DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
 install(FILES data/nest.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)

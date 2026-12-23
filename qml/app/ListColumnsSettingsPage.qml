@@ -81,6 +81,22 @@ Item {
                     text: Tr.empty + Tr.tr("settings_list_columns_hint")
                 }
 
+                ToggleRow {
+                    id: showHeaderToggle
+
+                    first: true
+                    last: true
+                    Layout.bottomMargin: Tokens.spacing.medium
+                    text: Tr.empty + Tr.tr("settings_show_list_header")
+                    onToggled: AppController.showListColumnHeader = checked
+
+                    Binding {
+                        target: showHeaderToggle
+                        property: "checked"
+                        value: AppController.showListColumnHeader
+                    }
+                }
+
                 ListEditor {
                     id: editor
 

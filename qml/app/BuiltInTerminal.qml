@@ -159,7 +159,7 @@ Item {
         anchors.rightMargin: Tokens.padding.medium
         anchors.bottomMargin: Tokens.padding.medium
         radius: Tokens.rounding.extraLarge
-        color: Colours.tPalette.m3surfaceContainer
+        color: Colours.ui.contentCardBg
         clip: true
 
         ColumnLayout {
@@ -181,7 +181,7 @@ Item {
 
                 Rectangle {
                     anchors.fill: parent
-                    color: Colours.tPalette.m3surfaceContainerHigh
+                    color: Colours.ui.contentCardBgHigh
                 }
 
                 RowLayout {
@@ -255,7 +255,7 @@ Item {
                     fontSize: Math.max(9, Math.round(12 * Tokens.uiScale))
                     cursorStyle: "beam"
                     paletteMode: "auto"
-                    bgColor: Colours.tPalette.m3surfaceContainer
+                    bgColor: Colours.ui.contentCardBg
                     fgColor: Colours.palette.m3onSurface
                     accentColor: Colours.palette.m3primary
                     selectionColor: Qt.alpha(Colours.palette.m3primary, 0.34)
@@ -343,7 +343,7 @@ Item {
                     implicitWidth: exitRow.implicitWidth + Tokens.padding.large * 2
                     implicitHeight: Tokens.dp(42)
                     radius: Tokens.rounding.full
-                    color: Colours.tPalette.m3surfaceContainerHigh
+                    color: Colours.ui.contentCardBgHigh
 
                     RowLayout {
                         id: exitRow

@@ -16,6 +16,7 @@
 #include <qfontmetrics.h>
 #include <qguiapplication.h>
 #include <qimage.h>
+#include <qimagereader.h>
 #include <qjsengine.h>
 #include <qjsonarray.h>
 #include <qjsondocument.h>
@@ -32,6 +33,8 @@
 #endif
 #include <qprocess.h>
 #include <qqmlengine.h>
+#include <qquickwindow.h>
+#include <mutex>
 #include <qregularexpression.h>
 #include <qsavefile.h>
 #include <qsettings.h>
@@ -59,6 +62,7 @@
 #include "archivehelper.hpp"
 #include "formatutils.hpp"
 #include "i18n.hpp"
+#include "mimeapps.hpp"
 #include "pluginmanager.hpp"
 #include "thumbnailprovider.hpp"
 #include "windowblur.hpp"
@@ -111,8 +115,8 @@ const QList<ShortcutDef>& defaultShortcutDefs() {
         { "go_home",          "nav",   "Alt+Home" },
         { "refresh",          "nav",   "F5" },
         { "toggle_sidebar",   "nav",   "Tab" },
-        { "view_list",        "nav",   "Ctrl+1" },
-        { "view_grid",        "nav",   "Ctrl+2" },
+        { "view_list",        "nav",   "Ctrl+Alt+1" },
+        { "view_grid",        "nav",   "Ctrl+Alt+2" },
         { "open_terminal",    "nav",   "F4" },
         { "open_settings",    "nav",   "Ctrl+," },
         { "new_folder",       "files", "Ctrl+Shift+N" },
@@ -148,34 +152,62 @@ struct XdgDirLookup {
 };
 
 XdgDirLookup lookupXdgUserDir(const QString& key) {
-    XdgDirLookup res;
+    struct CachedXdgDirs {
+        std::mutex mtx;
+        QString path;
+        QDateTime lastMod;
+        qint64 size = -1;
+        QHash<QString, QString> entries;
+    };
+    static CachedXdgDirs s_cache;
+
     const QString cfg = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
     const QString userDirsPath = cfg + QStringLiteral("/user-dirs.dirs");
-    QFile f(userDirsPath);
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
-        return res;
+    const QFileInfo fi(userDirsPath);
+    const bool exists = fi.exists() && fi.isFile();
+    const QDateTime lm = exists ? fi.lastModified() : QDateTime();
+    const qint64 sz = exists ? fi.size() : -1;
 
-    const QString home = QDir::cleanPath(QDir::homePath());
-    const QString prefix = key + QLatin1Char('=');
-    while (!f.atEnd()) {
-        const QString line = QString::fromUtf8(f.readLine()).trimmed();
-        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
-            continue;
-        if (!line.startsWith(prefix))
-            continue;
-        res.keyFound = true;
-        QString val = line.mid(prefix.size()).trimmed();
-        if (val.size() >= 2 && ((val.startsWith(QLatin1Char('"')) && val.endsWith(QLatin1Char('"'))) ||
-                                (val.startsWith(QLatin1Char('\'')) && val.endsWith(QLatin1Char('\''))))) {
-            val = val.mid(1, val.size() - 2);
+    std::lock_guard<std::mutex> lock(s_cache.mtx);
+    if (s_cache.path != userDirsPath || s_cache.lastMod != lm || s_cache.size != sz) {
+        s_cache.path = userDirsPath;
+        s_cache.lastMod = lm;
+        s_cache.size = sz;
+        s_cache.entries.clear();
+        if (exists) {
+            QFile f(userDirsPath);
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                const QString home = QDir::cleanPath(QDir::homePath());
+                while (!f.atEnd()) {
+                    const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                    if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                        continue;
+                    const int eq = line.indexOf(QLatin1Char('='));
+                    if (eq <= 0)
+                        continue;
+                    const QString k = line.left(eq).trimmed();
+                    QString val = line.mid(eq + 1).trimmed();
+                    if (val.size() >= 2 && ((val.startsWith(QLatin1Char('"')) && val.endsWith(QLatin1Char('"'))) ||
+                                            (val.startsWith(QLatin1Char('\'')) && val.endsWith(QLatin1Char('\''))))) {
+                        val = val.mid(1, val.size() - 2);
+                    }
+                    val.replace(QStringLiteral("${HOME}"), home);
+                    val.replace(QStringLiteral("$HOME"), home);
+                    if (!val.isEmpty() && !val.startsWith(QLatin1Char('/')))
+                        val = home + QLatin1Char('/') + val;
+                    const QString cleaned = QDir::cleanPath(val);
+                    // Per xdg-user-dirs spec, pointing a directory to "$HOME/" disables that folder.
+                    s_cache.entries.insert(k, (cleaned == home) ? QString() : cleaned);
+                }
+            }
         }
-        val.replace(QStringLiteral("${HOME}"), home);
-        val.replace(QStringLiteral("$HOME"), home);
-        if (!val.isEmpty() && !val.startsWith(QLatin1Char('/')))
-            val = home + QLatin1Char('/') + val;
-        const QString cleaned = QDir::cleanPath(val);
-        // Per xdg-user-dirs spec, pointing a directory to "$HOME/" disables that folder.
-        res.path = (cleaned == home) ? QString() : cleaned;
+    }
+
+    XdgDirLookup res;
+    auto it = s_cache.entries.constFind(key);
+    if (it != s_cache.entries.constEnd()) {
+        res.keyFound = true;
+        res.path = it.value();
     }
     return res;
 }
@@ -370,7 +402,7 @@ QStringList allUserMimeAppsTargets(const QString& overridePath) {
 
 AppController::AppController(QObject* parent)
     : QObject(parent)
-    , m_showWindowControls(!nativeTilingWm()) {
+    , m_windowControlsMode(nativeTilingWm() ? QStringLiteral("close_only") : QStringLiteral("full")) {
     resetSidebarPlacesToDefault();
     m_listColumns = {
         { QStringLiteral("size"), true },
@@ -386,6 +418,10 @@ AppController::AppController(QObject* parent)
             return;
         loadSettings();
         emit settingsChanged();
+        emit mediaVolumeChanged();
+        emit gridScaleChanged();
+        emit listScaleChanged();
+        emit bookmarkIconsChanged();
         emit shortcutsChanged();
         emit sidebarPlacesConfigChanged();
         refreshIconThemeStatus();
@@ -407,6 +443,7 @@ AppController::AppController(QObject* parent)
             cfgHome + QStringLiteral("/qt6ct/qt6ct.conf"),
             cfgHome + QStringLiteral("/qt5ct/qt5ct.conf"),
             cfgHome + QStringLiteral("/lxqt/lxqt.conf"),
+            cfgHome + QStringLiteral("/qtengine/config.json"),
         };
         for (const QString& path : watchTargets) {
             if (QFileInfo::exists(path))
@@ -474,15 +511,27 @@ AppController::AppController(QObject* parent)
         });
     }
     if (QCoreApplication::instance()) {
-        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this,
-            &AppController::unregisterInstance);
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this]() {
+            if (m_deferredSaveTimer.isActive()) {
+                m_deferredSaveTimer.stop();
+                saveSettings();
+            }
+            unregisterInstance();
+        });
     }
     m_trimTimer.setSingleShot(true);
     m_trimTimer.setInterval(500);
     connect(&m_trimTimer, &QTimer::timeout, this, &AppController::performTrimMemory);
+    m_deferredSaveTimer.setSingleShot(true);
+    m_deferredSaveTimer.setInterval(350);
+    connect(&m_deferredSaveTimer, &QTimer::timeout, this, &AppController::saveSettings);
 }
 
 AppController::~AppController() {
+    if (m_deferredSaveTimer.isActive()) {
+        m_deferredSaveTimer.stop();
+        saveSettings();
+    }
     unregisterInstance();
 }
 
@@ -518,13 +567,20 @@ void AppController::setSettingsFileOverride(const QString& filePath) {
     m_hasTransparencyOverride = false;
     m_hasThemeVariantSetting = false;
     m_themeMode = QStringLiteral("system");
-    m_themeVariant = nest::theme::Colours::instance()->themeVariant();
+    m_themeVariant = QStringLiteral("tonalspot");
+    m_themeContrast = QStringLiteral("standard");
+    m_useCaelestiaTheme = false;
+    nest::theme::Colours::instance()->setUseCaelestiaTheme(false);
+    nest::theme::Colours::instance()->setThemeMode(m_themeMode);
+    nest::theme::Colours::instance()->setThemeVariant(m_themeVariant);
+    nest::theme::Colours::instance()->setThemeContrast(m_themeContrast);
     m_pickerWindowMode = QStringLiteral("floating");
     m_saveSession = false;
     m_sessionTabs.clear();
     m_sessionActiveIndex = 0;
     m_sidebarSchema = 2;
-    m_showWindowControls = !nativeTilingWm();
+    m_windowControlsMode = nativeTilingWm() ? QStringLiteral("close_only") : QStringLiteral("full");
+    m_bookmarkIcons.clear();
     m_clipboardImagePasteMode = QStringLiteral("auto");
     m_showItemBackground = true;
     m_animationSpeed = 1.0;
@@ -539,7 +595,8 @@ void AppController::setSettingsFileOverride(const QString& filePath) {
     m_resumeAudioAfterVideo = false;
     m_mediaVolume = 1.0;
     m_windowMode = QStringLiteral("balanced");
-    m_audioPlayerView = QStringLiteral("dock");
+    m_audioPlayerView = QStringLiteral("full");
+    m_terminalApp = QStringLiteral("auto");
     m_builtInTerminalEnabled = false;
     m_showSidebarSettingsButton = true;
     m_sidebarSettingsPosition = QStringLiteral("bottom");
@@ -550,17 +607,32 @@ void AppController::setSettingsFileOverride(const QString& filePath) {
     m_transferTabsOnClose = false;
     m_viewerOpenMode = QStringLiteral("current_tab");
     m_pauseMediaOnTabSwitch = false;
-    m_allowSimultaneousAudio = false;
+    m_allowSimultaneousAudio = true;
     m_defaultSortField = 0;
     m_defaultSortOrder = 0;
     m_showDuplicateAction = false;
+    m_showCreateSymlinkAction = true;
+    m_showSelectionBar = true;
+    m_showNotificationsBar = true;
+    m_showListColumnHeader = true;
+    m_lastPickerOpenDir.clear();
+    m_lastPickerSaveDir.clear();
     m_ignoreDefaultViewerInExplorer = false;
+    m_driveSpaceMode = QStringLiteral("used");
+    m_disabledDriveIds.clear();
+    m_removedDriveIds.clear();
+    m_revealedDriveIds.clear();
+    m_driveOrder.clear();
     m_mimeDefaults.clear();
     resetSidebarPlacesToDefault();
     loadSettings();
     updateSettingsWatcher();
     emit settingsChanged();
+    emit mediaVolumeChanged();
+    emit gridScaleChanged();
+    emit listScaleChanged();
     emit sidebarPlacesConfigChanged();
+    emit sidebarDrivesConfigChanged();
 }
 
 void AppController::updateSettingsWatcher() {
@@ -996,8 +1068,11 @@ void AppController::removeManagedWindow(QObject* window) {
 
 void AppController::unregisterWindow(QObject* window) {
     removeManagedWindow(window);
-    if (window)
+    if (window) {
+        if (auto* qw = qobject_cast<QQuickWindow*>(window))
+            qw->releaseResources();
         window->deleteLater();
+    }
     trimMemory();
 }
 
@@ -1428,20 +1503,33 @@ void AppController::loadSettings() {
     m_themeMode = (tm == QLatin1String("light") || tm == QLatin1String("dark")) ? tm : QStringLiteral("system");
     nest::theme::Colours::instance()->setThemeMode(m_themeMode);
 
+    const QString tc = obj.value(QStringLiteral("themeContrast")).toString(QStringLiteral("standard"));
+    m_themeContrast = nest::theme::normalizeM3ContrastName(tc);
+    nest::theme::Colours::instance()->setThemeContrast(m_themeContrast);
+
+    bool hasExplicitCaelestiaFlag = obj.contains(QStringLiteral("useCaelestiaTheme"));
+    const bool legacyUseCaelestia = hasExplicitCaelestiaFlag && obj.value(QStringLiteral("useCaelestiaTheme")).toBool(false);
+
     if (obj.contains(QStringLiteral("themeVariant"))) {
         m_hasThemeVariantSetting = true;
         const QString rawVar = obj.value(QStringLiteral("themeVariant")).toString().trimmed();
-        if (rawVar.compare(QLatin1String("system"), Qt::CaseInsensitive) == 0)
-            m_themeVariant = QStringLiteral("system");
-        else if (rawVar.startsWith(QLatin1String("plugin:")))
+        if (rawVar.compare(QLatin1String("caelestia"), Qt::CaseInsensitive) == 0 ||
+            legacyUseCaelestia ||
+            (rawVar.compare(QLatin1String("system"), Qt::CaseInsensitive) == 0 && !hasExplicitCaelestiaFlag)) {
+            m_themeVariant = QStringLiteral("caelestia");
+        } else if (rawVar.compare(QLatin1String("system"), Qt::CaseInsensitive) == 0) {
+            m_themeVariant = QStringLiteral("tonalspot");
+        } else if (rawVar.startsWith(QLatin1String("plugin:"))) {
             m_themeVariant = rawVar;
-        else
+        } else {
             m_themeVariant = nest::theme::normalizeM3VariantName(rawVar);
-        nest::theme::Colours::instance()->setThemeVariant(m_themeVariant);
+        }
     } else {
         m_hasThemeVariantSetting = false;
-        m_themeVariant = nest::theme::Colours::instance()->themeVariant();
+        m_themeVariant = legacyUseCaelestia ? QStringLiteral("caelestia") : QStringLiteral("tonalspot");
     }
+    m_useCaelestiaTheme = (m_themeVariant == QLatin1String("caelestia"));
+    nest::theme::Colours::instance()->setThemeVariant(m_themeVariant);
 
     const QString pwm = obj.value(QStringLiteral("pickerWindowMode")).toString(QStringLiteral("floating"));
     m_pickerWindowMode = (pwm == QLatin1String("tiled")) ? QStringLiteral("tiled") : QStringLiteral("floating");
@@ -1459,6 +1547,10 @@ void AppController::loadSettings() {
     const int rawScale = obj.value(QStringLiteral("uiScale")).toInt(100);
     m_uiScale = std::clamp(((rawScale + 2) / 5) * 5, 85, 130);
     nest::theme::Tokens::instance()->setUiScale(static_cast<qreal>(m_uiScale) / 100.0);
+
+    const QString fsRaw = obj.value(QStringLiteral("fontStyle")).toString(QStringLiteral("default")).trimmed().toLower();
+    m_fontStyle = (fsRaw == QLatin1String("expressive")) ? QStringLiteral("expressive") : QStringLiteral("default");
+    nest::theme::Tokens::instance()->setFontStyle(m_fontStyle);
 
     const QString lm = obj.value(QStringLiteral("languageMode")).toString(QStringLiteral("system"));
     I18n::instance()->setLanguageMode(lm);
@@ -1538,10 +1630,33 @@ void AppController::loadSettings() {
     m_listScale = std::clamp(((rawListScale + 5) / 10) * 10, 70, 160);
     m_showMediaBadges = obj.value(QStringLiteral("showMediaBadges")).toBool(true);
     m_showThumbnails = obj.value(QStringLiteral("showThumbnails")).toBool(true);
-    if (obj.contains(QStringLiteral("showWindowControls")))
-        m_showWindowControls = obj.value(QStringLiteral("showWindowControls")).toBool(!nativeTilingWm());
-    else
-        m_showWindowControls = !nativeTilingWm();
+    if (obj.contains(QStringLiteral("windowControlsMode"))) {
+        const QString wcm = obj.value(QStringLiteral("windowControlsMode")).toString();
+        if (wcm == QLatin1String("none"))
+            m_windowControlsMode = QStringLiteral("none");
+        else if (wcm == QLatin1String("close_only"))
+            m_windowControlsMode = QStringLiteral("close_only");
+        else if (wcm == QLatin1String("full"))
+            m_windowControlsMode = QStringLiteral("full");
+        else
+            m_windowControlsMode = nativeTilingWm() ? QStringLiteral("close_only") : QStringLiteral("full");
+    } else if (obj.contains(QStringLiteral("showWindowControls"))) {
+        m_windowControlsMode = obj.value(QStringLiteral("showWindowControls")).toBool(!nativeTilingWm())
+            ? QStringLiteral("full") : QStringLiteral("close_only");
+    } else {
+        m_windowControlsMode = nativeTilingWm() ? QStringLiteral("close_only") : QStringLiteral("full");
+    }
+
+    m_bookmarkIcons.clear();
+    if (obj.value(QStringLiteral("bookmarkIcons")).isObject()) {
+        const QJsonObject biObj = obj.value(QStringLiteral("bookmarkIcons")).toObject();
+        for (auto it = biObj.constBegin(); it != biObj.constEnd(); ++it) {
+            const QString clean = QDir::cleanPath(it.key());
+            const QString iconName = it.value().toString().trimmed();
+            if (!clean.isEmpty() && !iconName.isEmpty())
+                m_bookmarkIcons.insert(clean, iconName);
+        }
+    }
 
     const QString cipm = obj.value(QStringLiteral("clipboardImagePasteMode")).toString(QStringLiteral("auto"));
     m_clipboardImagePasteMode = (cipm == QLatin1String("prompt")) ? QStringLiteral("prompt") : QStringLiteral("auto");
@@ -1569,9 +1684,16 @@ void AppController::loadSettings() {
     m_mediaVolume = std::clamp(obj.value(QStringLiteral("mediaVolume")).toDouble(1.0), 0.0, 1.0);
     const QString wm = obj.value(QStringLiteral("windowMode")).toString(QStringLiteral("balanced"));
     m_windowMode = (wm == QLatin1String("single") || wm == QLatin1String("multi")) ? wm : QStringLiteral("balanced");
-    const QString apv = obj.value(QStringLiteral("audioPlayerView")).toString(QStringLiteral("dock"));
-    m_audioPlayerView = (apv == QLatin1String("full")) ? QStringLiteral("full") : QStringLiteral("dock");
-    m_builtInTerminalEnabled = obj.value(QStringLiteral("builtInTerminalEnabled")).toBool(false);
+    const QString apv = obj.value(QStringLiteral("audioPlayerView")).toString(QStringLiteral("full"));
+    m_audioPlayerView = (apv == QLatin1String("dock")) ? QStringLiteral("dock") : QStringLiteral("full");
+    const bool legacyBuiltInTerm = obj.value(QStringLiteral("builtInTerminalEnabled")).toBool(false);
+    if (obj.contains(QStringLiteral("terminalApp"))) {
+        const QString ta = obj.value(QStringLiteral("terminalApp")).toString().trimmed();
+        m_terminalApp = ta.isEmpty() ? QStringLiteral("auto") : ta;
+    } else {
+        m_terminalApp = legacyBuiltInTerm ? QStringLiteral("nest") : QStringLiteral("auto");
+    }
+    m_builtInTerminalEnabled = (m_terminalApp == QLatin1String("nest"));
     m_showSidebarSettingsButton = true;
     const QString ssp = obj.value(QStringLiteral("sidebarSettingsPosition")).toString(QStringLiteral("bottom"));
     m_sidebarSettingsPosition = (ssp == QLatin1String("top")) ? QStringLiteral("top") : QStringLiteral("bottom");
@@ -1584,9 +1706,33 @@ void AppController::loadSettings() {
     const QString vom = obj.value(QStringLiteral("viewerOpenMode")).toString(QStringLiteral("current_tab"));
     m_viewerOpenMode = (vom == QLatin1String("new_tab")) ? QStringLiteral("new_tab") : QStringLiteral("current_tab");
     m_pauseMediaOnTabSwitch = obj.value(QStringLiteral("pauseMediaOnTabSwitch")).toBool(false);
-    m_allowSimultaneousAudio = obj.value(QStringLiteral("allowSimultaneousAudio")).toBool(false);
+    m_allowSimultaneousAudio = obj.value(QStringLiteral("allowSimultaneousAudio")).toBool(true);
     m_showDuplicateAction = obj.value(QStringLiteral("showDuplicateAction")).toBool(false);
+    m_showCreateSymlinkAction = obj.value(QStringLiteral("showCreateSymlinkAction")).toBool(true);
+    m_showSelectionBar = obj.value(QStringLiteral("showSelectionBar")).toBool(true);
+    m_showNotificationsBar = obj.value(QStringLiteral("showNotificationsBar")).toBool(true);
+    m_showListColumnHeader = obj.value(QStringLiteral("showListColumnHeader")).toBool(true);
+    m_lastPickerOpenDir = obj.value(QStringLiteral("lastPickerOpenDir")).toString().trimmed();
+    m_lastPickerSaveDir = obj.value(QStringLiteral("lastPickerSaveDir")).toString().trimmed();
     m_ignoreDefaultViewerInExplorer = obj.value(QStringLiteral("ignoreDefaultViewerInExplorer")).toBool(false);
+    const QString dsm = obj.value(QStringLiteral("driveSpaceMode")).toString(QStringLiteral("used")).trimmed().toLower();
+    m_driveSpaceMode = (dsm == QLatin1String("free")) ? QStringLiteral("free") : QStringLiteral("used");
+    auto readStrList = [&obj](const QString& key) {
+        QStringList out;
+        if (obj.contains(key) && obj.value(key).isArray()) {
+            const QJsonArray arr = obj.value(key).toArray();
+            for (const QJsonValue& v : arr) {
+                const QString s = v.toString().trimmed();
+                if (!s.isEmpty() && !out.contains(s))
+                    out.append(s);
+            }
+        }
+        return out;
+    };
+    m_disabledDriveIds = readStrList(QStringLiteral("disabledDriveIds"));
+    m_removedDriveIds = readStrList(QStringLiteral("removedDriveIds"));
+    m_revealedDriveIds = readStrList(QStringLiteral("revealedDriveIds"));
+    m_driveOrder = readStrList(QStringLiteral("driveOrder"));
     m_scrollSpeed = std::clamp(obj.value(QStringLiteral("scrollSpeed")).toDouble(1.0), 0.5, 2.5);
     const QString pp = obj.value(QStringLiteral("performanceProfile")).toString(QStringLiteral("normal")).trimmed().toLower();
     m_performanceProfile = (pp == QLatin1String("low_memory")) ? QStringLiteral("low_memory") : QStringLiteral("normal");
@@ -1670,6 +1816,8 @@ void AppController::saveSettings() const {
     obj.insert(QStringLiteral("showHidden"), m_showHidden);
     obj.insert(QStringLiteral("foldersFirst"), m_foldersFirst);
     obj.insert(QStringLiteral("themeMode"), m_themeMode);
+    obj.insert(QStringLiteral("themeContrast"), m_themeContrast);
+    obj.insert(QStringLiteral("useCaelestiaTheme"), m_useCaelestiaTheme);
     if (m_hasThemeVariantSetting)
         obj.insert(QStringLiteral("themeVariant"), m_themeVariant);
     obj.insert(QStringLiteral("pickerWindowMode"), m_pickerWindowMode);
@@ -1681,6 +1829,7 @@ void AppController::saveSettings() const {
     if (m_hasTransparencyOverride)
         obj.insert(QStringLiteral("transparencyEnabled"), m_transparencyEnabled);
     obj.insert(QStringLiteral("uiScale"), m_uiScale);
+    obj.insert(QStringLiteral("fontStyle"), m_fontStyle);
     obj.insert(QStringLiteral("languageMode"), m_languageMode);
     obj.insert(QStringLiteral("folderViewMode"), m_folderViewMode);
     auto savePrefObj = [&obj](const QString& key, const QVariantMap& map) {
@@ -1711,7 +1860,18 @@ void AppController::saveSettings() const {
     obj.insert(QStringLiteral("listScale"), m_listScale);
     obj.insert(QStringLiteral("showMediaBadges"), m_showMediaBadges);
     obj.insert(QStringLiteral("showThumbnails"), m_showThumbnails);
-    obj.insert(QStringLiteral("showWindowControls"), m_showWindowControls);
+    obj.insert(QStringLiteral("showWindowControls"), m_windowControlsMode == QLatin1String("full"));
+    obj.insert(QStringLiteral("windowControlsMode"), m_windowControlsMode);
+    if (!m_bookmarkIcons.isEmpty()) {
+        QJsonObject biObj;
+        for (auto it = m_bookmarkIcons.constBegin(); it != m_bookmarkIcons.constEnd(); ++it) {
+            const QString val = it.value().toString().trimmed();
+            if (!val.isEmpty())
+                biObj.insert(it.key(), val);
+        }
+        if (!biObj.isEmpty())
+            obj.insert(QStringLiteral("bookmarkIcons"), biObj);
+    }
     obj.insert(QStringLiteral("clipboardImagePasteMode"), m_clipboardImagePasteMode);
     obj.insert(QStringLiteral("showItemBackground"), m_showItemBackground);
     obj.insert(QStringLiteral("animationsEnabled"), m_animationsEnabled);
@@ -1725,17 +1885,35 @@ void AppController::saveSettings() const {
     obj.insert(QStringLiteral("mediaVolume"), m_mediaVolume);
     obj.insert(QStringLiteral("windowMode"), m_windowMode);
     obj.insert(QStringLiteral("audioPlayerView"), m_audioPlayerView);
+    obj.insert(QStringLiteral("terminalApp"), m_terminalApp);
     obj.insert(QStringLiteral("builtInTerminalEnabled"), m_builtInTerminalEnabled);
     obj.insert(QStringLiteral("sidebarSettingsPosition"), m_sidebarSettingsPosition);
     obj.insert(QStringLiteral("sidebarMode"), m_sidebarMode);
     obj.insert(QStringLiteral("sidebarWidth"), m_sidebarWidth);
     obj.insert(QStringLiteral("showDuplicateAction"), m_showDuplicateAction);
+    obj.insert(QStringLiteral("showCreateSymlinkAction"), m_showCreateSymlinkAction);
+    obj.insert(QStringLiteral("showSelectionBar"), m_showSelectionBar);
+    obj.insert(QStringLiteral("showNotificationsBar"), m_showNotificationsBar);
+    obj.insert(QStringLiteral("showListColumnHeader"), m_showListColumnHeader);
+    if (!m_lastPickerOpenDir.isEmpty())
+        obj.insert(QStringLiteral("lastPickerOpenDir"), m_lastPickerOpenDir);
+    if (!m_lastPickerSaveDir.isEmpty())
+        obj.insert(QStringLiteral("lastPickerSaveDir"), m_lastPickerSaveDir);
     obj.insert(QStringLiteral("autoHideTabBar"), m_autoHideTabBar);
     obj.insert(QStringLiteral("transferTabsOnClose"), m_transferTabsOnClose);
     obj.insert(QStringLiteral("viewerOpenMode"), m_viewerOpenMode);
     obj.insert(QStringLiteral("pauseMediaOnTabSwitch"), m_pauseMediaOnTabSwitch);
     obj.insert(QStringLiteral("allowSimultaneousAudio"), m_allowSimultaneousAudio);
     obj.insert(QStringLiteral("ignoreDefaultViewerInExplorer"), m_ignoreDefaultViewerInExplorer);
+    obj.insert(QStringLiteral("driveSpaceMode"), m_driveSpaceMode);
+    if (!m_disabledDriveIds.isEmpty())
+        obj.insert(QStringLiteral("disabledDriveIds"), QJsonArray::fromStringList(m_disabledDriveIds));
+    if (!m_removedDriveIds.isEmpty())
+        obj.insert(QStringLiteral("removedDriveIds"), QJsonArray::fromStringList(m_removedDriveIds));
+    if (!m_revealedDriveIds.isEmpty())
+        obj.insert(QStringLiteral("revealedDriveIds"), QJsonArray::fromStringList(m_revealedDriveIds));
+    if (!m_driveOrder.isEmpty())
+        obj.insert(QStringLiteral("driveOrder"), QJsonArray::fromStringList(m_driveOrder));
     obj.insert(QStringLiteral("scrollSpeed"), m_scrollSpeed);
     obj.insert(QStringLiteral("performanceProfile"), m_performanceProfile);
     obj.insert(QStringLiteral("iconThemeScope"), m_iconThemeScope);
@@ -1831,18 +2009,40 @@ void AppController::setThemeVariant(const QString& variant) {
     const QString low = trimmed.toLower();
     QString norm;
     if (low == QLatin1String("system"))
-        norm = QStringLiteral("system");
+        norm = QStringLiteral("tonalspot");
+    else if (low == QLatin1String("caelestia"))
+        norm = QStringLiteral("caelestia");
     else if (trimmed.startsWith(QLatin1String("plugin:")))
         norm = trimmed;
     else
         norm = nest::theme::normalizeM3VariantName(trimmed);
     m_hasThemeVariantSetting = true;
-    const bool changed = (m_themeVariant != norm);
+    const bool nextCaelestia = (norm == QLatin1String("caelestia"));
+    const bool changed = (m_themeVariant != norm) || (m_useCaelestiaTheme != nextCaelestia);
     m_themeVariant = norm;
+    m_useCaelestiaTheme = nextCaelestia;
     nest::theme::Colours::instance()->setThemeVariant(norm);
     saveSettings();
     if (changed)
         emit settingsChanged();
+}
+
+void AppController::setThemeContrast(const QString& contrast) {
+    const QString norm = nest::theme::normalizeM3ContrastName(contrast);
+    if (m_themeContrast == norm)
+        return;
+    m_themeContrast = norm;
+    nest::theme::Colours::instance()->setThemeContrast(norm);
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setUseCaelestiaTheme(bool enabled) {
+    if (enabled) {
+        setThemeVariant(QStringLiteral("caelestia"));
+    } else if (m_themeVariant == QLatin1String("caelestia")) {
+        setThemeVariant(QStringLiteral("tonalspot"));
+    }
 }
 
 void AppController::setPickerWindowMode(const QString& mode) {
@@ -1904,6 +2104,18 @@ void AppController::setUiScale(int v) {
         return;
     m_uiScale = snapped;
     nest::theme::Tokens::instance()->setUiScale(static_cast<qreal>(snapped) / 100.0);
+    m_deferredSaveTimer.start();
+    emit settingsChanged();
+}
+
+void AppController::setFontStyle(const QString& v) {
+    const QString norm = (v.trimmed().toLower() == QLatin1String("expressive"))
+        ? QStringLiteral("expressive")
+        : QStringLiteral("default");
+    if (m_fontStyle == norm)
+        return;
+    m_fontStyle = norm;
+    nest::theme::Tokens::instance()->setFontStyle(m_fontStyle);
     saveSettings();
     emit settingsChanged();
 }
@@ -1947,11 +2159,41 @@ void AppController::setShowFileTypeColumn(bool v) {
 }
 
 void AppController::setShowWindowControls(bool v) {
-    if (m_showWindowControls == v)
+    setWindowControlsMode(v ? QStringLiteral("full") : QStringLiteral("close_only"));
+}
+
+void AppController::setWindowControlsMode(const QString& mode) {
+    QString norm = QStringLiteral("full");
+    if (mode == QLatin1String("none"))
+        norm = QStringLiteral("none");
+    else if (mode == QLatin1String("close_only"))
+        norm = QStringLiteral("close_only");
+    if (m_windowControlsMode == norm)
         return;
-    m_showWindowControls = v;
+    m_windowControlsMode = norm;
     saveSettings();
     emit settingsChanged();
+}
+
+QString AppController::bookmarkIcon(const QString& path) const {
+    const QString clean = QDir::cleanPath(path);
+    return m_bookmarkIcons.value(clean).toString();
+}
+
+void AppController::setBookmarkIcon(const QString& path, const QString& iconName) {
+    const QString clean = QDir::cleanPath(path);
+    if (clean.isEmpty())
+        return;
+    const QString trimmed = iconName.trimmed();
+    const QString prev = m_bookmarkIcons.value(clean).toString();
+    if (prev == trimmed)
+        return;
+    if (trimmed.isEmpty())
+        m_bookmarkIcons.remove(clean);
+    else
+        m_bookmarkIcons.insert(clean, trimmed);
+    saveSettings();
+    emit bookmarkIconsChanged();
 }
 
 void AppController::setClipboardImagePasteMode(const QString& mode) {
@@ -2064,8 +2306,8 @@ void AppController::setMediaVolume(double v) {
     if (qFuzzyCompare(1.0 + m_mediaVolume, 1.0 + clamped))
         return;
     m_mediaVolume = clamped;
-    saveSettings();
-    emit settingsChanged();
+    emit mediaVolumeChanged();
+    m_deferredSaveTimer.start();
 }
 
 void AppController::setWindowMode(const QString& mode) {
@@ -2087,12 +2329,29 @@ void AppController::setAudioPlayerView(const QString& mode) {
     emit settingsChanged();
 }
 
-void AppController::setBuiltInTerminalEnabled(bool v) {
-    if (m_builtInTerminalEnabled == v)
+void AppController::setTerminalApp(const QString& app) {
+    const QString trimmed = app.trimmed();
+    const QString norm = trimmed.isEmpty() ? QStringLiteral("auto") : trimmed;
+    const bool builtIn = (norm == QLatin1String("nest"));
+    if (m_terminalApp == norm && m_builtInTerminalEnabled == builtIn)
         return;
-    m_builtInTerminalEnabled = v;
+    m_terminalApp = norm;
+    m_builtInTerminalEnabled = builtIn;
     saveSettings();
     emit settingsChanged();
+}
+
+void AppController::setBuiltInTerminalEnabled(bool v) {
+    setTerminalApp(v ? QStringLiteral("nest")
+                     : (m_terminalApp == QLatin1String("nest") ? QStringLiteral("auto") : m_terminalApp));
+}
+
+QVariantList AppController::availableTerminals() const {
+    return MimeApps::detectInstalledTerminals();
+}
+
+QString AppController::autoDetectedTerminalName() const {
+    return MimeApps::detectAutoTerminalName();
 }
 
 void AppController::setShowSidebarSettingsButton(bool v) {
@@ -2199,6 +2458,56 @@ void AppController::setShowDuplicateAction(bool v) {
     emit settingsChanged();
 }
 
+void AppController::setShowCreateSymlinkAction(bool v) {
+    if (m_showCreateSymlinkAction == v)
+        return;
+    m_showCreateSymlinkAction = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setShowSelectionBar(bool v) {
+    if (m_showSelectionBar == v)
+        return;
+    m_showSelectionBar = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setShowNotificationsBar(bool v) {
+    if (m_showNotificationsBar == v)
+        return;
+    m_showNotificationsBar = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setShowListColumnHeader(bool v) {
+    if (m_showListColumnHeader == v)
+        return;
+    m_showListColumnHeader = v;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setLastPickerOpenDir(const QString& dir) {
+    const QString clean = QDir::cleanPath(dir.trimmed());
+    if (clean.isEmpty() || !QFileInfo(clean).isDir() || m_lastPickerOpenDir == clean)
+        return;
+    m_lastPickerOpenDir = clean;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AppController::setLastPickerSaveDir(const QString& dir) {
+    const QString clean = QDir::cleanPath(dir.trimmed());
+    if (clean.isEmpty() || !QFileInfo(clean).isDir() || m_lastPickerSaveDir == clean)
+        return;
+    m_lastPickerSaveDir = clean;
+    saveSettings();
+    emit settingsChanged();
+}
+
 bool AppController::hasPkexec() const {
     return !QStandardPaths::findExecutable(QStringLiteral("pkexec")).isEmpty();
 }
@@ -2221,17 +2530,17 @@ void AppController::setScrollSpeed(qreal v) {
 }
 
 int AppController::componentUnloadDelayMs() const {
-    return (m_performanceProfile == QLatin1String("low_memory")) ? 2000 : -1;
+    return (m_performanceProfile == QLatin1String("low_memory")) ? 1500 : 45000;
 }
 
 void AppController::applyPerformanceProfile() {
     if (m_performanceProfile == QLatin1String("low_memory")) {
-        ThumbnailProvider::setMaxCacheBytes(4 * 1024 * 1024);
-        QPixmapCache::setCacheLimit(4096);
+        ThumbnailProvider::setMaxCacheBytes(3 * 1024 * 1024);
+        QPixmapCache::setCacheLimit(2048);
         trimMemory();
     } else {
-        ThumbnailProvider::setMaxCacheBytes(24 * 1024 * 1024);
-        QPixmapCache::setCacheLimit(16384);
+        ThumbnailProvider::setMaxCacheBytes(8 * 1024 * 1024);
+        QPixmapCache::setCacheLimit(8192);
     }
 }
 
@@ -2368,8 +2677,8 @@ void AppController::setGridScale(int v) {
     if (m_gridScale == snapped)
         return;
     m_gridScale = snapped;
-    saveSettings();
-    emit settingsChanged();
+    emit gridScaleChanged();
+    m_deferredSaveTimer.start();
 }
 
 void AppController::setListScale(int v) {
@@ -2377,8 +2686,8 @@ void AppController::setListScale(int v) {
     if (m_listScale == snapped)
         return;
     m_listScale = snapped;
-    saveSettings();
-    emit settingsChanged();
+    emit listScaleChanged();
+    m_deferredSaveTimer.start();
 }
 
 void AppController::setShowMediaBadges(bool v) {
@@ -2710,6 +3019,100 @@ void AppController::addSidebarPlace(const QString& id) {
     m_sidebarPlaces.append({ id, true });
     saveSettings();
     emit sidebarPlacesConfigChanged();
+}
+
+void AppController::setDriveSpaceMode(const QString& mode) {
+    const QString norm = (mode == QLatin1String("free")) ? QStringLiteral("free") : QStringLiteral("used");
+    if (m_driveSpaceMode == norm)
+        return;
+    m_driveSpaceMode = norm;
+    saveSettings();
+    emit settingsChanged();
+    emit sidebarDrivesConfigChanged();
+}
+
+void AppController::setDriveEnabled(const QString& driveId, bool enabled) {
+    const QString clean = driveId.trimmed();
+    if (clean.isEmpty())
+        return;
+    if (enabled) {
+        if (!m_disabledDriveIds.removeAll(clean))
+            return;
+    } else {
+        if (m_disabledDriveIds.contains(clean))
+            return;
+        m_disabledDriveIds.append(clean);
+    }
+    saveSettings();
+    emit sidebarDrivesConfigChanged();
+}
+
+void AppController::removeSidebarDrive(const QString& driveId) {
+    const QString clean = driveId.trimmed();
+    if (clean.isEmpty())
+        return;
+    bool changed = false;
+    if (m_disabledDriveIds.removeAll(clean) > 0)
+        changed = true;
+    if (m_revealedDriveIds.removeAll(clean) > 0) {
+        changed = true;
+    } else if (!m_removedDriveIds.contains(clean)) {
+        m_removedDriveIds.append(clean);
+        changed = true;
+    }
+    if (!changed)
+        return;
+    saveSettings();
+    emit sidebarDrivesConfigChanged();
+}
+
+void AppController::addSidebarDrive(const QString& driveId, bool wasAutoHidden) {
+    const QString clean = driveId.trimmed();
+    if (clean.isEmpty())
+        return;
+    bool changed = false;
+    if (m_removedDriveIds.removeAll(clean) > 0)
+        changed = true;
+    if (m_disabledDriveIds.removeAll(clean) > 0)
+        changed = true;
+    if (wasAutoHidden && !m_revealedDriveIds.contains(clean)) {
+        m_revealedDriveIds.append(clean);
+        changed = true;
+    }
+    if (!changed)
+        return;
+    saveSettings();
+    emit sidebarDrivesConfigChanged();
+}
+
+void AppController::reorderSidebarDrives(const QStringList& visibleOrderedIds, int fromIndex, int toIndex) {
+    if (fromIndex < 0 || fromIndex >= visibleOrderedIds.size() ||
+        toIndex < 0 || toIndex >= visibleOrderedIds.size() || fromIndex == toIndex) {
+        return;
+    }
+    QStringList reordered = visibleOrderedIds;
+    reordered.move(fromIndex, toIndex);
+
+    QSet<QString> seen;
+    QStringList merged;
+    merged.reserve(reordered.size() + m_driveOrder.size());
+    for (const QString& id : reordered) {
+        if (!id.isEmpty() && !seen.contains(id)) {
+            seen.insert(id);
+            merged.append(id);
+        }
+    }
+    for (const QString& id : m_driveOrder) {
+        if (!id.isEmpty() && !seen.contains(id)) {
+            seen.insert(id);
+            merged.append(id);
+        }
+    }
+    if (m_driveOrder == merged)
+        return;
+    m_driveOrder = std::move(merged);
+    saveSettings();
+    emit sidebarDrivesConfigChanged();
 }
 
 QString AppController::mimeDefaultOverride(const QString& mimeType) const {
@@ -3435,6 +3838,54 @@ void AppController::refreshIconThemeStatus() {
 
 namespace {
 
+bool updateJsonNestedKey(const QString& filePath,
+                         const QString& sectionKey,
+                         const QString& key,
+                         const QString& value,
+                         bool removeIfMatchesNest) {
+    QJsonObject root;
+    const QFileInfo fi(filePath);
+    if (fi.exists()) {
+        QFile f(filePath);
+        if (!f.open(QIODevice::ReadOnly))
+            return false;
+        const QByteArray raw = f.readAll().trimmed();
+        if (!raw.isEmpty()) {
+            QJsonParseError err;
+            const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+            if (err.error != QJsonParseError::NoError || !doc.isObject())
+                return false;
+            root = doc.object();
+        }
+    } else if (removeIfMatchesNest) {
+        return true;
+    } else {
+        QDir().mkpath(fi.absolutePath());
+    }
+
+    QJsonObject section = root.value(sectionKey).toObject();
+    if (removeIfMatchesNest) {
+        if (!section.contains(key))
+            return true;
+        if (section.value(key).toString().compare(QStringLiteral("Nest"), Qt::CaseInsensitive) != 0)
+            return true;
+        section.remove(key);
+        if (section.isEmpty())
+            root.remove(sectionKey);
+        else
+            root.insert(sectionKey, section);
+    } else {
+        section.insert(key, value);
+        root.insert(sectionKey, section);
+    }
+
+    QSaveFile sf(filePath);
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Text))
+        return false;
+    sf.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    return sf.commit();
+}
+
 bool applySystemIconThemeTargets(const QString& themeName, QFileSystemWatcher* watcher) {
     QString cfgHome = qEnvironmentVariable("XDG_CONFIG_HOME");
     if (cfgHome.isEmpty())
@@ -3508,6 +3959,26 @@ bool applySystemIconThemeTargets(const QString& themeName, QFileSystemWatcher* w
     const QString lxqt = cfgHome + QStringLiteral("/lxqt/lxqt.conf");
     if (QFileInfo::exists(lxqt))
         setIniSectionKey(lxqt, QStringLiteral("General"), QStringLiteral("icon_theme"), themeName);
+
+    const QString qtengine = cfgHome + QStringLiteral("/qtengine/config.json");
+    if (QFileInfo::exists(qtengine)) {
+        updateJsonNestedKey(qtengine, QStringLiteral("theme"), QStringLiteral("iconTheme"), themeName, false);
+        if (watcher && !watcher->files().contains(qtengine))
+            watcher->addPath(qtengine);
+    }
+
+    const QString caelestiaDir = cfgHome + QStringLiteral("/caelestia");
+    if (QDir(caelestiaDir).exists()) {
+        const QString cliJson = caelestiaDir + QStringLiteral("/cli.json");
+        const bool applyingNest = (themeName.compare(QLatin1String("Nest"), Qt::CaseInsensitive) == 0);
+        if (applyingNest) {
+            updateJsonNestedKey(cliJson, QStringLiteral("theme"), QStringLiteral("iconTheme"),
+                                QStringLiteral("Nest"), false);
+        } else if (QFileInfo::exists(cliJson)) {
+            updateJsonNestedKey(cliJson, QStringLiteral("theme"), QStringLiteral("iconTheme"),
+                                QString(), true);
+        }
+    }
     return true;
 }
 
@@ -3891,6 +4362,55 @@ QString AppController::parentDir(const QString& path) const {
     if (path.isEmpty())
         return {};
     return QFileInfo(path).absolutePath();
+}
+
+QSize AppController::cappedImageSourceSize(const QString& path, int maxDim) const {
+    const int cap = std::max(64, maxDim);
+    if (path.isEmpty())
+        return {};
+    QImageReader reader(path);
+    reader.setAutoTransform(true);
+    QSize sz = reader.size();
+    if (!sz.isValid() || sz.isEmpty())
+        return QSize(cap, cap);
+    if (sz.width() <= cap && sz.height() <= cap)
+        return sz;
+    sz.scale(cap, cap, Qt::KeepAspectRatio);
+    return QSize(std::max(1, sz.width()), std::max(1, sz.height()));
+}
+
+QVariantMap AppController::inspectAddressTarget(const QString& rawPath) const {
+    QString p = rawPath.trimmed();
+    if (p.size() >= 2 && ((p.startsWith(QLatin1Char('"')) && p.endsWith(QLatin1Char('"')))
+                          || (p.startsWith(QLatin1Char('\'')) && p.endsWith(QLatin1Char('\''))))) {
+        p = p.mid(1, p.size() - 2).trimmed();
+    }
+    if (p.isEmpty())
+        return { { QStringLiteral("kind"), QStringLiteral("missing") }, { QStringLiteral("path"), QString() } };
+    if (p.startsWith(QLatin1String("trash://")) || p.startsWith(QLatin1String("recent://"))
+        || p.startsWith(QLatin1String("plugin://")) || ArchiveHelper::isArchiveUri(p)) {
+        return { { QStringLiteral("kind"), QStringLiteral("dir") }, { QStringLiteral("path"), p } };
+    }
+    if (p.startsWith(QLatin1String("file://")))
+        p = QUrl(p).toLocalFile();
+    if (p == QLatin1String("~"))
+        p = QDir::homePath();
+    else if (p.startsWith(QLatin1String("~/")))
+        p = QDir::homePath() + p.mid(1);
+    p = QDir::cleanPath(p);
+
+    const QFileInfo fi(p);
+    if (fi.exists() && fi.isDir())
+        return { { QStringLiteral("kind"), QStringLiteral("dir") }, { QStringLiteral("path"), fi.absoluteFilePath() } };
+    if (fi.exists() && fi.isFile()) {
+        return {
+            { QStringLiteral("kind"), QStringLiteral("file") },
+            { QStringLiteral("path"), fi.absoluteFilePath() },
+            { QStringLiteral("parentDir"), fi.absolutePath() },
+            { QStringLiteral("name"), fi.fileName() },
+        };
+    }
+    return { { QStringLiteral("kind"), QStringLiteral("missing") }, { QStringLiteral("path"), p } };
 }
 
 void AppController::applyWindowBlur(QWindow* window, bool enabled, int cornerRadius) const {
@@ -4301,8 +4821,10 @@ void AppController::copyToClipboard(const QStringList& paths, bool isCut) {
 
     cb->setMimeData(mime);
     refreshClipboardState();
-    m_clipboardBannerVisible = m_showClipboardBanner;
-    emit clipboardChanged();
+    if (!m_showClipboardBanner && m_clipboardBannerVisible) {
+        m_clipboardBannerVisible = false;
+        emit clipboardChanged();
+    }
     if (!m_showClipboardBanner) {
         emit toastMessage(effectiveCut
             ? I18n::instance()->tr(QStringLiteral("toast_cut"))
@@ -4515,6 +5037,50 @@ QStringList AppController::urlsToLocalPaths(const QList<QUrl>& urls) const {
     return out;
 }
 
+static QString resolveDragIconForPath(const QString& itemPath, QString* outLabel, bool* outIsDir) {
+    QString name;
+    QString iconName = QStringLiteral("application-x-generic");
+    bool dir = false;
+    if (ArchiveHelper::isArchiveUri(itemPath)) {
+        const ArchiveUriParts parts = ArchiveHelper::parseArchiveUri(itemPath);
+        dir = parts.innerPath.endsWith(QLatin1Char('/'));
+        name = QFileInfo(parts.innerPath).fileName();
+        if (name.isEmpty()) {
+            dir = false;
+            name = QFileInfo(parts.archivePath).fileName();
+            iconName = QStringLiteral("application-zip");
+        } else if (dir) {
+            iconName = QStringLiteral("inode-directory");
+        } else {
+            QMimeDatabase db;
+            const QMimeType mt = db.mimeTypeForFile(name, QMimeDatabase::MatchExtension);
+            if (!mt.iconName().isEmpty() && !mt.isDefault())
+                iconName = mt.iconName();
+            else if (!mt.genericIconName().isEmpty())
+                iconName = mt.genericIconName();
+        }
+    } else {
+        const QFileInfo fi(itemPath);
+        name = fi.fileName();
+        dir = fi.isDir();
+        if (dir) {
+            iconName = QStringLiteral("inode-directory");
+        } else {
+            QMimeDatabase db;
+            const QMimeType mt = db.mimeTypeForFile(fi, QMimeDatabase::MatchDefault);
+            if (!mt.iconName().isEmpty())
+                iconName = mt.iconName();
+            else if (!mt.genericIconName().isEmpty())
+                iconName = mt.genericIconName();
+        }
+    }
+    if (outLabel)
+        *outLabel = name;
+    if (outIsDir)
+        *outIsDir = dir;
+    return iconName;
+}
+
 void AppController::startExternalDrag(QObject* source, const QStringList& paths) {
     if (paths.isEmpty())
         return;
@@ -4575,50 +5141,6 @@ void AppController::startExternalDrag(QObject* source, const QStringList& paths)
     const int pillH = qRound(40 * scale);
     const qreal rad = std::min<qreal>(tok->rounding()->large(), (pillH - 1.0) * 0.5);
 
-    auto resolveIconForPath = [](const QString& itemPath, QString* outLabel, bool* outIsDir) -> QString {
-        QString name;
-        QString iconName = QStringLiteral("application-x-generic");
-        bool dir = false;
-        if (ArchiveHelper::isArchiveUri(itemPath)) {
-            const ArchiveUriParts parts = ArchiveHelper::parseArchiveUri(itemPath);
-            dir = parts.innerPath.endsWith(QLatin1Char('/'));
-            name = QFileInfo(parts.innerPath).fileName();
-            if (name.isEmpty()) {
-                dir = false;
-                name = QFileInfo(parts.archivePath).fileName();
-                iconName = QStringLiteral("application-zip");
-            } else if (dir) {
-                iconName = QStringLiteral("inode-directory");
-            } else {
-                QMimeDatabase db;
-                const QMimeType mt = db.mimeTypeForFile(name, QMimeDatabase::MatchExtension);
-                if (!mt.iconName().isEmpty() && !mt.isDefault())
-                    iconName = mt.iconName();
-                else if (!mt.genericIconName().isEmpty())
-                    iconName = mt.genericIconName();
-            }
-        } else {
-            const QFileInfo fi(itemPath);
-            name = fi.fileName();
-            dir = fi.isDir();
-            if (dir) {
-                iconName = QStringLiteral("inode-directory");
-            } else {
-                QMimeDatabase db;
-                const QMimeType mt = db.mimeTypeForFile(fi, QMimeDatabase::MatchDefault);
-                if (!mt.iconName().isEmpty())
-                    iconName = mt.iconName();
-                else if (!mt.genericIconName().isEmpty())
-                    iconName = mt.genericIconName();
-            }
-        }
-        if (outLabel)
-            *outLabel = name;
-        if (outIsDir)
-            *outIsDir = dir;
-        return iconName;
-    };
-
     const auto* pal = nest::theme::Colours::instance()->palette();
     QColor bgCol = pal ? pal->m3surfaceContainerHigh() : QColor(42, 34, 28);
     bgCol.setAlphaF(0.95);
@@ -4640,7 +5162,7 @@ void AppController::startExternalDrag(QObject* source, const QStringList& paths)
         for (const QString& itemPath : paths) {
             if (icons.size() >= kMaxMultiIcons)
                 break;
-            const QString iconName = resolveIconForPath(itemPath, nullptr, nullptr);
+            const QString iconName = resolveDragIconForPath(itemPath, nullptr, nullptr);
             const QString key = IconProvider::canonicalIconKey(iconName, iconRenderPx);
             if (seenKeys.contains(key))
                 continue;
@@ -4703,7 +5225,7 @@ void AppController::startExternalDrag(QObject* source, const QStringList& paths)
 
     QString label;
     bool isDir = false;
-    const QString iconName = resolveIconForPath(paths.first(), &label, &isDir);
+    const QString iconName = resolveDragIconForPath(paths.first(), &label, &isDir);
 
     QString baseName = label;
     QString ext;
@@ -4775,122 +5297,6 @@ void AppController::startExternalDrag(QObject* source, const QStringList& paths)
     drag->setPixmap(pm);
     drag->setHotSpot(QPoint(qRound(12 * scale), pillH / 2));
     drag->exec(Qt::MoveAction | Qt::CopyAction, archivePaths.isEmpty() ? Qt::MoveAction : Qt::CopyAction);
-}
-
-QString AppController::startTabDrag(QObject* source, const QString& sourceInstanceId, int tabIndex,
-    const QVariantMap& tabPayload, qreal tabWidth, qreal grabX, qreal grabY) {
-    QObject* owner = source ? source : static_cast<QObject*>(QGuiApplication::focusWindow());
-    if (!owner)
-        return QStringLiteral("cancelled");
-
-    QVariantMap payload = tabPayload;
-    payload.insert(QStringLiteral("sourceInstanceId"), sourceInstanceId);
-    payload.insert(QStringLiteral("tabIndex"), tabIndex);
-    payload.insert(QStringLiteral("tabWidth"), tabWidth);
-
-    const auto* tok = nest::theme::Tokens::instance();
-    const auto* pal = nest::theme::Colours::instance()->palette();
-    const qreal scale = tok->uiScale();
-    const qreal dpr = QGuiApplication::focusWindow() ? QGuiApplication::focusWindow()->devicePixelRatio() : qApp->devicePixelRatio();
-
-    const int pillW = std::max(qRound(92 * scale), qRound(tabWidth));
-    const int pillH = qRound(32 * scale);
-    const qreal rad = pillH * 0.5;
-
-    QColor bgCol = pal ? pal->m3primaryContainer() : QColor(80, 60, 45);
-    QColor borderCol = pal ? pal->m3primary() : QColor(200, 170, 140);
-    borderCol.setAlphaF(0.45);
-    const QColor fgCol = pal ? pal->m3onPrimaryContainer() : QColor(255, 235, 220);
-
-    QPixmap pm(qRound(pillW * dpr), qRound(pillH * dpr));
-    pm.setDevicePixelRatio(dpr);
-    pm.fill(Qt::transparent);
-
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    p.setBrush(bgCol);
-    p.setPen(QPen(borderCol, 1.0));
-    p.drawRoundedRect(QRectF(0.5, 0.5, pillW - 1.0, pillH - 1.0), rad, rad);
-
-    const int padLeft = qRound(10 * scale);
-    const int padRight = qRound(10 * scale);
-    const int iconPx = qRound(16 * scale);
-    const int gap = qRound(4 * scale);
-
-    const QString iconName = tabPayload.value(QStringLiteral("icon"), QStringLiteral("folder")).toString();
-    const QString title = tabPayload.value(QStringLiteral("title")).toString();
-
-    QFont iconFont(QStringLiteral("Nest Material Symbols Filled"));
-    iconFont.setPixelSize(iconPx);
-    p.setFont(iconFont);
-    p.setPen(fgCol);
-    p.drawText(QRectF(padLeft, 0.0, iconPx, pillH), Qt::AlignCenter, iconName);
-
-    const QFont labelFont = tok->font()->label()->large();
-    const QFontMetricsF fm(labelFont);
-    const qreal textX = padLeft + iconPx + gap;
-    const qreal maxTextW = std::max<qreal>(24.0, pillW - textX - padRight);
-    const QString elided = fm.elidedText(title, Qt::ElideRight, maxTextW);
-    p.setFont(labelFont);
-    p.setPen(fgCol);
-    p.drawText(QRectF(textX, 0.0, maxTextW, pillH), Qt::AlignVCenter | Qt::AlignLeft, elided);
-    p.end();
-
-    auto* drag = new QDrag(owner);
-    auto* mime = new QMimeData();
-    mime->setData(QStringLiteral("application/x-nest-tab"), QJsonDocument::fromVariant(payload).toJson(QJsonDocument::Compact));
-    drag->setMimeData(mime);
-    drag->setPixmap(pm);
-    drag->setHotSpot(QPoint(std::clamp(qRound(grabX), 0, pillW), std::clamp(qRound(grabY), 0, pillH)));
-
-    m_tabDragTargetInstanceId.clear();
-    m_activeTabDrag = payload;
-    m_activeTabDrag.insert(QStringLiteral("active"), true);
-    emit activeTabDragChanged();
-
-    struct EscapeFilter final : QObject {
-        bool escPressed = false;
-        bool eventFilter(QObject* watched, QEvent* event) override {
-            if (event->type() == QEvent::KeyPress) {
-                if (static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape)
-                    escPressed = true;
-            }
-            return QObject::eventFilter(watched, event);
-        }
-    } escFilter;
-    if (qApp)
-        qApp->installEventFilter(&escFilter);
-
-    const Qt::DropAction action = drag->exec(Qt::MoveAction);
-
-    if (qApp)
-        qApp->removeEventFilter(&escFilter);
-
-    const QString targetId = m_tabDragTargetInstanceId;
-    m_tabDragTargetInstanceId.clear();
-    m_activeTabDrag.clear();
-    emit activeTabDragChanged();
-
-    if (escFilter.escPressed)
-        return QStringLiteral("cancelled");
-    if (action == Qt::MoveAction)
-        return (targetId == sourceInstanceId) ? QStringLiteral("moved_self") : QStringLiteral("moved_external");
-    return QStringLiteral("detached");
-}
-
-void AppController::markTabDropAccepted(const QString& targetInstanceId) {
-    m_tabDragTargetInstanceId = targetInstanceId;
-}
-
-QVariantMap AppController::parseTabDropData(const QString& rawJson) const {
-    if (rawJson.isEmpty())
-        return {};
-    QJsonParseError err{};
-    const QJsonDocument doc = QJsonDocument::fromJson(rawJson.toUtf8(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject())
-        return {};
-    return doc.object().toVariantMap();
 }
 
 QString AppController::homePath() const {
@@ -5342,7 +5748,7 @@ void AppController::applyPickerWindowGeometry(QWindow* window) const {
 }
 
 QVariantMap AppController::layoutGridFileName(
-    const QString& baseName, const QString& extension, const QFont& font, qreal maxWidth) const {
+    const QString& baseName, const QString& extension, const QFont& font, qreal maxWidth, int maxLines) const {
     const qreal w = std::max<qreal>(36.0, maxWidth);
     auto measureWidth = [&font](const QString& s) -> qreal {
         if (s.isEmpty())
@@ -5360,15 +5766,25 @@ QVariantMap AppController::layoutGridFileName(
             return s;
         const QString ell = QStringLiteral("…");
         QTextBoundaryFinder bf(QTextBoundaryFinder::Grapheme, s);
-        int bestPos = 0;
+        QVector<int> bounds;
         while (true) {
             const int next = bf.toNextBoundary();
             if (next < 0)
                 break;
-            if (measureWidth(s.left(next) + ell + suffix) <= limit)
-                bestPos = next;
-            else
-                break;
+            bounds.push_back(next);
+        }
+        int lo = 0;
+        int hi = bounds.size() - 1;
+        int bestPos = 0;
+        while (lo <= hi) {
+            const int mid = (lo + hi) >> 1;
+            const int pos = bounds[mid];
+            if (measureWidth(s.left(pos) + ell + suffix) <= limit) {
+                bestPos = pos;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
         }
         return (bestPos > 0) ? (s.left(bestPos).trimmed() + ell) : ell;
     };
@@ -5387,51 +5803,51 @@ QVariantMap AppController::layoutGridFileName(
         *outRest = s.mid(len).trimmed();
     };
 
-    if (measureWidth(baseName + extension) <= w) {
-        return {
-            { QStringLiteral("line1Base"), baseName },
-            { QStringLiteral("line1Ext"), extension },
-            { QStringLiteral("line2Base"), QString() },
-            { QStringLiteral("line2Ext"), QString() },
-        };
-    }
-
-    if (!extension.isEmpty() && measureWidth(baseName) <= w) {
-        return {
-            { QStringLiteral("line1Base"), baseName },
-            { QStringLiteral("line1Ext"), QString() },
-            { QStringLiteral("line2Base"), QString() },
-            { QStringLiteral("line2Ext"), elideRightGrapheme(extension, w, QString()) },
-        };
-    }
-
-    QString l1, rest;
-    splitFirstLine(baseName, &l1, &rest);
-    if (extension.isEmpty()) {
-        return {
-            { QStringLiteral("line1Base"), l1 },
-            { QStringLiteral("line1Ext"), QString() },
-            { QStringLiteral("line2Base"), elideRightGrapheme(rest, w, QString()) },
-            { QStringLiteral("line2Ext"), QString() },
-        };
-    }
-
-    if (rest.isEmpty()) {
-        return {
-            { QStringLiteral("line1Base"), elideRightGrapheme(baseName, w, QString()) },
-            { QStringLiteral("line1Ext"), QString() },
-            { QStringLiteral("line2Base"), QString() },
-            { QStringLiteral("line2Ext"), elideRightGrapheme(extension, w, QString()) },
-        };
-    }
-
-    const QString l2Base = elideRightGrapheme(rest, w, extension);
-    return {
-        { QStringLiteral("line1Base"), l1 },
-        { QStringLiteral("line1Ext"), QString() },
-        { QStringLiteral("line2Base"), l2Base },
-        { QStringLiteral("line2Ext"), extension },
+    const int limitLines = std::clamp(maxLines, 1, 3);
+    QVariantList outLines;
+    auto pushLine = [&outLines](const QString& b, const QString& e) {
+        outLines.append(QVariantMap{
+            { QStringLiteral("base"), b },
+            { QStringLiteral("ext"), e },
+        });
     };
+
+    QString rem = baseName;
+    for (int lineIdx = 0; lineIdx < limitLines; ++lineIdx) {
+        if (measureWidth(rem + extension) <= w) {
+            pushLine(rem, extension);
+            break;
+        }
+        if (lineIdx == limitLines - 1) {
+            if (!extension.isEmpty()) {
+                const QString elidedBase = elideRightGrapheme(rem, w, extension);
+                if (elidedBase != QStringLiteral("…") || lineIdx > 0)
+                    pushLine(elidedBase, extension);
+                else
+                    pushLine(elideRightGrapheme(rem + extension, w, QString()), QString());
+            } else {
+                pushLine(elideRightGrapheme(rem, w, QString()), QString());
+            }
+            break;
+        }
+        if (!extension.isEmpty() && measureWidth(rem) <= w) {
+            pushLine(rem, QString());
+            pushLine(QString(), elideRightGrapheme(extension, w, QString()));
+            break;
+        }
+        QString first, rest;
+        splitFirstLine(rem, &first, &rest);
+        if (rest.isEmpty()) {
+            pushLine(elideRightGrapheme(rem, w, QString()), QString());
+            if (!extension.isEmpty())
+                pushLine(QString(), elideRightGrapheme(extension, w, QString()));
+            break;
+        }
+        pushLine(first, QString());
+        rem = rest;
+    }
+
+    return { { QStringLiteral("lines"), outLines } };
 }
 
 } // namespace nest::core

@@ -15,5 +15,5 @@ StyledText {
     verticalAlignment: Text.AlignVCenter
     font: useFilledFont
         ? Tokens.font.icon.size(fontStyle.pointSize).family(Tokens.font.icon.filledFamily).build()
-        : Tokens.font.icon.size(fontStyle.pointSize).weight(fontStyle.weight).vaxes(fontStyle.variableAxes).fill(fill).grade(grade).build()
+        : Tokens.font.icon.size(fontStyle.pointSize).weight(fontStyle.weight).build()
 }

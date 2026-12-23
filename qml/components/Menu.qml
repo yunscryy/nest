@@ -65,21 +65,39 @@ MouseArea {
     Elevation {
         id: menu
 
-        readonly property real anchorY: {
+        readonly property real attachTopY: {
             const _t = watcher.transform;
             const item = root.attachTo;
             if (!root.parent || !item)
                 return Tokens.padding.small;
-            const off = root.attachSideY === Menu.Top ? 0 : item.height;
-            return item.mapToItem(root.parent, 0, off).y + root.marginY;
+            return item.mapToItem(root.parent, 0, 0).y;
+        }
+        readonly property real attachBottomY: {
+            const _t = watcher.transform;
+            const item = root.attachTo;
+            if (!root.parent || !item)
+                return Tokens.padding.small;
+            return item.mapToItem(root.parent, 0, item.height).y;
+        }
+        readonly property real spaceBelow: root.parent
+            ? (root.parent.height - (attachBottomY + root.marginY) - Tokens.padding.large)
+            : Tokens.dp(420)
+        readonly property real spaceAbove: root.parent
+            ? ((attachTopY - root.marginY) - Tokens.padding.large)
+            : Tokens.dp(420)
+        readonly property real neededHeight: root.maxHeight > 0
+            ? Math.min(naturalHeight, root.maxHeight)
+            : naturalHeight
+        readonly property bool openUp: {
+            if (root.thisSideY === Menu.Bottom)
+                return !(spaceAbove < neededHeight && spaceBelow > spaceAbove);
+            return spaceBelow < neededHeight && spaceAbove > spaceBelow;
         }
         readonly property real maxAllowedHeight: {
             if (!root.parent)
                 return root.maxHeight > 0 ? Math.min(Tokens.dp(420), root.maxHeight) : Tokens.dp(420);
             const fullCap = Math.max(Tokens.dp(80), root.parent.height - Tokens.padding.large * 2);
-            const avail = root.thisSideY === Menu.Bottom
-                ? (anchorY - Tokens.padding.large)
-                : (root.parent.height - anchorY - Tokens.padding.large);
+            const avail = openUp ? spaceAbove : spaceBelow;
             const capped = root.maxHeight > 0 ? Math.min(fullCap, avail, root.maxHeight) : Math.min(fullCap, avail);
             return Math.max(Math.min(Tokens.dp(120), Math.max(Tokens.dp(60), avail)), capped);
         }
@@ -101,7 +119,9 @@ MouseArea {
             if (!root.parent || !root.attachTo)
                 return 0;
             const maxY = Math.max(Tokens.padding.small, root.parent.height - implicitHeight - Tokens.padding.large);
-            const rawY = root.thisSideY === Menu.Bottom ? (anchorY - implicitHeight) : anchorY;
+            const rawY = openUp
+                ? (attachTopY - root.marginY - implicitHeight)
+                : (attachBottomY + root.marginY);
             return Math.max(Tokens.padding.small, Math.min(rawY, maxY));
         }
 
@@ -113,7 +133,7 @@ MouseArea {
 
         transform: Scale {
             yScale: root.expanded ? 1 : 0.1
-            origin.y: root.thisSideY === Menu.Bottom ? menu.height : 0
+            origin.y: menu.openUp ? menu.height : 0
 
             Behavior on yScale {
                 Anim {}
@@ -133,7 +153,7 @@ MouseArea {
         StyledRect {
             anchors.fill: parent
             radius: parent.radius
-            color: Colours.palette.m3surfaceContainerLow
+            color: Colours.ui.popoverBg
 
             Flickable {
                 id: menuFlick

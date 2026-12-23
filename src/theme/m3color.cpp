@@ -896,12 +896,14 @@ struct DynamicColorDef {
     }
 };
 
+enum class SpecVersion { Spec2021, Spec2025, Spec2026 };
+
 struct DynamicScheme {
     uint32_t sourceColorArgb = 0;
     Hct sourceColorHct{};
     M3Variant variant = M3Variant::TonalSpot;
     bool isDark = false;
-    bool is2025 = true;
+    SpecVersion spec = SpecVersion::Spec2025;
     double contrastLevel = 0.0;
 
     TonalPalette primaryPalette;
@@ -927,20 +929,59 @@ struct DynamicScheme {
         return sanitizeDegreesDouble(srcHue + r);
     }
 
-    static bool isSpec2025Variant(M3Variant v) {
-        return v == M3Variant::TonalSpot || v == M3Variant::Vibrant || v == M3Variant::Expressive || v == M3Variant::Neutral;
+    static SpecVersion specForVariant(M3Variant v) {
+        if (v == M3Variant::Cmf)
+            return SpecVersion::Spec2026;
+        if (v == M3Variant::TonalSpot || v == M3Variant::Vibrant || v == M3Variant::Expressive || v == M3Variant::Neutral)
+            return SpecVersion::Spec2025;
+        return SpecVersion::Spec2021;
     }
 
-    static DynamicScheme create(const Hct& src, bool dark, M3Variant var, bool forceSpec2025IfSupported = true) {
+    static double cmfErrorHue(double primaryHue, double tertiaryHue) {
+        if (primaryHue <= 8.0) {
+            return tertiaryHue <= 24.0 ? 28.0 : (tertiaryHue <= 32.0 ? 16.0 : 20.0);
+        } else if (primaryHue <= 16.0) {
+            return tertiaryHue <= 24.0 ? 32.0 : (tertiaryHue <= 32.0 ? 20.0 : 24.0);
+        } else if (primaryHue <= 20.0) {
+            return tertiaryHue <= 28.0 ? 32.0 : (tertiaryHue <= 32.0 ? 24.0 : 28.0);
+        } else if (primaryHue <= 28.0) {
+            return tertiaryHue <= 24.0 ? 32.0 : 16.0;
+        } else if (primaryHue <= 32.0) {
+            return tertiaryHue <= 20.0 ? 24.0 : (tertiaryHue <= 28.0 ? 16.0 : 20.0);
+        } else if (primaryHue <= 40.0) {
+            return (tertiaryHue > 20.0 && tertiaryHue <= 28.0) ? 16.0 : 24.0;
+        } else if (primaryHue <= 152.0) {
+            return (tertiaryHue > 24.0 && tertiaryHue <= 36.0) ? 20.0 : 32.0;
+        } else if (primaryHue <= 272.0) {
+            return (tertiaryHue > 20.0 && tertiaryHue <= 28.0) ? 16.0 : 24.0;
+        } else {
+            return (tertiaryHue > 12.0 && tertiaryHue <= 28.0) ? 32.0 : 16.0;
+        }
+    }
+
+    static void initPalettesCmf(DynamicScheme& s) {
+        const double h = s.sourceColorHct.hue;
+        const double c = s.sourceColorHct.chroma;
+        s.primaryPalette = TonalPalette::fromHueAndChroma(h, c);
+        s.secondaryPalette = TonalPalette::fromHueAndChroma(h, c * 0.5);
+        s.tertiaryPalette = TonalPalette::fromHueAndChroma(h, c * 0.75);
+        s.neutralPalette = TonalPalette::fromHueAndChroma(h, c * 0.2);
+        s.neutralVariantPalette = TonalPalette::fromHueAndChroma(h, c * 0.2);
+        s.errorPalette = TonalPalette::fromHueAndChroma(cmfErrorHue(h, s.tertiaryPalette.hue), std::max(c, 50.0));
+    }
+
+    static DynamicScheme create(const Hct& src, bool dark, M3Variant var, double contrastLevel = 0.0) {
         DynamicScheme s;
         s.sourceColorArgb = src.argb;
         s.sourceColorHct = src;
         s.variant = var;
         s.isDark = dark;
-        s.is2025 = forceSpec2025IfSupported && isSpec2025Variant(var);
-        s.contrastLevel = 0.0;
+        s.spec = specForVariant(var);
+        s.contrastLevel = clampDouble(-1.0, 1.0, contrastLevel);
 
-        if (s.is2025) {
+        if (s.spec == SpecVersion::Spec2026) {
+            initPalettesCmf(s);
+        } else if (s.spec == SpecVersion::Spec2025) {
             initPalettes2025(s);
         } else {
             initPalettes2021(s);
@@ -1016,6 +1057,9 @@ struct DynamicScheme {
             s.neutralPalette = TonalPalette::fromHueAndChroma(h, 10.0);
             s.neutralVariantPalette = TonalPalette::fromHueAndChroma(h, 12.0);
             break;
+        case M3Variant::Cmf:
+            initPalettesCmf(s);
+            return;
         }
         s.errorPalette = TonalPalette::fromHueAndChroma(25.0, 84.0);
     }
@@ -1158,11 +1202,14 @@ double enableLightForeground(double t) {
 
 class SpecEvaluator {
 public:
-    explicit SpecEvaluator(bool spec2025)
-        : m_is2025(spec2025) {
+    explicit SpecEvaluator(SpecVersion spec)
+        : m_spec(spec)
+        , m_is2025Plus(spec != SpecVersion::Spec2021) {
         build2021Defs();
-        if (spec2025)
+        if (m_is2025Plus)
             apply2025Overrides();
+        if (spec == SpecVersion::Spec2026)
+            apply2026Overrides();
     }
 
     double getTone(const QString& name, const DynamicScheme& s) {
@@ -1178,7 +1225,7 @@ public:
             return getTone(bg, s);
         };
 
-        if (!m_is2025) {
+        if (!m_is2025Plus) {
             ToneDeltaPair tdp;
             if (def.toneDeltaPairFn && def.toneDeltaPairFn(s, tdp)) {
                 const bool dec = s.contrastLevel < 0.0;
@@ -1350,7 +1397,7 @@ public:
         const auto& def = m_defs.at(name);
         const double t = getTone(name, s);
         const auto& pal = def.palette(s);
-        if (!m_is2025)
+        if (!m_is2025Plus)
             return pal.getHct(t);
         const double mult = def.chromaMultiplier ? def.chromaMultiplier(s) : 1.0;
         return Hct::fromHct(pal.hue, pal.chroma * mult, t);
@@ -1746,7 +1793,183 @@ private:
         add({ QStringLiteral("onErrorContainer"), false, err, {}, {}, QStringLiteral("errorContainer"), {}, {}, c25(4.5), {} });
     }
 
-    bool m_is2025 = true;
+    void apply2026Overrides() {
+        auto pri = [](const DynamicScheme& s) -> const TonalPalette& { return s.primaryPalette; };
+        auto sec = [](const DynamicScheme& s) -> const TonalPalette& { return s.secondaryPalette; };
+        auto ter = [](const DynamicScheme& s) -> const TonalPalette& { return s.tertiaryPalette; };
+        auto neu = [](const DynamicScheme& s) -> const TonalPalette& { return s.neutralPalette; };
+        auto err = [](const DynamicScheme& s) -> const TonalPalette& { return s.errorPalette; };
+
+        auto c25 = [](double dc) {
+            return [=](const DynamicScheme&, ContrastCurve& c) {
+                c = curveFor2025(dc);
+                return true;
+            };
+        };
+        auto c25IfPos = [](double dc) {
+            return [=](const DynamicScheme& s, ContrastCurve& c) {
+                if (s.contrastLevel > 0.0) {
+                    c = curveFor2025(dc);
+                    return true;
+                }
+                return false;
+            };
+        };
+        auto tdPhoneFarther = [](const QString& a, const QString& b) {
+            return [=](const DynamicScheme&, ToneDeltaPair& p) {
+                p = { a, b, 5.0, TonePolarity::RelativeLighter, true, DeltaConstraint::Farther };
+                return true;
+            };
+        };
+        auto mult17 = [](const DynamicScheme&) -> double { return 1.7; };
+
+        add({ QStringLiteral("surface"), true, neu, [](const DynamicScheme& s) { return s.isDark ? 4.0 : 98.0; }, {}, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("background"), true, neu, [](const DynamicScheme& s) { return s.isDark ? 4.0 : 98.0; }, {}, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceDim"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 4.0 : 87.0; },
+            [](const DynamicScheme& s) { return s.isDark ? 1.0 : 1.7; }, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceBright"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 18.0 : 98.0; },
+            [](const DynamicScheme& s) { return s.isDark ? 1.7 : 1.0; }, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceContainerLowest"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 0.0 : 100.0; }, {}, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceContainerLow"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 6.0 : 96.0; },
+            [](const DynamicScheme&) { return 1.25; }, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceContainer"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 9.0 : 94.0; },
+            [](const DynamicScheme&) { return 1.4; }, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceContainerHigh"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 12.0 : 92.0; },
+            [](const DynamicScheme&) { return 1.5; }, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceContainerHighest"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 15.0 : 90.0; }, mult17, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("surfaceVariant"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 15.0 : 90.0; }, mult17, {}, {}, {}, {}, {} });
+
+        auto onSurfCurve = [](const DynamicScheme& s, ContrastCurve& c) {
+            c = curveFor2025(s.isDark ? 11.0 : 9.0);
+            return true;
+        };
+        add({ QStringLiteral("onSurface"), false, neu, {}, mult17, {}, highestSurfaceName, {}, onSurfCurve, {} });
+        add({ QStringLiteral("onBackground"), false, neu, [this](const DynamicScheme& s) { return getTone(QStringLiteral("onSurface"), s); }, mult17, {}, highestSurfaceName, {}, onSurfCurve, {} });
+        add({ QStringLiteral("onSurfaceVariant"), false, neu, {}, mult17, {}, highestSurfaceName, {},
+            [](const DynamicScheme& s, ContrastCurve& c) { c = curveFor2025(s.isDark ? 6.0 : 4.5); return true; }, {} });
+        add({ QStringLiteral("outline"), false, neu, {}, mult17, {}, highestSurfaceName, {}, c25(3.0), {} });
+        add({ QStringLiteral("outlineVariant"), false, neu, {}, mult17, {}, highestSurfaceName, {}, c25(1.5), {} });
+
+        add({ QStringLiteral("inverseSurface"), true, neu,
+            [](const DynamicScheme& s) { return s.isDark ? 98.0 : 4.0; }, mult17, {}, {}, {}, {}, {} });
+        add({ QStringLiteral("inverseOnSurface"), false, neu, {}, {}, QStringLiteral("inverseSurface"), {}, {}, c25(7.0), {} });
+
+        auto priTone = [](const DynamicScheme& s) -> double {
+            if (s.sourceColorHct.chroma <= 12.0)
+                return s.isDark ? 80.0 : 40.0;
+            return s.sourceColorHct.tone;
+        };
+        add({ QStringLiteral("primary"), true, pri, priTone, {}, {}, highestSurfaceName, {}, c25(4.5), tdPhoneFarther(QStringLiteral("primaryContainer"), QStringLiteral("primary")) });
+        add({ QStringLiteral("surfaceTint"), true, pri, priTone, {}, {}, highestSurfaceName, {}, c25(4.5), tdPhoneFarther(QStringLiteral("primaryContainer"), QStringLiteral("primary")) });
+        add({ QStringLiteral("onPrimary"), false, pri, {}, {}, QStringLiteral("primary"), {}, {}, c25(6.0), {} });
+        add({ QStringLiteral("primaryContainer"), true, pri,
+            [](const DynamicScheme& s) -> double {
+                if (!s.isDark && s.sourceColorHct.chroma <= 12.0)
+                    return 90.0;
+                if (s.sourceColorHct.tone > 55.0)
+                    return clampDouble(61.0, 90.0, s.sourceColorHct.tone);
+                return clampDouble(30.0, 49.0, s.sourceColorHct.tone);
+            }, {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("onPrimaryContainer"), false, pri, {}, {}, QStringLiteral("primaryContainer"), {}, {}, c25(6.0), {} });
+
+        add({ QStringLiteral("primaryFixed"), true, pri, [this](const DynamicScheme& s) {
+            DynamicScheme lightCopy = s;
+            lightCopy.isDark = false;
+            lightCopy.contrastLevel = 0.0;
+            return getTone(QStringLiteral("primaryContainer"), lightCopy);
+        }, {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("primaryFixedDim"), true, pri, [this](const DynamicScheme& s) { return getTone(QStringLiteral("primaryFixed"), s); },
+            {}, {}, highestSurfaceName, {}, c25IfPos(1.5),
+            [](const DynamicScheme&, ToneDeltaPair& p) {
+                p = { QStringLiteral("primaryFixedDim"), QStringLiteral("primaryFixed"), 5.0, TonePolarity::Darker, true, DeltaConstraint::Exact };
+                return true;
+            } });
+        auto priFixedBg = [this](const DynamicScheme& s) {
+            return getTone(QStringLiteral("primaryFixed"), s) > 57.0
+                ? QStringLiteral("primaryFixedDim") : QStringLiteral("primaryFixed");
+        };
+        add({ QStringLiteral("onPrimaryFixed"), false, pri, {}, {}, {}, priFixedBg, {}, c25(7.0), {} });
+        add({ QStringLiteral("onPrimaryFixedVariant"), false, pri, {}, {}, {}, priFixedBg, {}, c25(4.5), {} });
+
+        add({ QStringLiteral("secondary"), true, sec,
+            [](const DynamicScheme& s) { return s.isDark ? tMinC(s.secondaryPalette) : tMaxC(s.secondaryPalette); },
+            {}, {}, highestSurfaceName, {}, c25(4.5), tdPhoneFarther(QStringLiteral("secondaryContainer"), QStringLiteral("secondary")) });
+        add({ QStringLiteral("onSecondary"), false, sec, {}, {}, QStringLiteral("secondary"), {}, {}, c25(6.0), {} });
+        add({ QStringLiteral("secondaryContainer"), true, sec,
+            [](const DynamicScheme& s) { return s.isDark ? tMinC(s.secondaryPalette, 20.0, 49.0) : tMaxC(s.secondaryPalette, 61.0, 90.0); },
+            {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("onSecondaryContainer"), false, sec, {}, {}, QStringLiteral("secondaryContainer"), {}, {}, c25(6.0), {} });
+
+        add({ QStringLiteral("secondaryFixed"), true, sec, [this](const DynamicScheme& s) {
+            DynamicScheme lightCopy = s;
+            lightCopy.isDark = false;
+            lightCopy.contrastLevel = 0.0;
+            return getTone(QStringLiteral("secondaryContainer"), lightCopy);
+        }, {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("secondaryFixedDim"), true, sec, [this](const DynamicScheme& s) { return getTone(QStringLiteral("secondaryFixed"), s); },
+            {}, {}, highestSurfaceName, {}, c25IfPos(1.5),
+            [](const DynamicScheme&, ToneDeltaPair& p) {
+                p = { QStringLiteral("secondaryFixedDim"), QStringLiteral("secondaryFixed"), 5.0, TonePolarity::Darker, true, DeltaConstraint::Exact };
+                return true;
+            } });
+        auto secFixedBg = [this](const DynamicScheme& s) {
+            return getTone(QStringLiteral("secondaryFixed"), s) > 57.0
+                ? QStringLiteral("secondaryFixedDim") : QStringLiteral("secondaryFixed");
+        };
+        add({ QStringLiteral("onSecondaryFixed"), false, sec, {}, {}, {}, secFixedBg, {}, c25(7.0), {} });
+        add({ QStringLiteral("onSecondaryFixedVariant"), false, sec, {}, {}, {}, secFixedBg, {}, c25(4.5), {} });
+
+        add({ QStringLiteral("tertiary"), true, ter,
+            [](const DynamicScheme& s) { return s.sourceColorHct.tone; },
+            {}, {}, highestSurfaceName, {}, c25(4.5), tdPhoneFarther(QStringLiteral("tertiaryContainer"), QStringLiteral("tertiary")) });
+        add({ QStringLiteral("onTertiary"), false, ter, {}, {}, QStringLiteral("tertiary"), {}, {}, c25(6.0), {} });
+        add({ QStringLiteral("tertiaryContainer"), true, ter,
+            [](const DynamicScheme& s) {
+                return s.sourceColorHct.tone > 55.0
+                    ? clampDouble(61.0, 90.0, s.sourceColorHct.tone)
+                    : clampDouble(20.0, 49.0, s.sourceColorHct.tone);
+            }, {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("onTertiaryContainer"), false, ter, {}, {}, QStringLiteral("tertiaryContainer"), {}, {}, c25(6.0), {} });
+
+        add({ QStringLiteral("tertiaryFixed"), true, ter, [this](const DynamicScheme& s) {
+            DynamicScheme lightCopy = s;
+            lightCopy.isDark = false;
+            lightCopy.contrastLevel = 0.0;
+            return getTone(QStringLiteral("tertiaryContainer"), lightCopy);
+        }, {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("tertiaryFixedDim"), true, ter, [this](const DynamicScheme& s) { return getTone(QStringLiteral("tertiaryFixed"), s); },
+            {}, {}, highestSurfaceName, {}, c25IfPos(1.5),
+            [](const DynamicScheme&, ToneDeltaPair& p) {
+                p = { QStringLiteral("tertiaryFixedDim"), QStringLiteral("tertiaryFixed"), 5.0, TonePolarity::Darker, true, DeltaConstraint::Exact };
+                return true;
+            } });
+        auto terFixedBg = [this](const DynamicScheme& s) {
+            return getTone(QStringLiteral("tertiaryFixed"), s) > 57.0
+                ? QStringLiteral("tertiaryFixedDim") : QStringLiteral("tertiaryFixed");
+        };
+        add({ QStringLiteral("onTertiaryFixed"), false, ter, {}, {}, {}, terFixedBg, {}, c25(7.0), {} });
+        add({ QStringLiteral("onTertiaryFixedVariant"), false, ter, {}, {}, {}, terFixedBg, {}, c25(4.5), {} });
+
+        add({ QStringLiteral("error"), true, err,
+            [](const DynamicScheme& s) { return tMaxC(s.errorPalette); },
+            {}, {}, highestSurfaceName, {}, c25(4.5), tdPhoneFarther(QStringLiteral("errorContainer"), QStringLiteral("error")) });
+        add({ QStringLiteral("onError"), false, err, {}, {}, QStringLiteral("error"), {}, {}, c25(6.0), {} });
+        add({ QStringLiteral("errorContainer"), true, err,
+            [](const DynamicScheme& s) { return s.isDark ? tMinC(s.errorPalette) : tMaxC(s.errorPalette); },
+            {}, {}, highestSurfaceName, {}, c25IfPos(1.5), {} });
+        add({ QStringLiteral("onErrorContainer"), false, err, {}, {}, QStringLiteral("errorContainer"), {}, {}, c25(6.0), {} });
+    }
+
+    SpecVersion m_spec = SpecVersion::Spec2025;
+    bool m_is2025Plus = true;
     std::map<QString, DynamicColorDef> m_defs;
 };
 
@@ -1768,27 +1991,30 @@ QColor colorFromArgb(uint32_t argb) {
 
 M3Variant parseM3Variant(const QString& name) {
     const QString k = name.trimmed().toLower();
+    if (k == QLatin1String("neutral")) return M3Variant::Neutral;
     if (k == QLatin1String("vibrant")) return M3Variant::Vibrant;
     if (k == QLatin1String("expressive")) return M3Variant::Expressive;
-    if (k == QLatin1String("fidelity")) return M3Variant::Fidelity;
+    if (k == QLatin1String("rainbow")) return M3Variant::Rainbow;
     if (k == QLatin1String("fruitsalad") || k == QLatin1String("fruit_salad")) return M3Variant::FruitSalad;
     if (k == QLatin1String("monochrome")) return M3Variant::Monochrome;
-    if (k == QLatin1String("neutral")) return M3Variant::Neutral;
-    if (k == QLatin1String("rainbow")) return M3Variant::Rainbow;
+    if (k == QLatin1String("fidelity")) return M3Variant::Fidelity;
+    if (k == QLatin1String("content")) return M3Variant::Content;
+    if (k == QLatin1String("cmf")) return M3Variant::Cmf;
     return M3Variant::TonalSpot;
 }
 
 QString normalizeM3VariantName(const QString& name) {
     switch (parseM3Variant(name)) {
     case M3Variant::TonalSpot: return QStringLiteral("tonalspot");
+    case M3Variant::Neutral: return QStringLiteral("neutral");
     case M3Variant::Vibrant: return QStringLiteral("vibrant");
     case M3Variant::Expressive: return QStringLiteral("expressive");
-    case M3Variant::Fidelity: return QStringLiteral("fidelity");
+    case M3Variant::Rainbow: return QStringLiteral("rainbow");
     case M3Variant::FruitSalad: return QStringLiteral("fruitsalad");
     case M3Variant::Monochrome: return QStringLiteral("monochrome");
-    case M3Variant::Neutral: return QStringLiteral("neutral");
-    case M3Variant::Rainbow: return QStringLiteral("rainbow");
+    case M3Variant::Fidelity: return QStringLiteral("fidelity");
     case M3Variant::Content: return QStringLiteral("content");
+    case M3Variant::Cmf: return QStringLiteral("cmf");
     }
     return QStringLiteral("tonalspot");
 }
@@ -1796,37 +2022,70 @@ QString normalizeM3VariantName(const QString& name) {
 QStringList allM3VariantNames() {
     return {
         QStringLiteral("tonalspot"),
+        QStringLiteral("neutral"),
         QStringLiteral("vibrant"),
         QStringLiteral("expressive"),
-        QStringLiteral("fidelity"),
+        QStringLiteral("rainbow"),
         QStringLiteral("fruitsalad"),
         QStringLiteral("monochrome"),
-        QStringLiteral("neutral"),
-        QStringLiteral("rainbow"),
+        QStringLiteral("fidelity"),
+        QStringLiteral("content"),
+        QStringLiteral("cmf"),
     };
 }
 
-M3SchemeColors generateM3Scheme(uint32_t seedArgb, bool isDark, M3Variant variant, bool hardFlavour) {
-    const Hct seedHct = Hct::fromInt(seedArgb | 0xFF000000u);
-    const DynamicScheme scheme = DynamicScheme::create(seedHct, isDark, variant, true);
+double parseM3ContrastLevel(const QString& name) {
+    const QString k = name.trimmed().toLower();
+    if (k == QLatin1String("reduced")) return -1.0;
+    if (k == QLatin1String("medium")) return 0.5;
+    if (k == QLatin1String("high")) return 1.0;
+    return 0.0;
+}
 
-    static SpecEvaluator eval2025(true);
-    static SpecEvaluator eval2021(false);
-    SpecEvaluator& eval = scheme.is2025 ? eval2025 : eval2021;
+QString normalizeM3ContrastName(const QString& name) {
+    const QString k = name.trimmed().toLower();
+    if (k == QLatin1String("reduced")) return QStringLiteral("reduced");
+    if (k == QLatin1String("medium")) return QStringLiteral("medium");
+    if (k == QLatin1String("high")) return QStringLiteral("high");
+    return QStringLiteral("standard");
+}
+
+QStringList allM3ContrastNames() {
+    return {
+        QStringLiteral("reduced"),
+        QStringLiteral("standard"),
+        QStringLiteral("medium"),
+        QStringLiteral("high"),
+    };
+}
+
+M3SchemeColors generateM3Scheme(uint32_t seedArgb, bool isDark, M3Variant variant,
+    double contrastLevel, bool hardFlavour, bool caelestiaLegacy) {
+    const Hct seedHct = Hct::fromInt(seedArgb | 0xFF000000u);
+    const DynamicScheme scheme = DynamicScheme::create(seedHct, isDark, variant, contrastLevel);
+
+    static SpecEvaluator eval2026(SpecVersion::Spec2026);
+    static SpecEvaluator eval2025(SpecVersion::Spec2025);
+    static SpecEvaluator eval2021(SpecVersion::Spec2021);
+    SpecEvaluator& eval = (scheme.spec == SpecVersion::Spec2026)
+        ? eval2026
+        : ((scheme.spec == SpecVersion::Spec2025) ? eval2025 : eval2021);
 
     std::map<QString, Hct> hcts;
     for (const QString& name : eval.roleNames())
         hcts.emplace(name, eval.getHct(name, scheme));
 
-    if (variant == M3Variant::Neutral) {
-        for (auto& [_, c] : hcts)
-            c = Hct::fromHct(c.hue, c.chroma - 15.0, c.tone);
-    }
+    if (caelestiaLegacy) {
+        if (variant == M3Variant::Neutral) {
+            for (auto& [_, c] : hcts)
+                c = Hct::fromHct(c.hue, c.chroma - 15.0, c.tone);
+        }
 
-    if (hardFlavour) {
-        for (auto& [k, c] : hcts) {
-            if (k == QLatin1String("background") || k.startsWith(QLatin1String("surface")))
-                c = isDark ? caelestiaDarken(c, 0.8) : caelestiaLighten(c, 0.4);
+        if (hardFlavour) {
+            for (auto& [k, c] : hcts) {
+                if (k == QLatin1String("background") || k.startsWith(QLatin1String("surface")))
+                    c = isDark ? caelestiaDarken(c, 0.8) : caelestiaLighten(c, 0.4);
+            }
         }
     }
 
@@ -1850,16 +2109,17 @@ M3SchemeColors generateM3Scheme(uint32_t seedArgb, bool isDark, M3Variant varian
     return out;
 }
 
-FolderColors deriveFolderColors(const QColor& accent) {
+FolderColors deriveFolderColors(const QColor& accent, bool isLight) {
+    Q_UNUSED(isLight);
     const uint32_t argb = accent.isValid()
         ? static_cast<uint32_t>(accent.rgba() | 0xFF000000u)
         : 0xFF4285F4u;
     const Hct hct = Hct::fromInt(argb);
-    const double chroma = (hct.chroma < 8.0) ? hct.chroma : std::clamp(hct.chroma, 30.0, 48.0);
+    const double chroma = (hct.chroma <= 1.0) ? 0.0 : clampDouble(0.0, 48.0, hct.chroma * 1.15);
     const TonalPalette pal = TonalPalette::fromHueAndChroma(hct.hue, chroma);
     const QColor front = colorFromArgb(pal.getHct(80.0).argb | 0xFF000000u);
-    const QColor back = colorFromArgb(pal.getHct(42.0).argb | 0xFF000000u);
-    const QColor glyph = colorFromArgb(pal.getHct(22.0).argb | 0xFF000000u);
+    const QColor back = colorFromArgb(pal.getHct(60.0).argb | 0xFF000000u);
+    const QColor glyph = colorFromArgb(pal.getHct(20.0).argb | 0xFF000000u);
     return { front, back, glyph };
 }
 

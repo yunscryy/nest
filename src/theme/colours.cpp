@@ -175,12 +175,82 @@ qreal computeImageLuminance(const QString& path) {
     return count > 0 ? (totalLuminance / count) : -1.0;
 }
 
+QString currentQuickshellSessionKey() {
+    QString runtimeRoot = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtimeRoot.isEmpty())
+        runtimeRoot = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!runtimeRoot.isEmpty()) {
+        QDir byIdDir(runtimeRoot + QStringLiteral("/quickshell/by-id"));
+        if (byIdDir.exists()) {
+            const QFileInfoList entries = byIdDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+            if (!entries.isEmpty()) {
+                QStringList parts;
+                parts.reserve(entries.size());
+                for (const QFileInfo& fi : entries)
+                    parts.append(fi.fileName() + QLatin1Char(':') + QString::number(fi.lastModified().toMSecsSinceEpoch()));
+                return parts.join(QLatin1Char(','));
+            }
+        }
+    }
+    QFile bootId(QStringLiteral("/proc/sys/kernel/random/boot_id"));
+    if (bootId.open(QIODevice::ReadOnly | QIODevice::Text))
+        return QString::fromLatin1(bootId.readAll()).trimmed();
+    return {};
+}
+
+QString sessionWallLumCachePath() {
+    QString runtimeRoot = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtimeRoot.isEmpty())
+        runtimeRoot = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (runtimeRoot.isEmpty())
+        return {};
+    return runtimeRoot + QStringLiteral("/nest-caelestia-wall-lum.txt");
+}
+
+void saveSessionWallLuminance(qreal lum) {
+    if (lum < 0.0)
+        return;
+    const QString path = sessionWallLumCachePath();
+    const QString key = currentQuickshellSessionKey();
+    if (path.isEmpty() || key.isEmpty())
+        return;
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        f.write(key.toUtf8());
+        f.write("\n");
+        f.write(QByteArray::number(lum, 'g', 12));
+        f.write("\n");
+    }
+}
+
+bool loadSessionWallLuminance(qreal* outLum) {
+    const QString path = sessionWallLumCachePath();
+    const QString expectedKey = currentQuickshellSessionKey();
+    if (path.isEmpty() || expectedKey.isEmpty() || !QFileInfo::exists(path))
+        return false;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return false;
+    const QString savedKey = QString::fromUtf8(f.readLine()).trimmed();
+    const QString lumLine = QString::fromUtf8(f.readLine()).trimmed();
+    if (savedKey != expectedKey || lumLine.isEmpty())
+        return false;
+    bool ok = false;
+    const qreal lum = lumLine.toDouble(&ok);
+    if (!ok || lum < 0.0 || lum > 1.0)
+        return false;
+    if (outLum)
+        *outLum = lum;
+    return true;
+}
+
 } // namespace
 
 Colours::Colours(QObject* parent)
     : QObject(parent)
     , m_palette(new M3Palette(this))
-    , m_tPalette(new M3Palette(this)) {
+    , m_tPalette(new M3Palette(this))
+    , m_ui(new UiColours(this)) {
     qDBusRegisterMetaType<PortalSettingsMap>();
 
     QString stateRoot = qEnvironmentVariable("XDG_STATE_HOME");
@@ -211,6 +281,7 @@ Colours::Colours(QObject* parent)
         const qreal lum = m_wallWatcher.result();
         if (lum >= 0.0) {
             m_computedWallLuminance = lum;
+            saveSessionWallLuminance(lum);
             if (!qFuzzyCompare(m_wallLuminance + 1.0, lum + 1.0)) {
                 m_wallLuminance = lum;
                 emit wallLuminanceChanged();
@@ -371,11 +442,18 @@ void Colours::scheduleWallpaperAnalysis() {
 
     if (explicitlyNonImage) {
         m_lastWallKey = nonImageKey;
-        m_computedWallLuminance = 0.0;
-        if (!qFuzzyCompare(m_wallLuminance + 1.0, 1.0)) {
-            m_wallLuminance = 0.0;
-            emit wallLuminanceChanged();
-            syncTPalette();
+        // Match Caelestia's ImageAnalyser: keep the last computed static wallpaper luminance
+        // for the active Quickshell session when switching to a live wallpaper (.mp4/.webm/etc.);
+        // only default to 0.0 if no static wallpaper was analysed yet in this session.
+        if (m_computedWallLuminance < 0.0) {
+            qreal cachedLum = 0.0;
+            const bool hasCached = loadSessionWallLuminance(&cachedLum);
+            m_computedWallLuminance = hasCached ? cachedLum : 0.0;
+            if (!qFuzzyCompare(m_wallLuminance + 1.0, m_computedWallLuminance + 1.0)) {
+                m_wallLuminance = m_computedWallLuminance;
+                emit wallLuminanceChanged();
+                syncTPalette();
+            }
         }
         return;
     }
@@ -405,6 +483,22 @@ void Colours::scheduleWallpaperAnalysis() {
     m_wallWatcher.setFuture(QtConcurrent::run(computeImageLuminance, wallPath));
 }
 
+void Colours::setUseCaelestiaTheme(bool enabled) {
+    if (enabled) {
+        setThemeVariant(QStringLiteral("caelestia"));
+        return;
+    }
+    if (m_themeVariant == QLatin1String("caelestia")) {
+        setThemeVariant(QStringLiteral("tonalspot"));
+        return;
+    }
+    if (m_useCaelestiaTheme) {
+        m_useCaelestiaTheme = false;
+        emit useCaelestiaThemeChanged();
+        reloadTheme();
+    }
+}
+
 void Colours::setThemeMode(const QString& mode) {
     const QString norm = (mode == QLatin1String("light") || mode == QLatin1String("dark"))
                              ? mode
@@ -416,6 +510,15 @@ void Colours::setThemeMode(const QString& mode) {
     reloadTheme();
 }
 
+void Colours::setThemeContrast(const QString& contrast) {
+    const QString norm = normalizeM3ContrastName(contrast);
+    if (m_themeContrast == norm)
+        return;
+    m_themeContrast = norm;
+    emit themeContrastChanged();
+    reloadTheme();
+}
+
 void Colours::setThemeVariant(const QString& variant) {
     m_hasThemeVariantOverride = true;
     const QString trimmed = variant.trimmed();
@@ -423,16 +526,25 @@ void Colours::setThemeVariant(const QString& variant) {
     QString norm;
     if (low == QLatin1String("system"))
         norm = QStringLiteral("system");
+    else if (low == QLatin1String("caelestia"))
+        norm = QStringLiteral("caelestia");
     else if (trimmed.startsWith(QLatin1String("plugin:")))
         norm = trimmed;
     else
         norm = normalizeM3VariantName(trimmed);
+    const bool nextCaelestia = (norm == QLatin1String("caelestia"));
+    const bool caelestiaFlagChanged = (m_useCaelestiaTheme != nextCaelestia);
+    m_useCaelestiaTheme = nextCaelestia;
     if (m_themeVariant == norm) {
-        if (trimmed.startsWith(QLatin1String("plugin:")))
+        if (caelestiaFlagChanged)
+            emit useCaelestiaThemeChanged();
+        if (trimmed.startsWith(QLatin1String("plugin:")) || caelestiaFlagChanged)
             reloadTheme();
         return;
     }
     m_themeVariant = norm;
+    if (caelestiaFlagChanged)
+        emit useCaelestiaThemeChanged();
     emit themeVariantChanged();
     reloadTheme();
 }
@@ -443,6 +555,8 @@ void Colours::registerCustomPalette(const CustomPaletteDef& def) {
     for (int i = 0; i < m_customPalettes.size(); ++i) {
         if (m_customPalettes.at(i).id == def.id) {
             m_customPalettes[i] = def;
+            m_cachedSwatchesKey.clear();
+            refreshPaletteSwatchesCache();
             emit palettesChanged();
             if (m_themeVariant == def.id)
                 reloadTheme();
@@ -450,6 +564,8 @@ void Colours::registerCustomPalette(const CustomPaletteDef& def) {
         }
     }
     m_customPalettes.append(def);
+    m_cachedSwatchesKey.clear();
+    refreshPaletteSwatchesCache();
     emit palettesChanged();
     if (m_themeVariant == def.id)
         reloadTheme();
@@ -459,6 +575,8 @@ void Colours::clearCustomPalettes() {
     if (m_customPalettes.isEmpty())
         return;
     m_customPalettes.clear();
+    m_cachedSwatchesKey.clear();
+    refreshPaletteSwatchesCache();
     emit palettesChanged();
 }
 
@@ -466,23 +584,25 @@ QVariantList Colours::availablePalettes() const {
     QVariantList out;
     if (m_caelestiaDetected) {
         out.append(QVariantMap{
-            { QStringLiteral("id"), QStringLiteral("system") },
-            { QStringLiteral("nameKey"), QStringLiteral("variant_system") },
-            { QStringLiteral("name"), QString() },
+            { QStringLiteral("id"), QStringLiteral("caelestia") },
+            { QStringLiteral("nameKey"), QString() },
+            { QStringLiteral("name"), QStringLiteral("Caelestia") },
             { QStringLiteral("icon"), QStringLiteral("palette") },
             { QStringLiteral("isPlugin"), false },
-            { QStringLiteral("accentAware"), true },
+            { QStringLiteral("accentAware"), false },
         });
     }
     static const QList<QPair<QString, QString>> kBuiltins = {
         { QStringLiteral("tonalspot"), QStringLiteral("variant_tonalspot") },
+        { QStringLiteral("neutral"), QStringLiteral("variant_neutral") },
         { QStringLiteral("vibrant"), QStringLiteral("variant_vibrant") },
         { QStringLiteral("expressive"), QStringLiteral("variant_expressive") },
-        { QStringLiteral("fidelity"), QStringLiteral("variant_fidelity") },
+        { QStringLiteral("rainbow"), QStringLiteral("variant_rainbow") },
         { QStringLiteral("fruitsalad"), QStringLiteral("variant_fruitsalad") },
         { QStringLiteral("monochrome"), QStringLiteral("variant_monochrome") },
-        { QStringLiteral("neutral"), QStringLiteral("variant_neutral") },
-        { QStringLiteral("rainbow"), QStringLiteral("variant_rainbow") },
+        { QStringLiteral("fidelity"), QStringLiteral("variant_fidelity") },
+        { QStringLiteral("content"), QStringLiteral("variant_content") },
+        { QStringLiteral("cmf"), QStringLiteral("variant_cmf") },
     };
     for (const auto& pair : kBuiltins) {
         out.append(QVariantMap{
@@ -507,7 +627,101 @@ QVariantList Colours::availablePalettes() const {
     return out;
 }
 
+QVariantList Colours::paletteSwatches() const {
+    return m_cachedSwatches;
+}
+
+void Colours::refreshPaletteSwatchesCache() {
+    const QColor seed = m_lastEffectiveSeed.isValid() ? m_lastEffectiveSeed : QColor(QStringLiteral("#4285f4"));
+    QString key = QString::number(seed.rgba(), 16) + QLatin1Char('|') +
+        (m_light ? QLatin1Char('L') : QLatin1Char('D')) + QLatin1Char('|') + m_themeContrast +
+        QLatin1Char('|') + (m_caelestiaDetected ? QLatin1Char('C') : QLatin1Char('n')) +
+        QString::number(m_caelestiaSwatchPrimary.rgba(), 16) +
+        QString::number(m_caelestiaSwatchSecondary.rgba(), 16) +
+        QString::number(m_caelestiaSwatchTertiary.rgba(), 16);
+    for (const CustomPaletteDef& cp : m_customPalettes) {
+        key += QLatin1Char('|') + cp.id + QLatin1Char(':') + cp.name;
+    }
+    if (key == m_cachedSwatchesKey && !m_cachedSwatches.isEmpty())
+        return;
+
+    const double contrast = parseM3ContrastLevel(m_themeContrast);
+    const bool isDark = !m_light;
+    static const QList<QPair<QString, QString>> kBuiltins = {
+        { QStringLiteral("tonalspot"), QStringLiteral("variant_tonalspot") },
+        { QStringLiteral("neutral"), QStringLiteral("variant_neutral") },
+        { QStringLiteral("vibrant"), QStringLiteral("variant_vibrant") },
+        { QStringLiteral("expressive"), QStringLiteral("variant_expressive") },
+        { QStringLiteral("rainbow"), QStringLiteral("variant_rainbow") },
+        { QStringLiteral("fruitsalad"), QStringLiteral("variant_fruitsalad") },
+        { QStringLiteral("monochrome"), QStringLiteral("variant_monochrome") },
+        { QStringLiteral("fidelity"), QStringLiteral("variant_fidelity") },
+        { QStringLiteral("content"), QStringLiteral("variant_content") },
+        { QStringLiteral("cmf"), QStringLiteral("variant_cmf") },
+    };
+    QVariantList out;
+    out.reserve((m_caelestiaDetected ? 1 : 0) + kBuiltins.size() + m_customPalettes.size());
+    if (m_caelestiaDetected) {
+        const QColor p = m_caelestiaSwatchPrimary.isValid() ? m_caelestiaSwatchPrimary : seed;
+        const QColor s = m_caelestiaSwatchSecondary.isValid() ? m_caelestiaSwatchSecondary : p;
+        const QColor t = m_caelestiaSwatchTertiary.isValid() ? m_caelestiaSwatchTertiary : s;
+        const QColor onP = m_caelestiaSwatchOnPrimary.isValid() ? m_caelestiaSwatchOnPrimary : (isDark ? Qt::black : Qt::white);
+        out.append(QVariantMap{
+            { QStringLiteral("id"), QStringLiteral("caelestia") },
+            { QStringLiteral("nameKey"), QString() },
+            { QStringLiteral("name"), QStringLiteral("Caelestia") },
+            { QStringLiteral("primary"), p },
+            { QStringLiteral("secondary"), s },
+            { QStringLiteral("tertiary"), t },
+            { QStringLiteral("onPrimary"), onP },
+            { QStringLiteral("isPlugin"), false },
+            { QStringLiteral("accentAware"), false },
+        });
+    }
+    for (const auto& pair : kBuiltins) {
+        const M3SchemeColors gen = generateM3Scheme(seed, isDark, pair.first, contrast, false, false);
+        const QColor p = gen.roles.value(QStringLiteral("primary"), seed);
+        const QColor s = gen.roles.value(QStringLiteral("secondaryContainer"), p);
+        const QColor t = gen.roles.value(QStringLiteral("tertiaryContainer"), s);
+        const QColor onP = gen.roles.value(QStringLiteral("onPrimary"), isDark ? Qt::black : Qt::white);
+        out.append(QVariantMap{
+            { QStringLiteral("id"), pair.first },
+            { QStringLiteral("nameKey"), pair.second },
+            { QStringLiteral("name"), QString() },
+            { QStringLiteral("primary"), p },
+            { QStringLiteral("secondary"), s },
+            { QStringLiteral("tertiary"), t },
+            { QStringLiteral("onPrimary"), onP },
+            { QStringLiteral("isPlugin"), false },
+            { QStringLiteral("accentAware"), true },
+        });
+    }
+    for (const CustomPaletteDef& cp : m_customPalettes) {
+        const QHash<QString, QColor> roles = computeCustomPaletteRoles(cp, m_light, seed, contrast);
+        const QColor p = roles.value(QStringLiteral("primary"), seed);
+        const QColor s = roles.value(QStringLiteral("secondaryContainer"), p);
+        const QColor t = roles.value(QStringLiteral("tertiaryContainer"), s);
+        const QColor onP = roles.value(QStringLiteral("onPrimary"), isDark ? Qt::black : Qt::white);
+        out.append(QVariantMap{
+            { QStringLiteral("id"), cp.id },
+            { QStringLiteral("nameKey"), QString() },
+            { QStringLiteral("name"), cp.name },
+            { QStringLiteral("primary"), p },
+            { QStringLiteral("secondary"), s },
+            { QStringLiteral("tertiary"), t },
+            { QStringLiteral("onPrimary"), onP },
+            { QStringLiteral("isPlugin"), true },
+            { QStringLiteral("accentAware"), cp.accentAware },
+        });
+    }
+    m_cachedSwatches = std::move(out);
+    m_cachedSwatchesKey = key;
+    emit paletteSwatchesChanged();
+}
+
 bool Colours::currentPaletteUsesAccent() const {
+    if (m_themeVariant == QLatin1String("caelestia"))
+        return false;
     if (m_themeVariant.startsWith(QLatin1String("plugin:"))) {
         for (const CustomPaletteDef& cp : m_customPalettes) {
             if (cp.id == m_themeVariant)
@@ -618,6 +832,28 @@ QColor Colours::detectDesktopAccentColor() {
     return {};
 }
 
+QColor Colours::resolveActiveSeed(bool hasSchemeFile, const QColor& caelestiaSeed,
+    const QColor& desktopAccent, const QString& effectiveVariant) const {
+    QColor seed;
+    const bool useCustom = (m_appColorMode == QLatin1String("custom")) || !m_systemAccentAvailable;
+    if (useCustom)
+        seed = parseHexColor(m_customAccentHex);
+    if (!seed.isValid() && m_appColorMode != QLatin1String("custom")) {
+        if (hasSchemeFile) {
+            seed = readCaelestiaScoreSeed();
+            if (!seed.isValid())
+                seed = caelestiaSeed;
+        }
+        if (!seed.isValid())
+            seed = m_portalAccent;
+        if (!seed.isValid() || (effectiveVariant != QLatin1String("monochrome") && seed.hslSaturationF() < 0.04f))
+            seed = desktopAccent;
+    }
+    if (!seed.isValid())
+        seed = QColor(QStringLiteral("#4285f4"));
+    return seed;
+}
+
 void Colours::reloadTheme() {
     const bool prevLight = m_light;
 
@@ -628,22 +864,15 @@ void Colours::reloadTheme() {
     const bool hasSchemeFile = tryLoadCaelestiaScheme(&caelestiaSeed, &caelestiaMode, &caelestiaVariant,
         &caelestiaFlavour, false);
     m_caelestiaDetected = hasSchemeFile;
-    if (!m_hasThemeVariantOverride) {
-        const QString autoVar = hasSchemeFile ? QStringLiteral("system") : QStringLiteral("tonalspot");
-        if (m_themeVariant != autoVar) {
-            m_themeVariant = autoVar;
-            emit themeVariantChanged();
-        }
-    }
 
     const QColor desktopAccent = detectDesktopAccentColor();
     m_systemAccentAvailable = hasSchemeFile || m_portalAccent.isValid() || desktopAccent.isValid();
 
-    const bool useRawCaelestia = hasSchemeFile && m_themeMode == QLatin1String("system")
-        && m_themeVariant == QLatin1String("system") && m_appColorMode != QLatin1String("custom");
+    const bool useRawCaelestia = hasSchemeFile && (m_themeVariant == QLatin1String("caelestia"));
 
     if (useRawCaelestia) {
         tryLoadCaelestiaScheme(&caelestiaSeed, &caelestiaMode, &caelestiaVariant, &caelestiaFlavour, true);
+        m_lastEffectiveSeed = resolveActiveSeed(hasSchemeFile, caelestiaSeed, desktopAccent, caelestiaVariant);
         m_caelestiaActive = true;
         scheduleWallpaperAnalysis();
     } else {
@@ -685,38 +914,25 @@ void Colours::reloadTheme() {
             }
         }
 
-        const QString effectiveVariant = (m_themeVariant == QLatin1String("system"))
-            ? (hasSchemeFile && !caelestiaVariant.isEmpty() ? caelestiaVariant : QStringLiteral("tonalspot"))
-            : (matchedCustom ? QStringLiteral("tonalspot") : normalizeM3VariantName(m_themeVariant));
+        const QString effectiveVariant = (m_themeVariant == QLatin1String("system") || m_themeVariant == QLatin1String("caelestia") || matchedCustom)
+            ? QStringLiteral("tonalspot")
+            : normalizeM3VariantName(m_themeVariant);
 
-        QColor seed;
-        const bool useCustom = (m_appColorMode == QLatin1String("custom")) || !m_systemAccentAvailable;
-        if (useCustom)
-            seed = parseHexColor(m_customAccentHex);
-        if (!seed.isValid() && m_appColorMode != QLatin1String("custom")) {
-            if (hasSchemeFile) {
-                seed = readCaelestiaScoreSeed();
-                if (!seed.isValid())
-                    seed = caelestiaSeed;
-            }
-            if (!seed.isValid())
-                seed = m_portalAccent;
-            if (!seed.isValid() || (effectiveVariant != QLatin1String("monochrome") && seed.hslSaturationF() < 0.04f))
-                seed = desktopAccent;
-        }
-        if (!seed.isValid())
-            seed = QColor(QStringLiteral("#4285f4"));
+        const QColor seed = resolveActiveSeed(hasSchemeFile, caelestiaSeed, desktopAccent, effectiveVariant);
+        m_lastEffectiveSeed = seed;
 
-        const bool hardFlavour = hasSchemeFile && (caelestiaFlavour == QLatin1String("hard"));
+        const double contrastLevel = parseM3ContrastLevel(m_themeContrast);
         if (matchedCustom)
-            applyCustomPalette(*matchedCustom, targetLight, seed);
+            applyCustomPalette(*matchedCustom, targetLight, seed, contrastLevel);
         else
-            applyGeneratedM3Palette(seed, targetLight, effectiveVariant, hardFlavour);
+            applyGeneratedM3Palette(seed, targetLight, effectiveVariant, contrastLevel, false, false);
         if (hasSchemeFile)
             scheduleWallpaperAnalysis();
     }
 
     syncTPaletteImpl(false);
+    syncUiRoles();
+    refreshPaletteSwatchesCache();
     m_palette->notifyAllChanged();
 
     if (m_light != prevLight)
@@ -724,20 +940,18 @@ void Colours::reloadTheme() {
     emit schemeReloaded();
 }
 
-void Colours::applyGeneratedM3Palette(const QColor& seedAccent, bool light, const QString& variant, bool hardFlavour) {
+void Colours::applyGeneratedM3Palette(const QColor& seedAccent, bool light, const QString& variant,
+    double contrastLevel, bool hardFlavour, bool caelestiaLegacy) {
     m_light = light;
     const qreal fallbackLum = 0.0;
     m_wallLuminance = (m_computedWallLuminance >= 0.0) ? m_computedWallLuminance : fallbackLum;
 
-    const M3SchemeColors generated = generateM3Scheme(seedAccent, !light, variant, hardFlavour);
+    const M3SchemeColors generated = generateM3Scheme(seedAccent, !light, variant, contrastLevel, hardFlavour, caelestiaLegacy);
     writeRoleMapToPalette(m_palette, generated.roles);
 }
 
-void Colours::applyCustomPalette(const CustomPaletteDef& def, bool light, const QColor& seedAccent) {
-    m_light = light;
-    const qreal fallbackLum = 0.0;
-    m_wallLuminance = (m_computedWallLuminance >= 0.0) ? m_computedWallLuminance : fallbackLum;
-
+QHash<QString, QColor> Colours::computeCustomPaletteRoles(const CustomPaletteDef& def, bool light,
+    const QColor& seedAccent, double contrastLevel) const {
     const QHash<QString, QColor>& srcRoles = light
         ? (def.lightRoles.isEmpty() ? def.darkRoles : def.lightRoles)
         : (def.darkRoles.isEmpty() ? def.lightRoles : def.darkRoles);
@@ -749,7 +963,8 @@ void Colours::applyCustomPalette(const CustomPaletteDef& def, bool light, const 
             effectiveSeed = p;
     }
 
-    QHash<QString, QColor> merged = generateM3Scheme(effectiveSeed, !light, QStringLiteral("tonalspot"), false).roles;
+    QHash<QString, QColor> merged = generateM3Scheme(effectiveSeed, !light, QStringLiteral("tonalspot"),
+        contrastLevel, false, false).roles;
 
     auto mix = [](const QColor& a, const QColor& b, qreal t) {
         return QColor::fromRgbF(
@@ -805,7 +1020,16 @@ void Colours::applyCustomPalette(const CustomPaletteDef& def, bool light, const 
     ensureOn(QStringLiteral("error"), QStringLiteral("onError"));
     ensureOn(QStringLiteral("errorContainer"), QStringLiteral("onErrorContainer"));
 
-    writeRoleMapToPalette(m_palette, merged);
+    return merged;
+}
+
+void Colours::applyCustomPalette(const CustomPaletteDef& def, bool light, const QColor& seedAccent,
+    double contrastLevel) {
+    m_light = light;
+    const qreal fallbackLum = 0.0;
+    m_wallLuminance = (m_computedWallLuminance >= 0.0) ? m_computedWallLuminance : fallbackLum;
+
+    writeRoleMapToPalette(m_palette, computeCustomPaletteRoles(def, light, seedAccent, contrastLevel));
 }
 
 bool Colours::tryLoadCaelestiaScheme(QColor* outPrimarySeed, QString* outMode,
@@ -845,11 +1069,32 @@ bool Colours::tryLoadCaelestiaScheme(QColor* outPrimarySeed, QString* outMode,
     if (outFlavour)
         *outFlavour = flavour;
 
+    QColor swP = parseHexColor(cols.value(QStringLiteral("primary")).toString());
+    QColor swS = parseHexColor(cols.value(QStringLiteral("secondaryContainer")).toString());
+    QColor swT = parseHexColor(cols.value(QStringLiteral("tertiaryContainer")).toString());
+    QColor swOnP = parseHexColor(cols.value(QStringLiteral("onPrimary")).toString());
+    if (!swP.isValid() || !swS.isValid() || !swT.isValid() || !swOnP.isValid()) {
+        const M3SchemeColors gen = generateM3Scheme(seed.isValid() ? seed : QColor(QStringLiteral("#e08b4f")),
+            !isLight, variant, 0.0, flavour == QLatin1String("hard"), true);
+        if (!swP.isValid())
+            swP = gen.roles.value(QStringLiteral("primary"));
+        if (!swS.isValid())
+            swS = gen.roles.value(QStringLiteral("secondaryContainer"), swP);
+        if (!swT.isValid())
+            swT = gen.roles.value(QStringLiteral("tertiaryContainer"), swS);
+        if (!swOnP.isValid())
+            swOnP = gen.roles.value(QStringLiteral("onPrimary"), isLight ? Qt::white : Qt::black);
+    }
+    m_caelestiaSwatchPrimary = swP;
+    m_caelestiaSwatchSecondary = swS;
+    m_caelestiaSwatchTertiary = swT;
+    m_caelestiaSwatchOnPrimary = swOnP;
+
     if (!applyFull)
         return true;
 
     applyGeneratedM3Palette(seed.isValid() ? seed : QColor(QStringLiteral("#e08b4f")), isLight, variant,
-        flavour == QLatin1String("hard"));
+        0.0, flavour == QLatin1String("hard"), true);
 
     const QMetaObject* meta = m_palette->metaObject();
     for (auto it = cols.constBegin(); it != cols.constEnd(); ++it) {
@@ -893,8 +1138,149 @@ void Colours::syncTPaletteImpl(bool notifyBase) {
         prop.write(m_tPalette, layered);
     }
     m_tPalette->notifyAllChanged();
+    syncUiRoles();
     if (notifyBase)
         m_palette->notifyAllChanged();
+}
+
+void Colours::syncUiRoles() {
+    QColor softErrBg = m_palette->m3error();
+    softErrBg.setAlphaF(m_light ? 0.12f : 0.16f);
+
+    if (m_caelestiaActive) {
+        // Strict legacy Caelestia role mapping (1:1 with previous nest/Nexus appearance)
+        m_ui->set_canvasBg(m_tPalette->m3surface());
+        m_ui->set_frameBg(m_tPalette->m3surfaceContainerLow());
+        m_ui->set_addressBg(m_tPalette->m3surfaceContainerLow());
+        m_ui->set_tabInactiveBg(layer(m_palette->m3surfaceContainerHigh(), 2));
+        m_ui->set_contentCardBg(m_tPalette->m3surfaceContainer());
+        m_ui->set_fileItemBg(m_tPalette->m3surfaceContainer());
+        m_ui->set_popoverBg(m_palette->m3surfaceContainerLow());
+        m_ui->set_sidebarCardBg(layer(m_palette->m3surfaceContainerHigh(), 2));
+        m_ui->set_sidebarCardHoverBg(m_tPalette->m3surfaceContainer());
+        m_ui->set_sidebarCardSelectedBg(m_palette->m3secondaryContainer());
+        m_ui->set_sidebarIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_sidebarIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_sidebarIconSelectedBg(m_palette->m3primary());
+        m_ui->set_sidebarIconSelectedFg(m_palette->m3onPrimary());
+        m_ui->set_bookmarkIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_bookmarkIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_settingsBtnIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsBtnIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_trashBadgeBg(m_palette->m3secondaryContainer());
+        m_ui->set_trashBadgeFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_driveNormalIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_driveNormalIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_driveEncryptedIconBg(m_palette->m3tertiaryContainer());
+        m_ui->set_driveEncryptedIconFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_mediaPlayingTabIcon(m_palette->m3primary());
+        m_ui->set_treeExpandedAccent(m_palette->m3primary());
+        m_ui->set_searchHighlight(m_palette->m3primary());
+        m_ui->set_dirtyBadgeBg(m_palette->m3secondaryContainer());
+        m_ui->set_dirtyBadgeFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_archiveIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_archiveIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_trashIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_trashIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_clipboardIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_clipboardIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_clipboardCopyIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_clipboardCopyIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_clipboardCutIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_clipboardCutIconFg(m_palette->m3onSecondaryContainer());
+        QColor mediaToggleBg = m_palette->m3secondaryContainer();
+        mediaToggleBg.setAlphaF(0.72f);
+        m_ui->set_mediaToggleActiveBg(mediaToggleBg);
+        m_ui->set_mediaToggleActiveFg(m_palette->m3primary());
+        m_ui->set_newTabBtnBg(QColor(Qt::transparent));
+        m_ui->set_newTabBtnFg(m_palette->m3onSurfaceVariant());
+        m_ui->set_storageBarFill(m_palette->m3primary());
+        m_ui->set_listSortActive(m_palette->m3primary());
+        m_ui->set_mediaCounterBg(m_palette->m3secondaryContainer());
+        m_ui->set_mediaCounterFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_audioSpectrumColor(m_palette->m3primary());
+        m_ui->set_mediaAccent(m_palette->m3primary());
+        m_ui->set_settingsCat0Bg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsCat0Fg(m_palette->m3onSecondaryContainer());
+        m_ui->set_settingsCat1Bg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsCat1Fg(m_palette->m3onSecondaryContainer());
+        m_ui->set_settingsCat2Bg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsCat2Fg(m_palette->m3onSecondaryContainer());
+        m_ui->set_viewModeListBg(m_palette->m3secondaryContainer());
+        m_ui->set_viewModeListFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_destructiveBg(softErrBg);
+        m_ui->set_destructiveFg(m_palette->m3error());
+        m_ui->set_switchUncheckedTrack(layer(m_palette->m3surfaceContainerHighest(), 1));
+        m_ui->set_switchUncheckedBorder(QColor(Qt::transparent));
+        m_ui->set_switchUncheckedThumb(layer(m_palette->m3outline(), 2));
+    } else {
+        // Caelestia surface/container/button hierarchy + Material 3 Expressive 3rd-branch (tertiary) accents
+        m_ui->set_canvasBg(m_tPalette->m3surface());
+        m_ui->set_frameBg(m_tPalette->m3surfaceContainerLow());
+        m_ui->set_addressBg(m_tPalette->m3surfaceContainerLow());
+        m_ui->set_tabInactiveBg(layer(m_palette->m3surfaceContainerHigh(), 2));
+        m_ui->set_contentCardBg(m_tPalette->m3surfaceContainer());
+        m_ui->set_fileItemBg(m_tPalette->m3surfaceContainer());
+        m_ui->set_popoverBg(m_palette->m3surfaceContainerLow());
+        m_ui->set_sidebarCardBg(layer(m_palette->m3surfaceContainerHigh(), 2));
+        m_ui->set_sidebarCardHoverBg(m_tPalette->m3surfaceContainer());
+        m_ui->set_sidebarCardSelectedBg(m_palette->m3secondaryContainer());
+        m_ui->set_sidebarIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_sidebarIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_sidebarIconSelectedBg(m_palette->m3primary());
+        m_ui->set_sidebarIconSelectedFg(m_palette->m3onPrimary());
+        m_ui->set_bookmarkIconBg(m_palette->m3tertiaryContainer());
+        m_ui->set_bookmarkIconFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_settingsBtnIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsBtnIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_trashBadgeBg(m_palette->m3secondaryContainer());
+        m_ui->set_trashBadgeFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_driveNormalIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_driveNormalIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_driveEncryptedIconBg(m_palette->m3tertiaryContainer());
+        m_ui->set_driveEncryptedIconFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_mediaPlayingTabIcon(m_palette->m3primary());
+        m_ui->set_treeExpandedAccent(m_palette->m3tertiary());
+        m_ui->set_searchHighlight(m_palette->m3tertiary());
+        m_ui->set_dirtyBadgeBg(m_palette->m3tertiaryContainer());
+        m_ui->set_dirtyBadgeFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_archiveIconBg(m_palette->m3tertiaryContainer());
+        m_ui->set_archiveIconFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_trashIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_trashIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_clipboardIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_clipboardIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_clipboardCopyIconBg(m_palette->m3secondaryContainer());
+        m_ui->set_clipboardCopyIconFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_clipboardCutIconBg(m_palette->m3tertiaryContainer());
+        m_ui->set_clipboardCutIconFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_mediaToggleActiveBg(m_palette->m3tertiaryContainer());
+        m_ui->set_mediaToggleActiveFg(m_palette->m3onTertiaryContainer());
+        m_ui->set_newTabBtnBg(QColor(Qt::transparent));
+        m_ui->set_newTabBtnFg(m_palette->m3onSurfaceVariant());
+        m_ui->set_storageBarFill(m_palette->m3primary());
+        m_ui->set_listSortActive(m_palette->m3primary());
+        m_ui->set_mediaCounterBg(m_palette->m3tertiaryContainer());
+        m_ui->set_mediaCounterFg(m_palette->m3onTertiaryContainer());
+        const QColor tc = m_palette->m3tertiaryContainer();
+        const QColor richTertiary = (!m_light && tc.lightnessF() >= 0.42f) ? tc : m_palette->m3tertiary();
+        m_ui->set_audioSpectrumColor(richTertiary);
+        m_ui->set_mediaAccent(richTertiary);
+        m_ui->set_settingsCat0Bg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsCat0Fg(m_palette->m3onSecondaryContainer());
+        m_ui->set_settingsCat1Bg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsCat1Fg(m_palette->m3onSecondaryContainer());
+        m_ui->set_settingsCat2Bg(m_palette->m3secondaryContainer());
+        m_ui->set_settingsCat2Fg(m_palette->m3onSecondaryContainer());
+        m_ui->set_viewModeListBg(m_palette->m3secondaryContainer());
+        m_ui->set_viewModeListFg(m_palette->m3onSecondaryContainer());
+        m_ui->set_destructiveBg(softErrBg);
+        m_ui->set_destructiveFg(m_palette->m3error());
+        m_ui->set_switchUncheckedTrack(layer(m_palette->m3surfaceContainerHighest(), 1));
+        m_ui->set_switchUncheckedBorder(QColor(Qt::transparent));
+        m_ui->set_switchUncheckedThumb(layer(m_palette->m3outline(), 2));
+    }
+    m_ui->notifyAllChanged();
 }
 
 qreal Colours::getLuminance(const QColor& c) {
@@ -910,8 +1296,9 @@ QColor Colours::alterColour(const QColor& c, qreal a, int layerIdx) const {
 
     const auto* tr = Tokens::instance()->transparency();
     const qreal baseAlpha = clamp(tr->base() - (m_light ? 0.1 : 0.0), 0.0, 1.0);
+    const qreal wallLum = m_caelestiaActive ? m_wallLuminance : 0.0;
     const qreal offset = (!m_light || layerIdx == 1 ? 1.0 : -layerIdx / 2.0) * (m_light ? 0.2 : 0.3) *
-                         (1.0 - baseAlpha) * (1.0 + m_wallLuminance * (m_light ? (layerIdx == 1 ? 3.0 : 1.0) : 2.5));
+                         (1.0 - baseAlpha) * (1.0 + wallLum * (m_light ? (layerIdx == 1 ? 3.0 : 1.0) : 2.5));
     const qreal scale = (luminance + offset) / luminance;
     return QColor::fromRgbF(clamp(c.redF() * scale, 0.0, 1.0), clamp(c.greenF() * scale, 0.0, 1.0),
         clamp(c.blueF() * scale, 0.0, 1.0), a);

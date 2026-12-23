@@ -213,7 +213,7 @@ Item {
                                 last: index === grpCol.rows.length - 1
                                 Layout.fillWidth: true
                                 implicitHeight: rowLay.implicitHeight + Tokens.padding.small * 2
-                                color: Colours.tPalette.m3surfaceContainer
+                                color: Colours.ui.contentCardBg
 
                                 RowLayout {
                                     id: rowLay

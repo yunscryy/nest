@@ -96,6 +96,11 @@ Item {
                 play();
         }
 
+        Component.onDestruction: {
+            stop();
+            source = "";
+        }
+
         onMediaStatusChanged: {
             if (mediaStatus === MediaPlayer.LoadedMedia || mediaStatus === MediaPlayer.BufferedMedia
                     || mediaStatus === MediaPlayer.EndOfMedia) {

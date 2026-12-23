@@ -23,6 +23,9 @@ public:
     Q_INVOKABLE bool openWith(const QString& desktopId, const QStringList& paths);
     Q_INVOKABLE bool openTerminal(const QString& dirPath);
 
+    static QVariantList detectInstalledTerminals();
+    static QString detectAutoTerminalName();
+
 signals:
     void errorMessage(const QString& message);
     void noDefaultAppForFile(const QString& path);

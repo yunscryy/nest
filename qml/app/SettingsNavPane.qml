@@ -52,7 +52,7 @@ ColumnLayout {
         font: Tokens.font.body.small
 
         placeholderText: Tr.empty + Tr.tr("settings_search_placeholder")
-        bg.color: Colours.tPalette.m3surfaceContainerLowest
+        bg.color: Colours.ui.addressBg
         bg.border.width: 1
         bg.border.color: activeFocus ? Colours.palette.m3primary : Colours.palette.m3outlineVariant
         searchIcon.fontStyle: Tokens.font.icon.medium
@@ -117,8 +117,8 @@ ColumnLayout {
                         implicitHeight: Tokens.dp(50)
 
                         color: isCurrent
-                            ? Colours.palette.m3secondaryContainer
-                            : Colours.layer(Colours.palette.m3surfaceContainerHigh, 2)
+                            ? Colours.ui.sidebarCardSelectedBg
+                            : Colours.ui.sidebarCardBg
 
                         topLeftRadius: stateLayer.pressed ? Tokens.rounding.medium
                             : isCurrent ? Tokens.rounding.extraLarge
@@ -162,14 +162,18 @@ ColumnLayout {
                                 implicitWidth: Tokens.dp(32)
                                 implicitHeight: Tokens.dp(32)
                                 radius: Tokens.rounding.full
-                                color: navCard.isCurrent ? Colours.palette.m3primary : Colours.palette.m3secondaryContainer
+                                color: navCard.isCurrent
+                                    ? Colours.ui.sidebarIconSelectedBg
+                                    : (navCard.cat === 0 ? Colours.ui.settingsCat0Bg : (navCard.cat === 1 ? Colours.ui.settingsCat1Bg : Colours.ui.settingsCat2Bg))
 
                                 Behavior on color { CAnim {} }
 
                                 MaterialIcon {
                                     anchors.centerIn: parent
                                     text: String(navCard.modelData.icon || "settings")
-                                    color: navCard.isCurrent ? Colours.palette.m3onPrimary : Colours.palette.m3onSecondaryContainer
+                                    color: navCard.isCurrent
+                                        ? Colours.ui.sidebarIconSelectedFg
+                                        : (navCard.cat === 0 ? Colours.ui.settingsCat0Fg : (navCard.cat === 1 ? Colours.ui.settingsCat1Fg : Colours.ui.settingsCat2Fg))
                                     fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
                                     grade: 25
                                     fill: 1
@@ -237,7 +241,7 @@ ColumnLayout {
                         icon: String(modelData.icon || "tune")
                         text: String(modelData.title || "")
                         subtext: String(modelData.subtext || "")
-                        color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 2)
+                        color: Colours.ui.sidebarCardBg
                         onClicked: {
                             root.selectSectionRequested(String(modelData.page), String(modelData.sub || ""));
                             searchBar.text = "";

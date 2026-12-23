@@ -461,7 +461,7 @@ void TabModel::setActiveIndex(int index) {
     emit activeTabChanged();
     emit activeStateChanged();
     if (prev >= 0)
-        emit navigationTriggered(0);
+        emit navigationTriggered(index > prev ? 1 : -1);
 }
 
 void TabModel::nextTab() {
@@ -925,6 +925,15 @@ void TabModel::navigate(const QString& path) {
         return;
     }
     navigateTab(m_activeIndex, path);
+}
+
+void TabModel::navigateWithDirection(const QString& path, int directionHint) {
+    if (m_activeIndex < 0) {
+        addTab(path, true);
+        return;
+    }
+    const QString norm = normalizeTargetPath(path);
+    applyPathToTab(m_activeIndex, norm, true, directionHint);
 }
 
 void TabModel::navigateTab(int index, const QString& path) {

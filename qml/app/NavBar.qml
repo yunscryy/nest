@@ -14,7 +14,16 @@ RowLayout {
     property var dragController: null
     property bool isPickerMode: false
 
-    readonly property var displayCrumbs: {
+    signal pathSubmitted(string rawPath)
+
+    property bool freezeCrumbs: false
+    property var _frozenCrumbs: []
+    onFreezeCrumbsChanged: {
+        if (freezeCrumbs)
+            _frozenCrumbs = _liveDisplayCrumbs;
+    }
+
+    readonly property var _liveDisplayCrumbs: {
         const raw = root.tabModel ? root.tabModel.breadcrumbs : [];
         if (!raw || raw.length === 0 || !root.placesModel || !root.placesModel.drives)
             return raw;
@@ -76,6 +85,8 @@ RowLayout {
             out.push(raw[i]);
         return out;
     }
+
+    readonly property var displayCrumbs: root.freezeCrumbs ? root._frozenCrumbs : root._liveDisplayCrumbs
 
     readonly property FileModel activeModel: tabModel.activeModel
     readonly property bool hasPluginMenu: !root.isPickerMode && PluginManager.toolbarMenuItems.length > 0
@@ -172,7 +183,7 @@ RowLayout {
         editingPath = false;
         completions = [];
         if (dest.length > 0)
-            root.tabModel.navigate(dest);
+            root.pathSubmitted(dest);
     }
 
     function cancelPathEdit(): void {
@@ -243,31 +254,23 @@ RowLayout {
     Item {
         id: compactLeftWrap
 
-        readonly property bool shown: root.showCompactTabControls && root.showSidebarToggle
+        readonly property bool shown: root.showSidebarToggle && root.sidebarHidden
         readonly property real naturalW: Tokens.dp(34) + Tokens.dp(5) + 1
+        property real reveal: shown ? 1 : 0
 
-        visible: Layout.preferredWidth > 0.5 || opacity > 0.01
+        Behavior on reveal {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: Math.round(140 * Tokens.anim.durations.scale); easing.type: Easing.InOutQuad }
+        }
+
+        visible: reveal > 0.001
         enabled: shown
         clip: true
-        opacity: shown ? 1 : 0
+        opacity: reveal
         Layout.alignment: Qt.AlignVCenter
-        Layout.preferredWidth: shown ? naturalW : 0
+        Layout.preferredWidth: naturalW * reveal
         Layout.preferredHeight: Tokens.dp(34)
-        Layout.rightMargin: shown ? 0 : -root.spacing
-
-        Behavior on Layout.preferredWidth {
-            enabled: Tokens.animationsEnabled
-            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
-        }
-        Behavior on Layout.rightMargin {
-            enabled: Tokens.animationsEnabled
-            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
-        }
-        Behavior on opacity {
-            Anim {
-                type: Anim.FastEffects
-            }
-        }
+        Layout.rightMargin: -(1 - reveal) * root.spacing
 
         Row {
             anchors.right: parent.right
@@ -278,11 +281,11 @@ RowLayout {
                 implicitWidth: Tokens.dp(34)
                 implicitHeight: Tokens.dp(34)
                 padding: 0
-                icon: root.sidebarHidden ? "arrow_right" : "arrow_left"
+                icon: "chevron_right"
                 type: IconButton.Text
                 isRound: true
-                label.fill: 1
-                font: Tokens.font.icon.size(20 * Tokens.uiScale).build()
+                label.fill: 0
+                font: Tokens.font.icon.medium
                 inactiveOnColour: hovered ? Colours.palette.m3onSurface : Colours.palette.m3onSurfaceVariant
                 onClicked: root.toggleSidebarRequested()
             }
@@ -340,7 +343,7 @@ RowLayout {
             opacity: root.searchOpen ? 0 : 1
             scale: root.searchOpen ? 0.97 : 1.0
             radius: root.editingPath ? Tokens.rounding.large : Tokens.rounding.full
-            color: Colours.tPalette.m3surfaceContainer
+            color: Colours.ui.addressBg
             border.width: root.editingPath ? 1.5 : 0
             border.color: Colours.palette.m3primary
 
@@ -611,7 +614,7 @@ RowLayout {
                 StyledRect {
                     anchors.fill: parent
                     radius: parent.radius
-                    color: Colours.palette.m3surfaceContainerLow
+                    color: Colours.ui.popoverBg
                     border.width: 1
                     border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
 
@@ -725,7 +728,7 @@ RowLayout {
                 clearIcon.visible: false
                 font: Tokens.font.body.small
                 placeholderText: Tr.empty + Tr.tr("search_placeholder")
-                bg.color: Colours.tPalette.m3surfaceContainer
+                bg.color: Colours.ui.addressBg
 
                 onTextEdited: {
                     if (root.activeModel)
@@ -753,28 +756,23 @@ RowLayout {
 
     // Compact New Tab Button when tab bar is auto-hidden
     Item {
-        visible: Layout.preferredWidth > 0.5 || opacity > 0.01
+        id: compactAddTabWrap
+
+        property real reveal: root.showCompactTabControls ? 1 : 0
+
+        Behavior on reveal {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: Math.round(140 * Tokens.anim.durations.scale); easing.type: Easing.InOutQuad }
+        }
+
+        visible: reveal > 0.001
         enabled: root.showCompactTabControls
         clip: true
-        opacity: root.showCompactTabControls ? 1 : 0
+        opacity: reveal
         Layout.alignment: Qt.AlignVCenter
-        Layout.preferredWidth: root.showCompactTabControls ? Tokens.dp(34) : 0
+        Layout.preferredWidth: Tokens.dp(34) * reveal
         Layout.preferredHeight: Tokens.dp(34)
-        Layout.leftMargin: root.showCompactTabControls ? 0 : -root.spacing
-
-        Behavior on Layout.preferredWidth {
-            enabled: Tokens.animationsEnabled
-            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
-        }
-        Behavior on Layout.leftMargin {
-            enabled: Tokens.animationsEnabled
-            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
-        }
-        Behavior on opacity {
-            Anim {
-                type: Anim.FastEffects
-            }
-        }
+        Layout.leftMargin: -(1 - reveal) * root.spacing
 
         IconButton {
             anchors.right: parent.right
@@ -798,6 +796,8 @@ RowLayout {
         font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
         icon: root.tabModel.activeViewMode === "grid" ? "grid_view" : "view_list"
         type: root.tabModel.activeViewMode === "grid" ? IconButton.Filled : IconButton.Tonal
+        inactiveColour: root.tabModel.activeViewMode === "grid" ? Colours.palette.m3primary : Colours.ui.viewModeListBg
+        inactiveOnColour: root.tabModel.activeViewMode === "grid" ? Colours.palette.m3onPrimary : Colours.ui.viewModeListFg
         isRound: false
         defaultRadius: Tokens.dp(10)
         checkedRadius: Tokens.dp(10)
@@ -814,7 +814,7 @@ RowLayout {
         implicitHeight: Tokens.dp(34)
         padding: 0
         font: Tokens.font.icon.size(18 * Tokens.uiScale).build()
-        icon: root.hasPluginMenu ? "more_vert" : "tune"
+        icon: root.hasPluginMenu ? "more_vert" : "sort"
         type: IconButton.Text
         isRound: true
         checked: optionsPopover.expanded
@@ -941,7 +941,7 @@ RowLayout {
                 StyledRect {
                     anchors.fill: parent
                     radius: parent.radius
-                    color: Colours.palette.m3surfaceContainerLow
+                    color: Colours.ui.popoverBg
                     border.width: 1
                     border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
 
@@ -1033,7 +1033,7 @@ RowLayout {
                         }
 
                         Rectangle {
-                            visible: AppController.folderViewMode === "global" && root.tabModel.activePath.length > 0
+                            visible: !root.isPickerMode && AppController.folderViewMode === "global" && root.tabModel.activePath.length > 0
                             Layout.fillWidth: true
                             Layout.topMargin: Tokens.spacing.extraSmall
                             Layout.bottomMargin: Tokens.spacing.extraSmall
@@ -1042,7 +1042,7 @@ RowLayout {
                         }
 
                         PopOptionRow {
-                            visible: AppController.folderViewMode === "global" && root.tabModel.activePath.length > 0
+                            visible: !root.isPickerMode && AppController.folderViewMode === "global" && root.tabModel.activePath.length > 0
                             iconName: "push_pin"
                             textLabel: Tr.empty + Tr.tr("remember_for_folder")
                             active: root.tabModel ? root.tabModel.currentFolderRemembered : false
@@ -1067,8 +1067,8 @@ RowLayout {
                             RowLayout {
                                 anchors.fill: parent
                                 anchors.leftMargin: Tokens.padding.small
-                                anchors.rightMargin: Tokens.padding.small
-                                spacing: Tokens.spacing.extraSmall
+                                anchors.rightMargin: 0
+                                spacing: Tokens.spacing.small
 
                                 MaterialIcon {
                                     text: "zoom_in"
@@ -1084,49 +1084,32 @@ RowLayout {
                                     elide: Text.ElideRight
                                 }
 
-                                IconButton {
-                                    implicitWidth: Tokens.dp(26)
-                                    implicitHeight: Tokens.dp(26)
-                                    padding: 0
-                                    font: Tokens.font.icon.size(16 * Tokens.uiScale).build()
-                                    icon: "remove"
-                                    type: IconButton.Text
-                                    isRound: true
-                                    disabled: root.currentScalePercent() <= 70
-                                    onClicked: root.stepScale(-10)
-                                }
+                                StyledSpinBox {
+                                    id: sortScaleSpin
 
-                                StyledRect {
-                                    implicitHeight: Tokens.dp(24)
-                                    implicitWidth: Math.max(Tokens.dp(42), scaleValLbl.implicitWidth + Tokens.padding.small)
-                                    radius: Tokens.rounding.full
-                                    color: Colours.palette.m3surfaceContainerHighest
-
-                                    StateLayer {
-                                        radius: parent.radius
-                                        onClicked: root.resetScale()
+                                    compact: true
+                                    from: 70
+                                    to: 160
+                                    stepSize: 10
+                                    suffix: "%"
+                                    cLayer: 2
+                                    onValueModified: {
+                                        const isList = root.tabModel && root.tabModel.activeViewMode === "list";
+                                        const next = Math.max(70, Math.min(160, Math.round(value / 10) * 10));
+                                        if (isList)
+                                            AppController.listScale = next;
+                                        else
+                                            AppController.gridScale = next;
+                                        root.scaleNoticeRequested(next + "%");
                                     }
 
-                                    StyledText {
-                                        id: scaleValLbl
-
-                                        anchors.centerIn: parent
-                                        text: root.currentScalePercent() + "%"
-                                        font: Tokens.font.mono.small
-                                        color: Colours.palette.m3onSurface
+                                    Binding {
+                                        target: sortScaleSpin
+                                        property: "value"
+                                        value: (root.tabModel && root.tabModel.activeViewMode === "list")
+                                            ? AppController.listScale
+                                            : AppController.gridScale
                                     }
-                                }
-
-                                IconButton {
-                                    implicitWidth: Tokens.dp(26)
-                                    implicitHeight: Tokens.dp(26)
-                                    padding: 0
-                                    font: Tokens.font.icon.size(16 * Tokens.uiScale).build()
-                                    icon: "add"
-                                    type: IconButton.Text
-                                    isRound: true
-                                    disabled: root.currentScalePercent() >= 160
-                                    onClicked: root.stepScale(10)
                                 }
                             }
                         }

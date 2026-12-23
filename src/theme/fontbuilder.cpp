@@ -17,10 +17,6 @@ FontBuilder FontBuilder::family(const QString& family) {
 FontBuilder FontBuilder::size(qreal pointSize) {
     const qreal safeSize = std::max<qreal>(1.0, pointSize);
     m_font.setPointSizeF(safeSize);
-    const float opsz = m_font.family().contains(QLatin1String("Material Symbols"), Qt::CaseInsensitive)
-        ? std::clamp(static_cast<float>(safeSize), 20.0f, 48.0f)
-        : static_cast<float>(safeSize);
-    m_font.setVariableAxis("opsz", opsz);
     return *this;
 }
 

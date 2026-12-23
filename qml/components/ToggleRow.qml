@@ -18,8 +18,13 @@ StyledSwitch {
     font: Tokens.font.body.small
 
     implicitWidth: implicitContentWidth + implicitIndicatorWidth + horizontalPadding * 2
-    implicitHeight: Math.max(implicitContentHeight, implicitIndicatorHeight) + verticalPadding * 2
+    implicitHeight: Math.max(implicitContentHeight, implicitIndicatorHeight, minTwoLineHeight) + verticalPadding * 2
     cLayer: 2
+
+    readonly property real minTwoLineHeight: _titleMetrics.height + _subMetrics.height
+
+    FontMetrics { id: _titleMetrics; font: root.font }
+    FontMetrics { id: _subMetrics; font: Tokens.font.label.small }
 
     indicator.anchors.verticalCenter: verticalCenter
     indicator.anchors.right: right
@@ -30,7 +35,7 @@ StyledSwitch {
     background: ConnectedRect {
         id: bg
 
-        color: root.flat ? "transparent" : Colours.tPalette.m3surfaceContainer
+        color: root.flat ? "transparent" : Colours.ui.contentCardBg
         topLeftRadius: root.flat ? Tokens.rounding.medium : (first ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
         topRightRadius: root.flat ? Tokens.rounding.medium : (first ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
         bottomLeftRadius: root.flat ? Tokens.rounding.medium : (last ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)

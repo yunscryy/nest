@@ -9,7 +9,6 @@ Item {
     id: root
 
     property bool open: false
-    property bool detailsExpanded: false
     property bool permissionsExpanded: false
     property bool hashesExpanded: false
 
@@ -18,7 +17,6 @@ Item {
     }
 
     function openForPaths(paths: var): void {
-        detailsExpanded = false;
         permissionsExpanded = false;
         hashesExpanded = false;
         verifyHashField.text = "";
@@ -202,7 +200,7 @@ Item {
                                     color: Colours.layer(Colours.palette.m3surfaceContainer, 1)
                                     label: Tr.empty + Tr.tr("dlg_props_size")
                                     value: props.sizeLabel
-                                    last: !props.singleFile && props.metadataRows.length === 0
+                                    last: !props.singleFile
                                 }
 
                                 InfoRow {
@@ -241,43 +239,30 @@ Item {
                                 }
                         }
 
-                        // Collapsible Section: Дополнительно (Extended metadata)
+                        // Extended metadata shown directly below main info with clean gap (no heading)
                         ColumnLayout {
                             visible: props.singleFile && props.metadataRows.length > 0
                             Layout.fillWidth: true
+                            Layout.topMargin: Tokens.spacing.medium
                             spacing: 2
 
-                            SectionToggleButton {
-                                icon: "info"
-                                title: Tr.empty + Tr.tr("dlg_props_more_title")
-                                expanded: root.detailsExpanded
-                                onToggled: root.detailsExpanded = !root.detailsExpanded
-                            }
+                            Repeater {
+                                id: metaRep
 
-                            ColumnLayout {
-                                visible: root.detailsExpanded
-                                Layout.fillWidth: true
-                                Layout.topMargin: Tokens.spacing.extraSmall
-                                spacing: 2
+                                model: props.singleFile ? props.metadataRows : []
 
-                                Repeater {
-                                    id: metaRep
+                                InfoRow {
+                                    required property var modelData
+                                    required property int index
 
-                                    model: props.singleFile ? props.metadataRows : []
-
-                                    InfoRow {
-                                        required property var modelData
-                                        required property int index
-
-                                        first: index === 0
-                                        last: index === metaRep.count - 1
-                                        icon: (modelData.icon && String(modelData.icon).length > 0)
-                                            ? String(modelData.icon)
-                                            : cardRoot.metaIcon(String(modelData.key || ""))
-                                        color: Colours.layer(Colours.palette.m3surfaceContainer, 1)
-                                        label: String(modelData.label || "")
-                                        value: String(modelData.value || "")
-                                    }
+                                    first: index === 0
+                                    last: index === metaRep.count - 1
+                                    icon: (modelData.icon && String(modelData.icon).length > 0)
+                                        ? String(modelData.icon)
+                                        : cardRoot.metaIcon(String(modelData.key || ""))
+                                    color: Colours.layer(Colours.palette.m3surfaceContainer, 1)
+                                    label: String(modelData.label || "")
+                                    value: String(modelData.value || "")
                                 }
                             }
                         }

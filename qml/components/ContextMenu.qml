@@ -97,7 +97,7 @@ MouseArea {
         StyledRect {
             anchors.fill: parent
             radius: parent.radius
-            color: Colours.palette.m3surfaceContainerLow
+            color: Colours.ui.popoverBg
 
             ColumnLayout {
                 id: column
@@ -300,7 +300,7 @@ MouseArea {
         StyledRect {
             anchors.fill: parent
             radius: parent.radius
-            color: Colours.palette.m3surfaceContainer
+            color: Colours.ui.popoverBg
 
             ColumnLayout {
                 id: subColumn

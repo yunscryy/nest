@@ -25,12 +25,14 @@ Item {
     property var pluginStageApi: null
     property var pluginApiProvider: null
 
-    readonly property bool hoveredOrDragging: dockHover.hovered || vidSlider.dragging || audioSlider.dragging || audioPopoverOpen || videoPopoverOpen
+    readonly property bool hoveredOrDragging: dockHover.hovered || vidSlider.dragging || audioSlider.dragging || audioPopoverOpen || audioTrackListOpen || videoPopoverOpen
     readonly property color fsLightOnDark: Colours.light ? Colours.palette.m3surfaceBright : Colours.palette.m3onSurface
 
     property bool musicOpen: false
     property bool standaloneAudioMode: false
     property bool fullAudioStage: false
+    property bool effectiveFullAudio: false
+    property bool animateMusicCompactMode: false
     property bool viewerOnlyAudioTab: false
     property bool hasOtherExplorer: false
     readonly property alias audioSpectrum: spectrum
@@ -43,7 +45,17 @@ Item {
     property bool _pausedForVideo: false
     property real musicRate: 1.0
     property bool audioPopoverOpen: false
+    property bool audioTrackListOpen: false
     property bool videoPopoverOpen: false
+
+    onAudioPopoverOpenChanged: {
+        if (audioPopoverOpen)
+            audioTrackListOpen = false;
+    }
+    onAudioTrackListOpenChanged: {
+        if (audioTrackListOpen)
+            audioPopoverOpen = false;
+    }
     property int _audioStepDirection: 0
     property int _audioSkipAttempts: 0
     property int lastTrackStepDir: 1
@@ -77,13 +89,18 @@ Item {
     readonly property bool trashVisible: activeModel !== null && activeModel.isTrash && !settingsOpen && !mediaControlsVisible && !textControlsVisible && !pluginViewerOpen && !pluginPageOpen && !standaloneMode && !fullscreenMode
     readonly property bool clipboardVisible: AppController.showClipboardBanner && AppController.clipboardBannerVisible && !settingsOpen && !mediaControlsVisible && !textControlsVisible && !pluginViewerOpen && !pluginPageOpen && !trashVisible && !archiveVisible && !standaloneMode && !fullscreenMode
     readonly property bool musicRowVisible: musicOpen && !settingsOpen && !fullscreenMode && !videoControlsVisible && !photoControlsVisible && !textControlsVisible && (!standaloneMode || standaloneAudioMode) && (standaloneAudioMode || (AppController.windowMode !== "multi" && (AppController.audioPlayerView !== "full" || fullAudioStage)))
-    readonly property bool pickerVisible: (root.winCfg.isPickerMode || root.inlineExtractMode) && !settingsOpen && !fullscreenMode
+    readonly property bool inlineExtractVisible: root.inlineExtractMode && !settingsOpen && !fullscreenMode
+    readonly property bool standalonePickerVisible: root.winCfg.isPickerMode && !root.inlineExtractMode && !settingsOpen && !fullscreenMode
+    readonly property bool pickerVisible: inlineExtractVisible || standalonePickerVisible
     property int _pluginPanelsActiveCount: 0
 
     property real smoothAudioPosMs: 0
     property real smoothVideoPosMs: 0
     property real videoAnimPos: 0
     property real audioAnimPos: 0
+    property real audioResetRatio: 0
+    property real videoResetRatio: 0
+    property real _lastVideoRatio: 0
     property real _lastRawAudioPosMs: -1
     property real _lastRawVideoPosMs: -1
     property real _videoAnchorPosMs: 0
@@ -101,6 +118,10 @@ Item {
         if (videoSeekAnim.running)
             root.smoothVideoPosMs = root.videoAnimPos;
     }
+    onSmoothVideoPosMsChanged: {
+        if (root.videoControlsVisible && root.mediaViewer && root.mediaViewer.videoDuration > 0 && !videoTrackResetAnim.running)
+            root._lastVideoRatio = Colours.clamp(root.smoothVideoPosMs / root.mediaViewer.videoDuration, 0, 1);
+    }
     onAudioAnimPosChanged: {
         if (audioSeekAnim.running)
             root.smoothAudioPosMs = root.audioAnimPos;
@@ -109,12 +130,15 @@ Item {
     readonly property real rowHeight: Tokens.dp(44)
     readonly property real slotPad: Tokens.padding.medium
     readonly property real dividerBandH: slotPad * 2 + 1
-    readonly property bool anyBannerAboveMusic: opsVisible || archiveVisible || trashVisible || clipboardVisible || photoControlsVisible || pluginStageDockVisible || (_pluginPanelsActiveCount > 0)
-    readonly property bool active: opsVisible || archiveVisible || trashVisible || clipboardVisible || photoControlsVisible || videoControlsVisible || textControlsVisible || pluginStageDockVisible || (_pluginPanelsActiveCount > 0) || musicRowVisible || pickerVisible
+    readonly property bool archiveOrExtractVisible: archiveVisible || inlineExtractVisible
+    readonly property bool anyFolderBannerActive: archiveOrExtractVisible || trashVisible || clipboardVisible
+    readonly property bool anyBannerAboveMusic: anyFolderBannerActive || opsVisible || anyMediaControlsVisible || textControlsVisible || pluginStageDockVisible || (_pluginPanelsActiveCount > 0)
+    readonly property bool active: anyBannerAboveMusic || musicRowVisible || standalonePickerVisible
     readonly property real dockContentHeight: dockCol.implicitHeight
     readonly property real bezelExtraHeight: dockContentHeight > 0.5
         ? (dockContentHeight + Math.min(1, dockContentHeight / root.rowHeight) * root.slotPad)
         : 0
+    implicitHeight: dockContentHeight > 0.5 ? (dockContentHeight + (root.fullscreenMode ? Tokens.padding.small : 0)) : 0
 
     readonly property bool videoPlayingNow: videoControlsVisible && mediaViewer !== null && mediaViewer.videoPlaying && mediaViewer.videoDuration > 0
     readonly property bool audioPlayingNow: musicOpen && audioPlayer.isPlaying && audioPlayer.duration > 0
@@ -214,8 +238,12 @@ Item {
     }
 
     function setPickerSuggestedText(name: string): void {
-        pickerField.text = name || "";
-        root.pickerFilename = pickerField.text;
+        const val = name || "";
+        if (typeof extractField !== "undefined" && extractField)
+            extractField.text = val;
+        if (typeof pickerField !== "undefined" && pickerField)
+            pickerField.text = val;
+        root.pickerFilename = val;
     }
 
     function syncMusicMpris(): void {
@@ -307,6 +335,20 @@ Item {
             return;
         }
         currentIndex = idx;
+        const wasOpen = musicOpen;
+        const prevRatio = audioTrackResetAnim.running
+            ? root.audioResetRatio
+            : (audioPlayer.duration > 0 ? Colours.clamp(smoothAudioPosMs / audioPlayer.duration, 0, 1) : 0);
+        audioSeekAnim.stop();
+        audioTrackResetAnim.stop();
+        if (wasOpen && Tokens.animationsEnabled && seekMs <= 0 && prevRatio > 0.005) {
+            audioResetRatio = prevRatio;
+            audioTrackResetAnim.from = prevRatio;
+            audioTrackResetAnim.to = 0;
+            audioTrackResetAnim.start();
+        } else {
+            audioResetRatio = 0;
+        }
         _lastSmoothAudioPath = String(item.path);
         _lastRawAudioPosMs = 0;
         _audioAnchorPosMs = 0;
@@ -332,13 +374,48 @@ Item {
         syncMusicMpris();
     }
 
+    Component.onCompleted: {
+        effectiveFullAudio = fullAudioStage;
+        animateMusicCompactMode = musicRowVisible;
+    }
+
     onMusicRowVisibleChanged: {
-        if (!musicRowVisible)
+        if (musicRowVisible) {
+            if (musicSlot.height < root.rowHeight * 0.9) {
+                animateMusicCompactMode = false;
+                effectiveFullAudio = fullAudioStage;
+                Qt.callLater(() => {
+                    if (root.musicRowVisible) {
+                        root.effectiveFullAudio = root.fullAudioStage;
+                        root.animateMusicCompactMode = true;
+                    }
+                });
+            } else {
+                animateMusicCompactMode = true;
+                effectiveFullAudio = fullAudioStage;
+            }
+        } else {
             audioPopoverOpen = false;
+            audioTrackListOpen = false;
+            // Keep effectiveFullAudio frozen while the bar collapses so
+            // cover/title and close X never pop or animate back in on close.
+        }
+    }
+
+    onFullAudioStageChanged: {
+        if (!musicRowVisible)
+            return;
+        effectiveFullAudio = fullAudioStage;
     }
     onVideoControlsVisibleChanged: {
-        if (!videoControlsVisible)
+        if (!videoControlsVisible) {
             videoPopoverOpen = false;
+            videoSeekAnim.stop();
+            videoTrackResetAnim.stop();
+            videoResetRatio = 0;
+            _lastVideoRatio = 0;
+            _lastSmoothVideoPath = "";
+        }
     }
 
     function openTrack(trackList: var, startPath: string): void {
@@ -371,7 +448,11 @@ Item {
     }
 
     function suspendAudio(): void {
+        spectrum.releaseOutput();
         musicFadeAnim.stop();
+        audioSeekAnim.stop();
+        audioTrackResetAnim.stop();
+        audioResetRatio = 0;
         musicFadeFactor = 1.0;
         _pausedForVideo = false;
         _pendingAudioSeekMs = -1;
@@ -469,7 +550,11 @@ Item {
     }
 
     function stopMusic(): void {
+        spectrum.releaseOutput();
         musicFadeAnim.stop();
+        audioSeekAnim.stop();
+        audioTrackResetAnim.stop();
+        audioResetRatio = 0;
         musicFadeFactor = 1.0;
         _pausedForVideo = false;
         audioPlayer.stop();
@@ -481,7 +566,6 @@ Item {
         trackArtist = "";
         trackAlbum = "";
         syncMusicMpris();
-        spectrum.releaseOutput();
         AppController.trimMemory();
     }
 
@@ -548,6 +632,23 @@ Item {
         if (!tracks || tracks.length === 0)
             return;
         if (audioPlayer.position > 3000) {
+            const now = Date.now();
+            audioTrackResetAnim.stop();
+            audioSeekAnim.stop();
+            root._audioSeekTargetPos = 0;
+            root._audioAnchorPosMs = 0;
+            root._audioAnchorClockMs = now;
+            root._lastRawAudioPosMs = 0;
+            if (Tokens.animationsEnabled && root.smoothAudioPosMs > 50) {
+                root.audioAnimPos = root.smoothAudioPosMs;
+                audioSeekAnim.from = root.smoothAudioPosMs;
+                audioSeekAnim.to = 0;
+                root._audioSeekGraceUntil = now + 480;
+                audioSeekAnim.start();
+            } else {
+                root._audioSeekGraceUntil = now + 350;
+                root.smoothAudioPosMs = 0;
+            }
             audioPlayer.seekTo(0);
             MprisController.notifySeeked(0);
             return;
@@ -563,8 +664,7 @@ Item {
         loopMode = (loopMode + 1) % 3;
     }
 
-    implicitHeight: dockCol.implicitHeight + (fullscreenMode && (active || dockCol.implicitHeight > 0.5) ? (Tokens.padding.small + Tokens.padding.medium) : 0)
-    visible: fullscreenMode ? (active && (opacity > 0.01 || hudVisible)) : (dockCol.implicitHeight > 0.5 || active)
+    visible: fullscreenMode ? (active && (opacity > 0.01 || hudVisible)) : (dockContentHeight > 0.5 || active)
     opacity: fullscreenMode ? (hudVisible ? 1 : 0) : 1
 
     Behavior on opacity {
@@ -579,12 +679,25 @@ Item {
         function onCurrentPathChanged(): void {
             const p = root.mediaViewer ? String(root.mediaViewer.currentPath) : "";
             if (p !== root._lastSmoothVideoPath) {
+                const prevPath = root._lastSmoothVideoPath;
+                const prevRatio = videoTrackResetAnim.running ? root.videoResetRatio : root._lastVideoRatio;
                 root._lastSmoothVideoPath = p;
                 const pos = root.mediaViewer ? root.mediaViewer.videoPosition : 0;
                 root._lastRawVideoPosMs = pos;
                 root._videoAnchorPosMs = pos;
                 root._videoAnchorClockMs = Date.now();
                 root.smoothVideoPosMs = pos;
+                videoSeekAnim.stop();
+                videoTrackResetAnim.stop();
+                if (root.videoControlsVisible && prevPath.length > 0 && p.length > 0
+                        && pos <= 300 && Tokens.animationsEnabled && prevRatio > 0.005) {
+                    root.videoResetRatio = prevRatio;
+                    videoTrackResetAnim.from = prevRatio;
+                    videoTrackResetAnim.to = 0;
+                    videoTrackResetAnim.start();
+                } else {
+                    root.videoResetRatio = 0;
+                }
             }
         }
 
@@ -628,9 +741,25 @@ Item {
             }
             if (!root.mediaViewer.videoPlaying || vidSlider.dragging
                     || Math.abs(raw - root.smoothVideoPosMs) > 350 || raw < root.smoothVideoPosMs - 80) {
+                const jumpedToStart = !vidSlider.dragging
+                    && Tokens.animationsEnabled
+                    && raw <= 300
+                    && root.smoothVideoPosMs > 600
+                    && root.mediaViewer.videoDuration > 0;
                 root._videoAnchorPosMs = raw;
                 root._videoAnchorClockMs = now;
-                root.smoothVideoPosMs = raw;
+                if (jumpedToStart) {
+                    videoTrackResetAnim.stop();
+                    videoSeekAnim.stop();
+                    root._videoSeekTargetPos = raw;
+                    root.videoAnimPos = root.smoothVideoPosMs;
+                    videoSeekAnim.from = root.smoothVideoPosMs;
+                    videoSeekAnim.to = raw;
+                    root._videoSeekGraceUntil = now + 480;
+                    videoSeekAnim.start();
+                } else {
+                    root.smoothVideoPosMs = raw;
+                }
             }
         }
     }
@@ -665,6 +794,24 @@ Item {
                 root._audioAnchorClockMs = Date.now();
             }
         }
+    }
+
+    NumberAnimation {
+        id: audioTrackResetAnim
+
+        target: root
+        property: "audioResetRatio"
+        duration: Tokens.animationsEnabled ? 200 : 0
+        easing.type: Easing.OutCubic
+    }
+
+    NumberAnimation {
+        id: videoTrackResetAnim
+
+        target: root
+        property: "videoResetRatio"
+        duration: Tokens.animationsEnabled ? 200 : 0
+        easing.type: Easing.OutCubic
     }
 
     FrameAnimation {
@@ -762,6 +909,11 @@ Item {
 
         active: root.musicOpen && (root.standaloneAudioMode || root.fullAudioStage)
         playing: root.musicPlaying
+        volume: root.musicVolume * root.musicFadeFactor
+    }
+
+    Component.onDestruction: {
+        spectrum.releaseOutput();
     }
 
     NumberAnimation {
@@ -817,10 +969,19 @@ Item {
         asynchronous: false
         source: "AudioPlayerBackend.qml"
 
+        onLoaded: {
+            if (item) {
+                item.spectrumObj = spectrum;
+                if (spectrum.active)
+                    spectrum.ensureOutput();
+            }
+        }
+
         Binding { target: audioPlayerLoader.item; property: "source"; value: audioPlayer.source; when: audioPlayerLoader.item !== null }
         Binding { target: audioPlayerLoader.item; property: "playbackRate"; value: root.musicRate; when: audioPlayerLoader.item !== null }
         Binding { target: audioPlayerLoader.item; property: "volume"; value: root.musicVolume * root.musicFadeFactor; when: audioPlayerLoader.item !== null }
-        Binding { target: audioPlayerLoader.item; property: "audioBufferOutput"; value: root.musicOpen ? spectrum.ensureOutput() : null; when: audioPlayerLoader.item !== null }
+        Binding { target: audioPlayerLoader.item; property: "audioBufferOutput"; value: root.musicOpen ? spectrum.output : null; when: audioPlayerLoader.item !== null }
+        Binding { target: audioPlayerLoader.item; property: "spectrumObj"; value: spectrum; when: audioPlayerLoader.item !== null }
         Binding { target: audioPlayerLoader.item; property: "pendingAutoPlay"; value: root._pendingAudioAutoPlay; when: audioPlayerLoader.item !== null }
         Binding { target: audioPlayerLoader.item; property: "pendingSeekMs"; value: root._pendingAudioSeekMs; when: audioPlayerLoader.item !== null }
         Binding { target: audioPlayerLoader.item; property: "pendingHandoffFrom"; value: root._pendingHandoffFrom; when: audioPlayerLoader.item !== null }
@@ -854,7 +1015,6 @@ Item {
             function onTrackEnded(): void {
                 if (!root.musicOpen)
                     return;
-                root.pruneMissingTracks();
                 const idx = root.pickNextIndex(true);
                 if (idx >= 0) {
                     root.lastTrackStepDir = 1;
@@ -865,11 +1025,12 @@ Item {
             }
 
             function onPlaybackStateUpdated(playing: bool, posMs: int): void {
-                root._audioAnchorPosMs = posMs;
+                const clamped = root.musicDurationMs > 0 ? Math.min(root.musicDurationMs, Math.max(0, posMs)) : Math.max(0, posMs);
+                root._audioAnchorPosMs = clamped;
                 root._audioAnchorClockMs = Date.now();
-                root._lastRawAudioPosMs = posMs;
+                root._lastRawAudioPosMs = clamped;
                 if (!playing)
-                    root.smoothAudioPosMs = posMs;
+                    root.smoothAudioPosMs = clamped;
             }
 
             function onPositionUpdated(posMs: int): void {
@@ -924,7 +1085,7 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: root.height + Tokens.dp(56)
+        height: root.dockContentHeight + Tokens.dp(56)
 
         gradient: Gradient {
             GradientStop { position: 0.0; color: Qt.alpha("#000000", 0.0) }
@@ -939,7 +1100,6 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.topMargin: root.fullscreenMode ? Tokens.padding.small : 0
         anchors.leftMargin: root.fullscreenMode ? Tokens.padding.large : 0
         anchors.rightMargin: root.fullscreenMode ? Tokens.padding.large : 0
         spacing: 0
@@ -954,7 +1114,594 @@ Item {
             }
         }
 
-        // Slot 1: Background File & Archive Operations Progress
+        // Slot 1: Unified Archive / Disk Image <-> Inline Extract Bar
+        Item {
+            id: archiveExtractSlot
+
+            property bool _snapDiskImage: false
+            property string _snapArchiveName: ""
+            property bool _snapArchiveHasSel: false
+
+            function syncArchiveSnap(): void {
+                if (!root.archiveVisible)
+                    return;
+                _snapDiskImage = root.isDiskImage;
+                const af = root.activeModel ? root.activeModel.archiveFilePath : "";
+                _snapArchiveName = af ? af.split("/").pop() : "";
+                _snapArchiveHasSel = root.activeModel !== null && root.activeModel.selectedCount > 0;
+            }
+
+            Component.onCompleted: syncArchiveSnap()
+            Connections {
+                target: root
+                function onArchiveVisibleChanged(): void { archiveExtractSlot.syncArchiveSnap(); }
+                function onIsDiskImageChanged(): void { archiveExtractSlot.syncArchiveSnap(); }
+            }
+            Connections {
+                target: root.activeModel
+                function onPathChanged(): void { archiveExtractSlot.syncArchiveSnap(); }
+                function onSelectionChanged(): void { archiveExtractSlot.syncArchiveSnap(); }
+            }
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: root.archiveOrExtractVisible ? root.rowHeight : 0
+            Layout.maximumHeight: Layout.preferredHeight
+            opacity: root.archiveOrExtractVisible ? 1 : 0
+            enabled: root.archiveOrExtractVisible
+            clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
+
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.archiveOrExtractVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.archiveOrExtractVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
+
+            // Inner container centered vertically so collapsing never slices content from bottom
+            Item {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: root.rowHeight
+                visible: parent.height > 0.5
+
+                // Layer 1: Archive / Disk Image Banner
+                RowLayout {
+                    id: archiveBannerRow
+
+                    anchors.fill: parent
+                    anchors.leftMargin: Tokens.padding.extraSmall
+                    anchors.rightMargin: Tokens.padding.extraSmall
+                    spacing: Tokens.spacing.medium
+                    opacity: root.archiveVisible ? 1 : 0
+                    enabled: root.archiveVisible
+                    visible: opacity > 0.01
+                    layer.enabled: opacity > 0.01 && opacity < 0.99
+
+                    transform: Translate {
+                        y: root.archiveVisible ? 0 : -Tokens.dp(6)
+                        Behavior on y { Anim { type: Anim.FastSpatial } }
+                    }
+                    Behavior on opacity { Anim { type: Anim.FastEffects } }
+
+                    StyledRect {
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: Tokens.dp(34)
+                        implicitHeight: Tokens.dp(34)
+                        radius: Tokens.rounding.full
+                        color: Colours.ui.archiveIconBg
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: "album"
+                            fill: 1
+                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            grade: 25
+                            color: Colours.ui.archiveIconFg
+                            opacity: archiveExtractSlot._snapDiskImage ? 1 : 0
+                            scale: archiveExtractSlot._snapDiskImage ? 1 : 0.8
+                            Behavior on opacity { Anim { type: Anim.FastEffects } }
+                            Behavior on scale { Anim { type: Anim.FastSpatial } }
+                        }
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: "folder_zip"
+                            fill: 1
+                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            grade: 25
+                            color: Colours.ui.archiveIconFg
+                            opacity: archiveExtractSlot._snapDiskImage ? 0 : 1
+                            scale: archiveExtractSlot._snapDiskImage ? 0.8 : 1
+                            Behavior on opacity { Anim { type: Anim.FastEffects } }
+                            Behavior on scale { Anim { type: Anim.FastSpatial } }
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 0
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: Tr.empty + (archiveExtractSlot._snapDiskImage ? Tr.tr("banner_disk_image") : Tr.tr("archive_banner_title"))
+                            font: Tokens.font.body.medium
+                            elide: Text.ElideRight
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: archiveExtractSlot._snapArchiveName
+                            font: Tokens.font.label.small
+                            color: Colours.palette.m3onSurfaceVariant
+                            elide: Text.ElideMiddle
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 0
+
+                        DockRevealSlot {
+                            shown: archiveExtractSlot._snapDiskImage
+                            frozen: !root.archiveVisible
+                            gapAfter: Tokens.spacing.small
+                            alignLeft: false
+                            Layout.alignment: Qt.AlignVCenter
+
+                            ButtonRow {
+                                spacing: Tokens.spacing.small
+
+                                IconTextButton {
+                                    icon: "album"
+                                    text: Tr.empty + Tr.tr("ctx_mount_image")
+                                    type: IconTextButton.Tonal
+                                    isRound: true
+                                    onClicked: if (root.activeModel) AppController.mountDiskImage(root.activeModel.archiveFilePath)
+                                }
+
+                                IconTextButton {
+                                    icon: "system_update_alt"
+                                    text: Tr.empty + Tr.tr("btn_write_image")
+                                    type: IconTextButton.Tonal
+                                    isRound: true
+                                    onClicked: if (root.activeModel) root.writeDiskImageRequested(root.activeModel.archiveFilePath)
+                                }
+                            }
+                        }
+
+                        IconTextButton {
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: implicitWidth
+                            icon: "unarchive"
+                            text: Tr.empty + (archiveExtractSlot._snapArchiveHasSel ? Tr.tr("ctx_extract_selected") : Tr.tr("btn_extract"))
+                            type: IconTextButton.Tonal
+                            isRound: true
+                            onClicked: root.extractArchiveRequested()
+
+                            Behavior on implicitWidth {
+                                enabled: Tokens.animationsEnabled && root.archiveVisible
+                                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                            }
+                        }
+                    }
+                }
+
+                // Layer 2: Inline Extract Bar
+                RowLayout {
+                    id: inlineExtractRow
+
+                    anchors.fill: parent
+                    anchors.leftMargin: Tokens.padding.extraSmall
+                    anchors.rightMargin: Tokens.padding.extraSmall
+                    spacing: Tokens.spacing.small
+                    opacity: root.inlineExtractVisible ? 1 : 0
+                    enabled: root.inlineExtractVisible
+                    visible: opacity > 0.01
+                    layer.enabled: opacity > 0.01 && opacity < 0.99
+
+                    transform: Translate {
+                        y: root.inlineExtractVisible ? 0 : Tokens.dp(6)
+                        Behavior on y { Anim { type: Anim.FastSpatial } }
+                    }
+                    Behavior on opacity { Anim { type: Anim.FastEffects } }
+
+                    StyledTextField {
+                        id: extractField
+
+                        visible: root.inlineExtractTargetFolderName.length === 0
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.topMargin: Tokens.dp(4)
+                        implicitHeight: Tokens.dp(34)
+                        text: root.winCfg.pickerSuggestedName
+                        placeholderText: Tr.empty + Tr.tr("picker_extract_folder")
+                        verticalPadding: Tokens.dp(4)
+                        onTextChanged: root.pickerFilename = text
+                        onAccepted: root.inlineExtractConfirmRequested(extractField.text)
+                    }
+
+                    StyledText {
+                        visible: root.inlineExtractTargetFolderName.length > 0
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        elide: Text.ElideMiddle
+                        font: Tokens.font.body.small
+                        color: Colours.palette.m3onSurface
+                        text: Tr.empty + Tr.arg1("extract_to_folder", root.inlineExtractTargetFolderName)
+                    }
+
+                    TextButton {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: Tr.empty + Tr.tr("btn_cancel")
+                        type: TextButton.Text
+                        isRound: true
+                        horizontalPadding: Tokens.padding.large
+                        verticalPadding: Tokens.padding.small
+                        onClicked: root.inlineExtractCancelRequested()
+                    }
+
+                    TextButton {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: Tr.empty + Tr.tr("btn_extract")
+                        type: TextButton.Filled
+                        isRound: true
+                        horizontalPadding: Tokens.padding.large
+                        verticalPadding: Tokens.padding.small
+                        disabled: root.activeModel === null || root.activeModel.isTrash || root.activeModel.isArchive || root.activeModel.isRecent
+                        onClicked: root.inlineExtractConfirmRequested(extractField.text)
+                    }
+                }
+            }
+        }
+
+        // Slot 2: Trash Banner Row
+        DockDivider {
+            shown: root.trashVisible && root.archiveOrExtractVisible
+        }
+
+        Item {
+            id: trashSlot
+
+            property string _snapTrashSize: ""
+            property bool _snapHasAny: false
+            property bool _snapHasSelection: false
+
+            function syncTrashSnap(): void {
+                if (!root.trashVisible || !root.activeModel)
+                    return;
+                _snapTrashSize = root.activeModel.formattedTrashSize || "";
+                _snapHasAny = root.activeModel.count > 0;
+                _snapHasSelection = root.activeModel.selectedCount > 0;
+            }
+
+            Component.onCompleted: syncTrashSnap()
+            Connections {
+                target: root
+                function onTrashVisibleChanged(): void { trashSlot.syncTrashSnap(); }
+            }
+            Connections {
+                target: root.activeModel
+                function onModelResetCompleted(): void { trashSlot.syncTrashSnap(); }
+                function onSelectionChanged(): void { trashSlot.syncTrashSnap(); }
+                function onCountChanged(): void { trashSlot.syncTrashSnap(); }
+            }
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: root.trashVisible ? root.rowHeight : 0
+            Layout.maximumHeight: Layout.preferredHeight
+            opacity: root.trashVisible ? 1 : 0
+            enabled: root.trashVisible
+            clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
+
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.trashVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.trashVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
+
+            ColumnLayout {
+                visible: parent.height > 0.5
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: root.rowHeight
+                spacing: 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: root.rowHeight
+                    Layout.minimumHeight: root.rowHeight
+                    Layout.maximumHeight: root.rowHeight
+                    Layout.leftMargin: Tokens.padding.extraSmall
+                    Layout.rightMargin: Tokens.padding.extraSmall
+                    spacing: Tokens.spacing.medium
+
+                    StyledRect {
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: Tokens.dp(34)
+                        implicitHeight: Tokens.dp(34)
+                        radius: Tokens.rounding.full
+                        color: Colours.ui.trashIconBg
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: "delete_sweep"
+                            fill: 1
+                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            grade: 25
+                            color: Colours.ui.trashIconFg
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 0
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: Tr.empty + Tr.tr("trash_banner_title")
+                            font: Tokens.font.body.medium
+                            elide: Text.ElideRight
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: trashSlot._snapTrashSize
+                            font: Tokens.font.label.small
+                            color: Colours.palette.m3onSurfaceVariant
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    // Unified text-editor-grade morphing: "Restore" glides open/closed while persistent button morphs "Empty trash" <-> "Delete permanently"
+                    RowLayout {
+                        id: trashActionsWrap
+
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 0
+                        visible: trashSlot._snapHasAny
+
+                        DockRevealSlot {
+                            shown: trashSlot._snapHasSelection
+                            frozen: !root.trashVisible
+                            gapAfter: Tokens.spacing.small
+                            alignLeft: false
+                            Layout.alignment: Qt.AlignVCenter
+
+                            IconTextButton {
+                                id: restoreSelBtn
+
+                                icon: "restore_from_trash"
+                                text: Tr.empty + Tr.tr("restore_selected")
+                                type: IconTextButton.Tonal
+                                isRound: true
+                                enabled: root.trashVisible && trashSlot._snapHasAny && trashSlot._snapHasSelection
+                                onClicked: root.fileOps.restoreTrashItems(root.activeModel.selectedTrashNames())
+                            }
+                        }
+
+                        IconTextButton {
+                            id: emptyOrDeleteBtn
+
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: implicitWidth
+                            icon: trashSlot._snapHasSelection ? "delete" : "delete_forever"
+                            text: Tr.empty + (trashSlot._snapHasSelection ? Tr.tr("btn_delete_perm") : Tr.tr("empty_trash"))
+                            type: IconTextButton.Tonal
+                            isRound: true
+                            inactiveColour: Colours.ui.destructiveBg
+                            inactiveOnColour: Colours.ui.destructiveFg
+                            enabled: root.trashVisible && trashSlot._snapHasAny
+                            onClicked: {
+                                if (trashSlot._snapHasSelection)
+                                    root.deleteSelectedTrashRequested();
+                                else
+                                    root.emptyTrashRequested();
+                            }
+
+                            Behavior on implicitWidth {
+                                enabled: Tokens.animationsEnabled && root.trashVisible
+                                NumberAnimation { duration: Math.round(220 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Slot 3: Unified Clipboard Paste Banner Row (Copy <-> Cut morphs in place)
+        DockDivider {
+            shown: root.clipboardVisible && (root.archiveOrExtractVisible || root.trashVisible)
+        }
+
+        Item {
+            id: clipboardSlot
+
+            property bool _snapIsCut: false
+            property string _snapTitle: ""
+            property string _snapSub: ""
+            property bool _snapShowPasteLink: false
+
+            function syncClipSnap(): void {
+                if (!root.clipboardVisible)
+                    return;
+                _snapIsCut = AppController.clipboardIsCut;
+                _snapTitle = AppController.clipboardIsCut ? Tr.tr("clip_cut_title") : Tr.tr("clip_copied_title");
+                _snapSub = (AppController.clipboardCount === 1 && AppController.clipboardFirstName.length > 0)
+                    ? AppController.clipboardFirstName
+                    : Tr.pluralItems(AppController.clipboardCount);
+                _snapShowPasteLink = AppController.hasClipboardFiles && !AppController.clipboardIsCut;
+            }
+
+            Component.onCompleted: syncClipSnap()
+            Connections {
+                target: root
+                function onClipboardVisibleChanged(): void { clipboardSlot.syncClipSnap(); }
+            }
+            Connections {
+                target: AppController
+                function onClipboardChanged(): void { clipboardSlot.syncClipSnap(); }
+            }
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: root.clipboardVisible ? root.rowHeight : 0
+            Layout.maximumHeight: Layout.preferredHeight
+            opacity: root.clipboardVisible ? 1 : 0
+            enabled: root.clipboardVisible
+            clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
+
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.clipboardVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.clipboardVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
+
+            ColumnLayout {
+                visible: parent.height > 0.5
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: root.rowHeight
+                spacing: 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: root.rowHeight
+                    Layout.minimumHeight: root.rowHeight
+                    Layout.maximumHeight: root.rowHeight
+                    Layout.leftMargin: Tokens.padding.extraSmall
+                    Layout.rightMargin: Tokens.padding.extraSmall
+                    spacing: Tokens.spacing.medium
+
+                    StyledRect {
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: Tokens.dp(34)
+                        implicitHeight: Tokens.dp(34)
+                        radius: Tokens.rounding.full
+                        color: clipboardSlot._snapIsCut ? Colours.ui.clipboardCutIconBg : Colours.ui.clipboardCopyIconBg
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: "content_cut"
+                            fill: 1
+                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            grade: 25
+                            color: Colours.ui.clipboardCutIconFg
+                            opacity: clipboardSlot._snapIsCut ? 1 : 0
+                            scale: clipboardSlot._snapIsCut ? 1 : 0.8
+                            Behavior on opacity { Anim { type: Anim.FastEffects } }
+                            Behavior on scale { Anim { type: Anim.FastSpatial } }
+                        }
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: "content_copy"
+                            fill: 1
+                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            grade: 25
+                            color: Colours.ui.clipboardCopyIconFg
+                            opacity: clipboardSlot._snapIsCut ? 0 : 1
+                            scale: clipboardSlot._snapIsCut ? 0.8 : 1
+                            Behavior on opacity { Anim { type: Anim.FastEffects } }
+                            Behavior on scale { Anim { type: Anim.FastSpatial } }
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 0
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: Tr.empty + clipboardSlot._snapTitle
+                            font: Tokens.font.body.medium
+                            elide: Text.ElideRight
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: Tr.empty + clipboardSlot._snapSub
+                            font: Tokens.font.label.small
+                            color: Colours.palette.m3onSurfaceVariant
+                            elide: Text.ElideMiddle
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 0
+
+                        IconTextButton {
+                            icon: "content_paste"
+                            text: Tr.empty + Tr.tr("ctx_paste")
+                            type: IconTextButton.Tonal
+                            isRound: true
+                            onClicked: root.pasteClipboardRequested()
+                        }
+
+                        DockRevealSlot {
+                            shown: clipboardSlot._snapShowPasteLink
+                            frozen: !root.clipboardVisible
+                            gapBefore: Tokens.spacing.small
+                            alignLeft: true
+                            Layout.alignment: Qt.AlignVCenter
+
+                            IconTextButton {
+                                id: pasteLinkBtn
+
+                                icon: "add_link"
+                                text: Tr.empty + Tr.tr("ctx_paste_as_link")
+                                type: IconTextButton.Tonal
+                                isRound: true
+                                onClicked: root.pasteAsLinkRequested()
+                            }
+                        }
+
+                        Item {
+                            implicitWidth: Tokens.spacing.small
+                            Layout.preferredWidth: Tokens.spacing.small
+                        }
+
+                        TextButton {
+                            text: Tr.empty + Tr.tr("btn_cancel")
+                            type: TextButton.Text
+                            isRound: true
+                            onClicked: AppController.clearClipboard()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Slot 5: Background File & Archive Operations Progress
+        DockDivider {
+            shown: root.opsVisible && root.anyFolderBannerActive
+        }
+
         Item {
             Layout.fillWidth: true
             Layout.preferredHeight: root.opsVisible ? opsCol.implicitHeight : 0
@@ -962,9 +1709,19 @@ Item {
             opacity: root.opsVisible ? 1 : 0
             enabled: root.opsVisible
             clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
 
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.opsVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.opsVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
 
             ColumnLayout {
                 id: opsCol
@@ -972,7 +1729,7 @@ Item {
                 visible: parent.height > 0.5
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.verticalCenter: parent.verticalCenter
                 spacing: Tokens.spacing.small
 
                 Repeater {
@@ -1025,7 +1782,7 @@ Item {
                                 anchors.centerIn: parent
                                 visible: !jobRow.done && !jobRow.cancelled
                                 animated: visible
-                                implicitSize: Tokens.dp(24)
+                                implicitSize: Tokens.dp(30)
                             }
                         }
 
@@ -1071,7 +1828,7 @@ Item {
 
                         RowLayout {
                             Layout.alignment: Qt.AlignVCenter
-                            spacing: Tokens.spacing.extraSmall
+                            spacing: 0
 
                             StyledText {
                                 visible: jobRow.speedText.length > 0
@@ -1080,339 +1837,26 @@ Item {
                                 color: Colours.palette.m3primary
                             }
 
-                            TextButton {
-                                visible: !jobRow.done && !jobRow.cancelled
-                                type: TextButton.Text
-                                isRound: true
-                                horizontalPadding: Tokens.padding.small
-                                verticalPadding: Tokens.dp(4)
-                                font: Tokens.font.label.small
-                                inactiveOnColour: Colours.palette.m3onSurfaceVariant
-                                text: Tr.empty + Tr.tr("btn_cancel")
-                                onClicked: root.fileOps.cancelJob(jobRow.jobId)
+                            DockRevealSlot {
+                                id: cancelMorphWrap
+
+                                shown: !jobRow.done && !jobRow.cancelled
+                                gapBefore: jobRow.speedText.length > 0 ? Tokens.spacing.extraSmall : 0
+                                alignLeft: false
+                                Layout.alignment: Qt.AlignVCenter
+
+                                IconTextButton {
+                                    id: cancelJobBtn
+
+                                    type: IconTextButton.Tonal
+                                    isRound: true
+                                    icon: "close"
+                                    inactiveColour: Qt.alpha(Colours.palette.m3error, Colours.light ? 0.12 : 0.16)
+                                    inactiveOnColour: Colours.palette.m3error
+                                    text: Tr.empty + Tr.tr("btn_cancel")
+                                    onClicked: root.fileOps.cancelJob(jobRow.jobId)
+                                }
                             }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Slot 2: Archive Banner Bar ("Архив" + "Извлечь")
-        DockDivider {
-            shown: root.archiveVisible && root.opsVisible
-        }
-
-        Item {
-            id: archiveSlot
-
-            Layout.fillWidth: true
-            Layout.preferredHeight: root.archiveVisible ? root.rowHeight : 0
-            Layout.maximumHeight: Layout.preferredHeight
-            opacity: root.archiveVisible ? 1 : 0
-            enabled: root.archiveVisible
-            clip: true
-
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
-
-            ColumnLayout {
-                visible: parent.height > 0.5
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                spacing: 0
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: root.rowHeight
-                    Layout.minimumHeight: root.rowHeight
-                    Layout.maximumHeight: root.rowHeight
-                    Layout.leftMargin: Tokens.padding.extraSmall
-                    Layout.rightMargin: Tokens.padding.extraSmall
-                    spacing: Tokens.spacing.medium
-
-                    StyledRect {
-                        Layout.alignment: Qt.AlignVCenter
-                        implicitWidth: Tokens.dp(34)
-                        implicitHeight: Tokens.dp(34)
-                        radius: Tokens.rounding.full
-                        color: Colours.palette.m3secondaryContainer
-
-                        MaterialIcon {
-                            anchors.centerIn: parent
-                            text: root.isDiskImage ? "album" : "folder_zip"
-                            fill: 1
-                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                            grade: 25
-                            color: Colours.palette.m3onSecondaryContainer
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: 0
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: Tr.empty + (root.isDiskImage ? Tr.tr("banner_disk_image") : Tr.tr("archive_banner_title"))
-                            font: Tokens.font.body.medium
-                            elide: Text.ElideRight
-                        }
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: {
-                                const af = root.activeModel ? root.activeModel.archiveFilePath : "";
-                                return af ? af.split("/").pop() : "";
-                            }
-                            font: Tokens.font.label.small
-                            color: Colours.palette.m3onSurfaceVariant
-                            elide: Text.ElideMiddle
-                        }
-                    }
-
-                    ButtonRow {
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: Tokens.spacing.small
-
-                        IconTextButton {
-                            visible: root.isDiskImage
-                            icon: "album"
-                            text: Tr.empty + Tr.tr("ctx_mount_image")
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            onClicked: if (root.activeModel) AppController.mountDiskImage(root.activeModel.archiveFilePath)
-                        }
-
-                        IconTextButton {
-                            visible: root.isDiskImage
-                            icon: "system_update_alt"
-                            text: Tr.empty + Tr.tr("btn_write_image")
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            onClicked: if (root.activeModel) root.writeDiskImageRequested(root.activeModel.archiveFilePath)
-                        }
-
-                        IconTextButton {
-                            icon: "unarchive"
-                            text: Tr.empty + ((root.activeModel && root.activeModel.selectedCount > 0) ? Tr.tr("ctx_extract_selected") : Tr.tr("btn_extract"))
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            onClicked: root.extractArchiveRequested()
-                        }
-                    }
-                }
-            }
-        }
-
-        // Slot 3: Trash Banner Row
-        DockDivider {
-            shown: root.trashVisible && (root.opsVisible || root.archiveVisible)
-        }
-
-        Item {
-            id: trashSlot
-
-            Layout.fillWidth: true
-            Layout.preferredHeight: root.trashVisible ? root.rowHeight : 0
-            Layout.maximumHeight: Layout.preferredHeight
-            opacity: root.trashVisible ? 1 : 0
-            enabled: root.trashVisible
-            clip: true
-
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
-
-            ColumnLayout {
-                visible: parent.height > 0.5
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                spacing: 0
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: root.rowHeight
-                    Layout.minimumHeight: root.rowHeight
-                    Layout.maximumHeight: root.rowHeight
-                    Layout.leftMargin: Tokens.padding.extraSmall
-                    Layout.rightMargin: Tokens.padding.extraSmall
-                    spacing: Tokens.spacing.medium
-
-                    StyledRect {
-                        Layout.alignment: Qt.AlignVCenter
-                        implicitWidth: Tokens.dp(34)
-                        implicitHeight: Tokens.dp(34)
-                        radius: Tokens.rounding.full
-                        color: Colours.palette.m3secondaryContainer
-
-                        MaterialIcon {
-                            anchors.centerIn: parent
-                            text: "delete_sweep"
-                            fill: 1
-                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                            grade: 25
-                            color: Colours.palette.m3onSecondaryContainer
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: 0
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: Tr.empty + Tr.tr("trash_banner_title")
-                            font: Tokens.font.body.medium
-                            elide: Text.ElideRight
-                        }
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: root.activeModel ? root.activeModel.formattedTrashSize : ""
-                            font: Tokens.font.label.small
-                            color: Colours.palette.m3onSurfaceVariant
-                            elide: Text.ElideRight
-                        }
-                    }
-
-                    ButtonRow {
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: Tokens.spacing.small
-
-                        IconTextButton {
-                            visible: root.activeModel !== null && root.activeModel.selectedCount > 0
-                            icon: "restore_from_trash"
-                            text: Tr.empty + Tr.tr("restore_selected")
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            onClicked: root.fileOps.restoreTrashItems(root.activeModel.selectedTrashNames())
-                        }
-
-                        IconTextButton {
-                            readonly property bool hasSelection: root.activeModel !== null && root.activeModel.selectedCount > 0
-
-                            visible: root.activeModel !== null && root.activeModel.count > 0
-                            icon: hasSelection ? "delete" : "delete_forever"
-                            text: Tr.empty + (hasSelection ? Tr.tr("btn_delete_perm") : Tr.tr("empty_trash"))
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            inactiveColour: Qt.alpha(Colours.palette.m3error, Colours.light ? 0.12 : 0.16)
-                            inactiveOnColour: Colours.palette.m3error
-                            onClicked: {
-                                if (hasSelection)
-                                    root.deleteSelectedTrashRequested();
-                                else
-                                    root.emptyTrashRequested();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Slot 4: Clipboard Paste Banner Row
-        DockDivider {
-            shown: root.clipboardVisible && (root.opsVisible || root.archiveVisible || root.trashVisible)
-        }
-
-        Item {
-            id: clipboardSlot
-
-            Layout.fillWidth: true
-            Layout.preferredHeight: root.clipboardVisible ? root.rowHeight : 0
-            Layout.maximumHeight: Layout.preferredHeight
-            opacity: root.clipboardVisible ? 1 : 0
-            enabled: root.clipboardVisible
-            clip: true
-
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
-
-            ColumnLayout {
-                visible: parent.height > 0.5
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                spacing: 0
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: root.rowHeight
-                    Layout.minimumHeight: root.rowHeight
-                    Layout.maximumHeight: root.rowHeight
-                    Layout.leftMargin: Tokens.padding.extraSmall
-                    Layout.rightMargin: Tokens.padding.extraSmall
-                    spacing: Tokens.spacing.medium
-
-                    StyledRect {
-                        Layout.alignment: Qt.AlignVCenter
-                        implicitWidth: Tokens.dp(34)
-                        implicitHeight: Tokens.dp(34)
-                        radius: Tokens.rounding.full
-                        color: Colours.palette.m3secondaryContainer
-
-                        MaterialIcon {
-                            anchors.centerIn: parent
-                            text: AppController.clipboardIsCut ? "content_cut" : "content_copy"
-                            fill: 1
-                            fontStyle: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                            grade: 25
-                            color: Colours.palette.m3onSecondaryContainer
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: 0
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: Tr.empty + (AppController.clipboardIsCut ? Tr.tr("clip_cut_title") : Tr.tr("clip_copied_title"))
-                            font: Tokens.font.body.medium
-                            elide: Text.ElideRight
-                        }
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            text: (AppController.clipboardCount === 1 && AppController.clipboardFirstName.length > 0)
-                                ? AppController.clipboardFirstName
-                                : (Tr.empty + Tr.pluralItems(AppController.clipboardCount))
-                            font: Tokens.font.label.small
-                            color: Colours.palette.m3onSurfaceVariant
-                            elide: Text.ElideMiddle
-                        }
-                    }
-
-                    ButtonRow {
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: Tokens.spacing.small
-
-                        IconTextButton {
-                            icon: "content_paste"
-                            text: Tr.empty + Tr.tr("ctx_paste")
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            onClicked: root.pasteClipboardRequested()
-                        }
-
-                        IconTextButton {
-                            visible: AppController.hasClipboardFiles
-                            icon: "link"
-                            text: Tr.empty + Tr.tr("ctx_paste_as_link")
-                            type: IconTextButton.Tonal
-                            isRound: true
-                            onClicked: root.pasteAsLinkRequested()
-                        }
-
-                        TextButton {
-                            text: Tr.empty + Tr.tr("btn_cancel")
-                            type: TextButton.Text
-                            isRound: true
-                            onClicked: AppController.clearClipboard()
                         }
                     }
                 }
@@ -1421,7 +1865,7 @@ Item {
 
         // Slot 5 + 6: Unified Media Controls Row (smooth page transition between Photo & Video)
         DockDivider {
-            shown: root.anyMediaControlsVisible && (root.opsVisible || root.archiveVisible || root.trashVisible || root.clipboardVisible)
+            shown: root.anyMediaControlsVisible && (root.anyFolderBannerActive || root.opsVisible)
         }
 
         Item {
@@ -1433,15 +1877,25 @@ Item {
             opacity: root.anyMediaControlsVisible ? 1 : 0
             enabled: root.anyMediaControlsVisible
             clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
 
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.anyMediaControlsVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.anyMediaControlsVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
 
             Item {
                 visible: parent.height > 0.5
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.verticalCenter: parent.verticalCenter
                 height: root.rowHeight
 
                 RowLayout {
@@ -1482,39 +1936,32 @@ Item {
                             onClicked: if (root.mediaViewer) root.mediaViewer.next()
                         }
 
-                        Item {
-                            id: vidPlayWrap
+                        IconButton {
+                            visible: root.photoControlsVisible
+                            type: IconButton.Tonal
+                            icon: "rotate_90_degrees_cw"
+                            isRound: false
+                            defaultRadius: Tokens.dp(10)
+                            shapeMorph: true
+                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            label.grade: 25
+                            padding: Tokens.dp(7)
+                            onClicked: if (root.mediaViewer) root.mediaViewer.rotateRight()
+                        }
 
-                            visible: Layout.preferredWidth > 0.5
-                            Layout.alignment: Qt.AlignVCenter
-                            Layout.preferredWidth: root.videoControlsVisible ? vidPlayBtn.implicitWidth : 0
-                            Layout.preferredHeight: vidPlayBtn.implicitHeight
-                            clip: true
-                            opacity: root.videoControlsVisible ? 1 : 0
-                            enabled: root.videoControlsVisible
+                        IconButton {
+                            id: vidPlayBtn
 
-                            Behavior on Layout.preferredWidth {
-                                enabled: Tokens.animationsEnabled
-                                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
-                            }
-                            Behavior on opacity {
-                                Anim { type: Anim.FastEffects }
-                            }
-
-                            IconButton {
-                                id: vidPlayBtn
-
-                                anchors.verticalCenter: parent.verticalCenter
-                                type: IconButton.Filled
-                                icon: (root.mediaViewer && root.mediaViewer.videoPlaying) ? "pause" : "play_arrow"
-                                isRound: true
-                                shapeMorph: true
-                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                                label.grade: 25
-                                padding: Tokens.dp(7)
-                                implicitWidth: Math.round(implicitHeight * 1.24)
-                                onClicked: if (root.mediaViewer) root.mediaViewer.toggleVideoPlayPause()
-                            }
+                            visible: root.videoControlsVisible
+                            type: IconButton.Filled
+                            icon: (root.mediaViewer && root.mediaViewer.videoPlaying) ? "pause" : "play_arrow"
+                            isRound: true
+                            shapeMorph: true
+                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                            label.grade: 25
+                            padding: Tokens.dp(7)
+                            implicitWidth: Math.round(implicitHeight * 1.24)
+                            onClicked: if (root.mediaViewer) root.mediaViewer.toggleVideoPlayPause()
                         }
                     }
 
@@ -1573,11 +2020,14 @@ Item {
                                 Layout.alignment: Qt.AlignVCenter
                                 implicitHeight: Tokens.dp(12)
                                 radius: Tokens.rounding.full
+                                fgColour: enabled ? Colours.ui.mediaAccent : Qt.alpha(Colours.palette.m3onSurface, 0.38)
                                 bgColour: root.fullscreenMode
                                     ? Qt.alpha(root.fsLightOnDark, 0.28)
                                     : (enabled ? Colours.palette.m3secondaryContainer : Qt.alpha(Colours.palette.m3onSurface, 0.14))
-                                value: (root.mediaViewer && root.mediaViewer.videoDuration > 0)
-                                    ? (root.smoothVideoPosMs / root.mediaViewer.videoDuration) : 0
+                                value: videoTrackResetAnim.running
+                                    ? root.videoResetRatio
+                                    : ((root.mediaViewer && root.mediaViewer.videoDuration > 0)
+                                        ? (root.smoothVideoPosMs / root.mediaViewer.videoDuration) : 0)
                                 enabled: root.mediaViewer !== null && root.mediaViewer.videoSeekable && root.mediaViewer.videoDuration > 0
                                 wavy: true
                                 animateWave: root.mediaViewer !== null && root.mediaViewer.videoPlaying && root.mediaControlsVisible
@@ -1586,13 +2036,19 @@ Item {
                                 interactionOnMove: false
                                 internalSeekAnim: false
                                 onDraggingChanged: {
-                                    if (dragging)
+                                    if (dragging) {
                                         videoSeekAnim.stop();
+                                        videoTrackResetAnim.stop();
+                                    }
                                 }
                                 onInteraction: v => {
                                     if (root.mediaViewer && root.mediaViewer.videoDuration > 0) {
                                         const targetMs = Math.round(v * root.mediaViewer.videoDuration);
                                         const now = Date.now();
+                                        const startPos = videoTrackResetAnim.running
+                                            ? Math.round(root.videoResetRatio * root.mediaViewer.videoDuration)
+                                            : root.smoothVideoPosMs;
+                                        videoTrackResetAnim.stop();
                                         root._videoSeekTargetPos = targetMs;
                                         root._videoAnchorPosMs = targetMs;
                                         root._videoAnchorClockMs = now;
@@ -1603,8 +2059,8 @@ Item {
                                             root.smoothVideoPosMs = targetMs;
                                         } else {
                                             videoSeekAnim.stop();
-                                            root.videoAnimPos = root.smoothVideoPosMs;
-                                            videoSeekAnim.from = root.smoothVideoPosMs;
+                                            root.videoAnimPos = startPos;
+                                            videoSeekAnim.from = startPos;
                                             videoSeekAnim.to = targetMs;
                                             root._videoSeekGraceUntil = now + 480;
                                             videoSeekAnim.start();
@@ -1721,7 +2177,7 @@ Item {
 
         // Slot 7: Text Viewer / Editor Controls Row
         DockDivider {
-            shown: root.textControlsVisible && (root.opsVisible || root.archiveVisible || root.trashVisible || root.clipboardVisible || root.anyMediaControlsVisible)
+            shown: root.textControlsVisible && (root.anyFolderBannerActive || root.opsVisible || root.anyMediaControlsVisible)
         }
 
         Item {
@@ -1733,15 +2189,26 @@ Item {
             opacity: root.textControlsVisible ? 1 : 0
             enabled: root.textControlsVisible
             clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
 
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.textControlsVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.textControlsVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
 
             ColumnLayout {
                 visible: parent.height > 0.5
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.verticalCenter: parent.verticalCenter
+                height: root.rowHeight
                 spacing: 0
 
                 RowLayout {
@@ -1753,36 +2220,62 @@ Item {
                     Layout.rightMargin: Tokens.padding.extraSmall
                     spacing: Tokens.spacing.small
 
-                    ButtonRow {
+                    RowLayout {
                         Layout.alignment: Qt.AlignVCenter
-                        spacing: Tokens.spacing.extraSmall
+                        spacing: 0
 
+                        // Single persistent button morphing smoothly: "Edit" (Tonal) <-> "Save" (Filled)
                         IconTextButton {
-                            visible: !root.winCfg.isPickerMode && root.textViewer !== null && !root.textViewer.editing
-                            icon: (root.textViewer && root.textViewer.readOnlyFile && AppController.hasPkexec) ? "admin_panel_settings" : "edit"
-                            text: Tr.empty + Tr.tr("text_edit")
-                            type: IconTextButton.Tonal
+                            readonly property bool isEditing: root.textViewer !== null && root.textViewer.editing
+                            readonly property bool adminRo: root.textViewer !== null && root.textViewer.readOnlyFile && AppController.hasPkexec
+
+                            Layout.preferredWidth: implicitWidth
+                            visible: !root.winCfg.isPickerMode && root.textViewer !== null
+                            icon: adminRo ? "admin_panel_settings" : (isEditing ? "save" : "edit")
+                            text: Tr.empty + (isEditing
+                                ? (adminRo ? Tr.tr("text_admin_save") : Tr.tr("text_save"))
+                                : Tr.tr("text_edit"))
+                            type: isEditing ? IconTextButton.Filled : IconTextButton.Tonal
                             isRound: true
-                            disabled: root.textViewer === null || (root.textViewer.readOnlyFile && !AppController.hasPkexec) || root.textViewer.loadError.length > 0
-                            onClicked: if (root.textViewer) root.textViewer.startEditing()
+                            disabled: root.textViewer === null || (isEditing
+                                ? !root.textViewer.isDirty
+                                : ((root.textViewer.readOnlyFile && !AppController.hasPkexec) || root.textViewer.loadError.length > 0))
+                            onClicked: {
+                                if (!root.textViewer)
+                                    return;
+                                if (isEditing)
+                                    root.textViewer.saveFile();
+                                else
+                                    root.textViewer.startEditing();
+                            }
+
+                            Behavior on implicitWidth {
+                                enabled: Tokens.animationsEnabled
+                                NumberAnimation { duration: Math.round(220 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                            }
                         }
 
-                        IconTextButton {
-                            visible: !root.winCfg.isPickerMode && root.textViewer !== null && root.textViewer.editing
-                            icon: (root.textViewer && root.textViewer.readOnlyFile && AppController.hasPkexec) ? "admin_panel_settings" : "save"
-                            text: Tr.empty + ((root.textViewer && root.textViewer.readOnlyFile && AppController.hasPkexec) ? Tr.tr("text_admin_save") : Tr.tr("text_save"))
-                            type: IconTextButton.Filled
-                            isRound: true
-                            disabled: root.textViewer === null || !root.textViewer.isDirty
-                            onClicked: if (root.textViewer) root.textViewer.saveFile()
+                        // "Discard" / "Done" glides open/closed smoothly, shifting Search sideways without snapping
+                        DockRevealSlot {
+                            shown: !root.winCfg.isPickerMode && root.textViewer !== null && root.textViewer.editing
+                            frozen: !root.textControlsVisible
+                            gapBefore: Tokens.spacing.extraSmall
+                            alignLeft: true
+                            Layout.alignment: Qt.AlignVCenter
+
+                            TextButton {
+                                id: textDiscardBtn
+
+                                text: Tr.empty + ((root.textViewer && root.textViewer.isDirty) ? Tr.tr("text_discard") : Tr.tr("btn_done"))
+                                type: TextButton.Text
+                                isRound: true
+                                onClicked: if (root.textViewer) root.textViewer.requestDiscardChanges()
+                            }
                         }
 
-                        TextButton {
-                            visible: !root.winCfg.isPickerMode && root.textViewer !== null && root.textViewer.editing
-                            text: Tr.empty + ((root.textViewer && root.textViewer.isDirty) ? Tr.tr("text_discard") : Tr.tr("btn_done"))
-                            type: TextButton.Text
-                            isRound: true
-                            onClicked: if (root.textViewer) root.textViewer.requestDiscardChanges()
+                        Item {
+                            implicitWidth: Tokens.spacing.extraSmall
+                            Layout.preferredWidth: Tokens.spacing.extraSmall
                         }
 
                         IconButton {
@@ -1854,7 +2347,7 @@ Item {
 
         // Slot 7b: Active Plugin Viewer / Page Controls Row
         DockDivider {
-            shown: root.pluginStageDockVisible && (root.opsVisible || root.archiveVisible || root.trashVisible || root.clipboardVisible || root.anyMediaControlsVisible || root.textControlsVisible)
+            shown: root.pluginStageDockVisible && (root.anyFolderBannerActive || root.opsVisible || root.anyMediaControlsVisible || root.textControlsVisible)
         }
 
         Item {
@@ -1869,17 +2362,27 @@ Item {
             opacity: root.pluginStageDockVisible ? 1 : 0
             enabled: root.pluginStageDockVisible
             clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
 
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.pluginStageDockVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.pluginStageDockVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
 
             Loader {
                 id: pluginStageDockLoader
 
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: parent.top
-                height: parent.height
+                anchors.verticalCenter: parent.verticalCenter
+                height: pluginStageDockSlot.targetSlotH
                 active: root.pluginStageDockVisible && root.pluginStageDockUrl.length > 0
                 asynchronous: false
                 source: active ? root.pluginStageDockUrl : ""
@@ -1952,7 +2455,7 @@ Item {
                 spacing: 0
 
                 DockDivider {
-                    shown: pluginPanelWrap.panelShown && (root.opsVisible || root.archiveVisible || root.trashVisible || root.clipboardVisible || root.anyMediaControlsVisible || root.textControlsVisible || root.pluginStageDockVisible || pluginPanelWrap.index > 0)
+                    shown: pluginPanelWrap.panelShown && (root.anyFolderBannerActive || root.opsVisible || root.anyMediaControlsVisible || root.textControlsVisible || root.pluginStageDockVisible || pluginPanelWrap.index > 0)
                 }
 
                 Item {
@@ -1962,17 +2465,27 @@ Item {
                     opacity: pluginPanelWrap.panelShown ? 1 : 0
                     enabled: pluginPanelWrap.panelShown
                     clip: true
+                    layer.enabled: opacity > 0.01 && opacity < 0.99
 
-                    Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { Anim { type: Anim.FastEffects } }
+                    Behavior on Layout.preferredHeight {
+                        enabled: Tokens.animationsEnabled
+                        NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                    }
+                    Behavior on opacity {
+                        enabled: Tokens.animationsEnabled
+                        NumberAnimation {
+                            duration: Math.round((pluginPanelWrap.panelShown ? 180 : 85) * Tokens.anim.durations.scale)
+                            easing.type: pluginPanelWrap.panelShown ? Easing.OutCubic : Easing.OutQuad
+                        }
+                    }
 
                     Loader {
                         id: panelLoader
 
                         anchors.left: parent.left
                         anchors.right: parent.right
-                        anchors.top: parent.top
-                        height: parent.height
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: pluginPanelWrap.panelH
                         active: !root.winCfg.isPickerMode && (!root.fullscreenMode || Boolean(pluginPanelWrap.modelData.fullscreenVisible))
                         asynchronous: false
                         source: active ? String(pluginPanelWrap.modelData.qmlUrl || "") : ""
@@ -2004,7 +2517,7 @@ Item {
 
         // Slot 8: Embedded Music Player Row (strictly separate row below Photo/Clipboard/Trash/Archive)
         DockDivider {
-            shown: root.musicRowVisible && (root.anyBannerAboveMusic || root.videoControlsVisible || root.textControlsVisible)
+            shown: root.musicRowVisible && root.anyBannerAboveMusic
         }
 
         Item {
@@ -2016,9 +2529,19 @@ Item {
             opacity: root.musicRowVisible ? 1 : 0
             enabled: root.musicRowVisible
             clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
 
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.musicRowVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.musicRowVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
 
             MouseArea {
                 anchors.fill: parent
@@ -2051,10 +2574,11 @@ Item {
                         id: musicMetaBtn
 
                         readonly property bool hasCover: coverImg.status === Image.Ready
-                        readonly property bool showMeta: !root.standaloneAudioMode && !root.fullAudioStage
+                        readonly property bool showMeta: !root.standaloneAudioMode && !root.effectiveFullAudio
+                        readonly property real coverInset: Math.round((Layout.preferredHeight - Tokens.dp(36)) * 0.5)
                         readonly property real naturalMetaW: Math.min(root.musicMetaMaxW,
-                            (hasCover ? (Tokens.dp(38) + Tokens.spacing.small) : 0)
-                            + Math.max(titleMeasure.width, artistMeasure.width) + Tokens.padding.small * 2)
+                            (hasCover ? (coverInset + Tokens.dp(36) + Tokens.spacing.small) : Tokens.padding.small)
+                            + Math.max(titleMeasure.width, artistMeasure.width) + Tokens.padding.small + 2)
 
                         visible: Layout.preferredWidth > 0.5 || opacity > 0.01
                         enabled: showMeta
@@ -2070,14 +2594,15 @@ Item {
                         color: "transparent"
 
                         Behavior on Layout.preferredWidth {
-                            enabled: Tokens.animationsEnabled
+                            enabled: Tokens.animationsEnabled && root.animateMusicCompactMode
                             NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
                         }
                         Behavior on Layout.rightMargin {
-                            enabled: Tokens.animationsEnabled
+                            enabled: Tokens.animationsEnabled && root.animateMusicCompactMode
                             NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
                         }
                         Behavior on opacity {
+                            enabled: Tokens.animationsEnabled && root.animateMusicCompactMode
                             Anim {
                                 type: Anim.FastEffects
                             }
@@ -2090,8 +2615,9 @@ Item {
                                 if (mouse.button === Qt.RightButton) {
                                     const pt = mapToItem(null, mouse.x, mouse.y);
                                     root.musicContextRequested(pt.x, pt.y);
-                                } else if (root.currentPath.length > 0) {
-                                    root.revealFileRequested(root.currentPath);
+                                } else if (root.tracks && root.tracks.length > 0) {
+                                    root.audioPopoverOpen = false;
+                                    root.audioTrackListOpen = !root.audioTrackListOpen;
                                 }
                             }
                         }
@@ -2138,8 +2664,8 @@ Item {
                                 id: musicMetaContent
 
                                 anchors.fill: parent
-                                anchors.leftMargin: Tokens.padding.extraSmall
-                                anchors.rightMargin: Tokens.padding.extraSmall
+                                anchors.leftMargin: musicMetaBtn.hasCover ? musicMetaBtn.coverInset : Tokens.padding.small
+                                anchors.rightMargin: Tokens.padding.small
                                 spacing: musicMetaBtn.hasCover ? Tokens.spacing.small : 0
 
                                 transform: Translate {
@@ -2177,7 +2703,7 @@ Item {
                                         width: parent.width
                                         height: parent.height
                                         anchors.centerIn: parent
-                                        radius: Tokens.rounding.medium
+                                        radius: Math.max(Tokens.dp(6), musicMetaBtn.radius - musicMetaBtn.coverInset)
                                         visible: musicMetaBtn.hasCover
                                         color: Colours.palette.m3surfaceContainerHighest
 
@@ -2186,7 +2712,7 @@ Item {
 
                                             anchors.fill: parent
                                             asynchronous: true
-                                            cache: true
+                                            cache: false
                                             smooth: true
                                             fillMode: Image.PreserveAspectCrop
                                             sourceSize.width: 96
@@ -2206,6 +2732,14 @@ Item {
                                         id: titleFlick
 
                                         readonly property real overflowPx: Math.max(0, titleTxt.implicitWidth - width)
+                                        readonly property real fadePx: Math.min(Tokens.dp(18), width * 0.24)
+                                        readonly property real fadeRatio: width > 0 ? Math.min(0.24, fadePx / width) : 0.1
+                                        readonly property real leftFadeOpacity: overflowPx > 1
+                                            ? (1.0 - Math.min(1.0, Math.max(0.0, contentX / Math.max(1, fadePx))))
+                                            : 1.0
+                                        readonly property real rightFadeOpacity: overflowPx > 1
+                                            ? (1.0 - Math.min(1.0, Math.max(0.0, (overflowPx - contentX) / Math.max(1, fadePx))))
+                                            : 1.0
 
                                         Layout.fillWidth: true
                                         implicitHeight: titleTxt.implicitHeight
@@ -2215,6 +2749,40 @@ Item {
                                         contentWidth: Math.max(width, titleTxt.implicitWidth)
                                         contentHeight: titleTxt.implicitHeight
                                         interactive: false
+
+                                        layer.enabled: leftFadeOpacity < 0.999 || rightFadeOpacity < 0.999
+                                        layer.effect: Mask {
+                                            maskSource: titleFadeMask
+
+                                            Rectangle {
+                                                id: titleFadeMask
+
+                                                anchors.fill: parent
+                                                visible: false
+                                                layer.enabled: titleFlick.layer.enabled
+
+                                                gradient: Gradient {
+                                                    orientation: Gradient.Horizontal
+
+                                                    GradientStop {
+                                                        position: 0
+                                                        color: Qt.rgba(0, 0, 0, titleFlick.leftFadeOpacity)
+                                                    }
+                                                    GradientStop {
+                                                        position: titleFlick.fadeRatio
+                                                        color: Qt.rgba(0, 0, 0, 1)
+                                                    }
+                                                    GradientStop {
+                                                        position: 1 - titleFlick.fadeRatio
+                                                        color: Qt.rgba(0, 0, 0, 1)
+                                                    }
+                                                    GradientStop {
+                                                        position: 1
+                                                        color: Qt.rgba(0, 0, 0, titleFlick.rightFadeOpacity)
+                                                    }
+                                                }
+                                            }
+                                        }
 
                                         SequentialAnimation {
                                             id: titleMarquee
@@ -2298,7 +2866,10 @@ Item {
                             Layout.alignment: Qt.AlignVCenter
                             implicitHeight: Tokens.dp(12)
                             radius: Tokens.rounding.full
-                            value: audioPlayer.duration > 0 ? (root.smoothAudioPosMs / audioPlayer.duration) : 0
+                            fgColour: enabled ? Colours.ui.mediaAccent : Qt.alpha(Colours.palette.m3onSurface, 0.38)
+                            value: audioTrackResetAnim.running
+                                ? root.audioResetRatio
+                                : (audioPlayer.duration > 0 ? (root.smoothAudioPosMs / audioPlayer.duration) : 0)
                             enabled: audioPlayer.seekable && audioPlayer.duration > 0
                             wavy: true
                             animateWave: root.musicPlaying
@@ -2307,13 +2878,19 @@ Item {
                             interactionOnMove: false
                             internalSeekAnim: false
                             onDraggingChanged: {
-                                if (dragging)
+                                if (dragging) {
                                     audioSeekAnim.stop();
+                                    audioTrackResetAnim.stop();
+                                }
                             }
                             onInteraction: v => {
                                 if (audioPlayer.seekable && audioPlayer.duration > 0) {
                                     const pos = Math.round(v * audioPlayer.duration);
                                     const now = Date.now();
+                                    const startPos = audioTrackResetAnim.running
+                                        ? Math.round(root.audioResetRatio * audioPlayer.duration)
+                                        : root.smoothAudioPosMs;
+                                    audioTrackResetAnim.stop();
                                     root._audioSeekTargetPos = pos;
                                     root._audioAnchorPosMs = pos;
                                     root._audioAnchorClockMs = now;
@@ -2324,8 +2901,8 @@ Item {
                                         root.smoothAudioPosMs = pos;
                                     } else {
                                         audioSeekAnim.stop();
-                                        root.audioAnimPos = root.smoothAudioPosMs;
-                                        audioSeekAnim.from = root.smoothAudioPosMs;
+                                        root.audioAnimPos = startPos;
+                                        audioSeekAnim.from = startPos;
                                         audioSeekAnim.to = pos;
                                         root._audioSeekGraceUntil = now + 480;
                                         audioSeekAnim.start();
@@ -2419,16 +2996,49 @@ Item {
                             }
                         }
 
-                        IconButton {
-                            visible: !root.standaloneAudioMode
-                            icon: "close"
-                            type: IconButton.Text
-                            isRound: true
-                            padding: Tokens.dp(2)
-                            font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
-                            label.grade: 25
-                            inactiveOnColour: Colours.palette.m3onSurfaceVariant
-                            onClicked: root.stopMusic()
+                        Item {
+                            id: musicCloseWrap
+
+                            readonly property bool showClose: !root.standaloneAudioMode && !root.effectiveFullAudio
+
+                            visible: Layout.preferredWidth > 0.5 || opacity > 0.01
+                            enabled: showClose
+                            clip: true
+                            opacity: showClose ? 1 : 0
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: showClose ? musicCloseBtn.implicitWidth : 0
+                            Layout.leftMargin: showClose ? 0 : -musicTransportRow.spacing
+                            Layout.preferredHeight: musicCloseBtn.implicitHeight
+
+                            Behavior on Layout.preferredWidth {
+                                enabled: Tokens.animationsEnabled && root.animateMusicCompactMode
+                                NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on Layout.leftMargin {
+                                enabled: Tokens.animationsEnabled && root.animateMusicCompactMode
+                                NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on opacity {
+                                enabled: Tokens.animationsEnabled && root.animateMusicCompactMode
+                                Anim {
+                                    type: Anim.FastEffects
+                                }
+                            }
+
+                            IconButton {
+                                id: musicCloseBtn
+
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                icon: "close"
+                                type: IconButton.Text
+                                isRound: true
+                                padding: Tokens.dp(2)
+                                font: Tokens.font.icon.builders.medium.weight(Font.Medium).build()
+                                label.grade: 25
+                                inactiveOnColour: Colours.palette.m3onSurfaceVariant
+                                onClicked: root.stopMusic()
+                            }
                         }
                     }
                 }
@@ -2437,29 +3047,40 @@ Item {
 
         // Slot 9: Save / Extract / Open Picker Confirmation Bar (ALWAYS bottom-most!)
         DockDivider {
-            shown: root.pickerVisible && (root.anyBannerAboveMusic || root.musicRowVisible || root.videoControlsVisible || root.textControlsVisible)
+            shown: root.standalonePickerVisible && (root.anyBannerAboveMusic || root.musicRowVisible)
         }
 
         Item {
             id: pickerSlot
 
-            readonly property real slotHeight: root.rowHeight + (pickerField.visible ? Tokens.dp(10) : 0)
+            readonly property real slotHeight: root.rowHeight
 
             Layout.fillWidth: true
-            Layout.preferredHeight: root.pickerVisible ? slotHeight : 0
+            Layout.preferredHeight: root.standalonePickerVisible ? slotHeight : 0
             Layout.maximumHeight: Layout.preferredHeight
-            opacity: root.pickerVisible ? 1 : 0
-            enabled: root.pickerVisible
+            opacity: root.standalonePickerVisible ? 1 : 0
+            enabled: root.standalonePickerVisible
             clip: true
+            layer.enabled: opacity > 0.01 && opacity < 0.99
 
-            Behavior on Layout.preferredHeight { enabled: Tokens.animationsEnabled; NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
-            Behavior on opacity { Anim { type: Anim.FastEffects } }
+            Behavior on Layout.preferredHeight {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: Tokens.animationsEnabled
+                NumberAnimation {
+                    duration: Math.round((root.standalonePickerVisible ? 180 : 85) * Tokens.anim.durations.scale)
+                    easing.type: root.standalonePickerVisible ? Easing.OutCubic : Easing.OutQuad
+                }
+            }
 
             ColumnLayout {
                 visible: parent.height > 0.5
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.verticalCenter: parent.verticalCenter
+                height: pickerSlot.slotHeight
                 spacing: 0
 
                 RowLayout {
@@ -2474,37 +3095,22 @@ Item {
                     StyledTextField {
                         id: pickerField
 
-                        visible: (root.inlineExtractMode && root.inlineExtractTargetFolderName.length === 0) || root.winCfg.pickerMode === "save"
+                        visible: root.winCfg.pickerMode === "save"
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter
-                        Layout.topMargin: Tokens.dp(6)
-                        implicitHeight: Tokens.dp(40)
+                        Layout.topMargin: Tokens.dp(4)
+                        implicitHeight: Tokens.dp(34)
                         text: root.winCfg.pickerSuggestedName
-                        placeholderText: Tr.empty + ((root.inlineExtractMode || root.winCfg.pickerExtractMode)
+                        placeholderText: Tr.empty + (root.winCfg.pickerExtractMode
                             ? Tr.tr("picker_extract_folder")
                             : Tr.tr("picker_filename"))
-                        verticalPadding: Tokens.dp(6)
+                        verticalPadding: Tokens.dp(4)
                         onTextChanged: root.pickerFilename = text
-                        onAccepted: {
-                            if (root.inlineExtractMode)
-                                root.inlineExtractConfirmRequested(pickerField.text);
-                            else
-                                root.pickerConfirmRequested(pickerField.text);
-                        }
+                        onAccepted: root.pickerConfirmRequested(pickerField.text)
                     }
 
                     StyledText {
-                        visible: root.inlineExtractMode && root.inlineExtractTargetFolderName.length > 0
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignVCenter
-                        elide: Text.ElideMiddle
-                        font: Tokens.font.body.small
-                        color: Colours.palette.m3onSurface
-                        text: Tr.empty + Tr.arg1("extract_to_folder", root.inlineExtractTargetFolderName)
-                    }
-
-                    StyledText {
-                        visible: !root.inlineExtractMode && root.winCfg.pickerMode === "open"
+                        visible: root.winCfg.pickerMode === "open"
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter
                         elide: Text.ElideMiddle
@@ -2556,7 +3162,7 @@ Item {
                         id: pickerFilterBtn
 
                         Layout.alignment: Qt.AlignVCenter
-                        visible: !root.inlineExtractMode && root.winCfg.pickerMode === "open" && root.pickerFilterList.length > 0
+                        visible: root.winCfg.pickerMode === "open" && root.pickerFilterList.length > 0
                         type: SplitButton.Tonal
                         menuOnTop: true
                         fallbackIcon: "filter_alt"
@@ -2616,18 +3222,13 @@ Item {
                         isRound: true
                         horizontalPadding: Tokens.padding.large
                         verticalPadding: Tokens.padding.small
-                        onClicked: {
-                            if (root.inlineExtractMode)
-                                root.inlineExtractCancelRequested();
-                            else
-                                root.pickerCancelRequested();
-                        }
+                        onClicked: root.pickerCancelRequested()
                     }
 
                     TextButton {
                         Layout.alignment: Qt.AlignVCenter
                         text: {
-                            if (root.inlineExtractMode || (root.winCfg.pickerMode === "save" && root.winCfg.pickerExtractMode))
+                            if (root.winCfg.pickerMode === "save" && root.winCfg.pickerExtractMode)
                                 return Tr.empty + Tr.tr("btn_extract");
                             if (root.winCfg.pickerAcceptLabel.length > 0)
                                 return root.winCfg.pickerAcceptLabel;
@@ -2642,18 +3243,11 @@ Item {
                         horizontalPadding: Tokens.padding.large
                         verticalPadding: Tokens.padding.small
                         disabled: {
-                            if (root.inlineExtractMode)
-                                return root.activeModel === null || root.activeModel.isTrash || root.activeModel.isArchive || root.activeModel.isRecent;
                             if (root.winCfg.pickerMode === "save")
                                 return !root.winCfg.pickerExtractMode && pickerField.text.trim().length === 0;
                             return !root.pickerCanConfirmOpen;
                         }
-                        onClicked: {
-                            if (root.inlineExtractMode)
-                                root.inlineExtractConfirmRequested(pickerField.text);
-                            else
-                                root.pickerConfirmRequested(pickerField.text);
-                        }
+                        onClicked: root.pickerConfirmRequested(pickerField.text)
                     }
                 }
             }
@@ -2666,7 +3260,18 @@ Item {
         Layout.fillWidth: true
         Layout.preferredHeight: shown ? root.dividerBandH : 0
         Layout.maximumHeight: Layout.preferredHeight
-        visible: shown
+        opacity: shown ? 1 : 0
+        visible: Layout.preferredHeight > 0.5 || opacity > 0.01
+        clip: true
+
+        Behavior on Layout.preferredHeight {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: Math.round(210 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+        }
+        Behavior on opacity {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation { duration: Math.round((shown ? 160 : 85) * Tokens.anim.durations.scale); easing.type: Easing.OutQuad }
+        }
 
         Rectangle {
             anchors.left: parent.left
@@ -2751,7 +3356,7 @@ Item {
             StyledRect {
                 anchors.fill: parent
                 radius: parent.radius
-                color: Colours.palette.m3surfaceContainerLow
+                color: Colours.ui.popoverBg
                 border.width: 1
                 border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.25)
 
@@ -2761,6 +3366,217 @@ Item {
                     anchors.fill: parent
                     anchors.margins: Tokens.padding.small
                     spacing: Tokens.spacing.small
+                }
+            }
+        }
+    }
+
+    // Compact dock track list popover (centered horizontally above music bar)
+    MouseArea {
+        id: dockTrackListPopover
+
+        readonly property bool open: root.audioTrackListOpen && root.musicRowVisible && !root.effectiveFullAudio && !root.standaloneAudioMode
+        property int anchorTick: 0
+        property var titleCache: ({})
+
+        function resolveTrackTitle(item: var): string {
+            if (!item)
+                return "";
+            const p = String(item.path || "");
+            if (p.length > 0) {
+                if (titleCache[p] !== undefined)
+                    return titleCache[p];
+                const meta = AppController.readAudioMeta(p);
+                const metaTitle = meta && meta.title ? String(meta.title).trim() : "";
+                if (metaTitle.length > 0) {
+                    titleCache[p] = metaTitle;
+                    return metaTitle;
+                }
+            }
+            if (item.baseName && String(item.baseName).length > 0)
+                return String(item.baseName);
+            const raw = String(item.displayName || item.name || "");
+            const dot = raw.lastIndexOf(".");
+            if (dot > 0) {
+                const ext = raw.substring(dot + 1);
+                if (ext.length >= 1 && ext.length <= 12 && !/\s/.test(ext) && /[a-zA-Z]/.test(ext))
+                    return raw.substring(0, dot);
+            }
+            return raw;
+        }
+
+        Connections {
+            target: root
+
+            function onTracksChanged(): void {
+                dockTrackListPopover.titleCache = ({});
+            }
+        }
+
+        parent: musicRow.Window.window ? musicRow.Window.window.contentItem : root
+        anchors.fill: parent
+        z: 955
+        enabled: open
+        visible: opacity > 0.01
+        opacity: open ? 1 : 0
+        acceptedButtons: Qt.AllButtons
+        hoverEnabled: open
+        onClicked: root.audioTrackListOpen = false
+        onOpenChanged: {
+            if (open) {
+                anchorTick++;
+                Qt.callLater(() => {
+                    if (root.currentIndex >= 0 && root.currentIndex < dockTrackList.count)
+                        dockTrackList.positionViewAtIndex(root.currentIndex, ListView.Center);
+                });
+            }
+        }
+
+        Behavior on opacity {
+            Anim {
+                type: Anim.FastEffects
+            }
+        }
+
+        Elevation {
+            id: dockTrackListCard
+
+            x: {
+                const _t = dockTrackListPopover.anchorTick;
+                if (!dockTrackListPopover.parent)
+                    return 0;
+                const raw = musicMetaBtn.mapToItem(dockTrackListPopover.parent, 0, 0).x;
+                return Math.round(Math.max(Tokens.padding.small, Math.min(raw, dockTrackListPopover.parent.width - width - Tokens.padding.small)));
+            }
+            y: {
+                const _t = dockTrackListPopover.anchorTick;
+                if (!dockTrackListPopover.parent)
+                    return 0;
+                const raw = musicMetaBtn.mapToItem(dockTrackListPopover.parent, 0, 0).y - height - Tokens.spacing.small;
+                return Math.round(Math.max(Tokens.padding.small, Math.min(raw, dockTrackListPopover.parent.height - height - Tokens.padding.small)));
+            }
+            radius: Tokens.rounding.large
+            level: 3
+            implicitWidth: Math.round(Tokens.dp(276))
+            implicitHeight: Math.round(Math.min(Tokens.dp(320), dockTrackList.contentHeight) + Tokens.padding.small * 2)
+
+            transform: Scale {
+                yScale: dockTrackListPopover.open ? 1 : 0.85
+                origin.y: dockTrackListCard.height
+
+                Behavior on yScale {
+                    Anim {
+                        type: Anim.FastSpatial
+                    }
+                }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.AllButtons
+                onWheel: e => e.accepted = true
+            }
+
+            StyledRect {
+                anchors.fill: parent
+                radius: parent.radius
+                color: Colours.ui.popoverBg
+                border.width: 1
+                border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
+
+                VerticalFadeListView {
+                    id: dockTrackList
+
+                    anchors.fill: parent
+                    anchors.margins: Tokens.padding.small
+                    spacing: 2
+                    clip: true
+                    model: root.tracks || []
+
+                    SmoothWheelHandler {
+                        flickable: dockTrackList
+                    }
+
+                    StyledScrollBar.vertical: StyledScrollBar {
+                        flickable: dockTrackList
+                    }
+
+                    delegate: StyledRect {
+                        id: dockTrackRow
+
+                        required property int index
+                        required property var modelData
+                        readonly property bool isCurrent: index === root.currentIndex
+                        readonly property string trackPath: String((modelData && modelData.path) || "")
+                        readonly property string cleanLabel: dockTrackListPopover.resolveTrackTitle(modelData)
+
+                        width: dockTrackList.width
+                        height: Tokens.dp(40)
+                        radius: Tokens.rounding.medium
+                        color: isCurrent ? Colours.palette.m3secondaryContainer : "transparent"
+
+                        StateLayer {
+                            radius: parent.radius
+                            color: dockTrackRow.isCurrent ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                            onClicked: {
+                                root.loadTrackAt(dockTrackRow.index);
+                                root.audioTrackListOpen = false;
+                            }
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: Tokens.padding.small
+                            anchors.rightMargin: Tokens.padding.small
+                            spacing: Tokens.spacing.small
+
+                            StyledClippingRect {
+                                Layout.preferredWidth: Tokens.dp(28)
+                                Layout.preferredHeight: Tokens.dp(28)
+                                Layout.alignment: Qt.AlignVCenter
+                                radius: Tokens.rounding.small
+                                color: Colours.palette.m3surfaceContainerHighest
+
+                                MaterialIcon {
+                                    anchors.centerIn: parent
+                                    visible: dockTrackCover.status !== Image.Ready
+                                    text: "music_note"
+                                    fontStyle: Tokens.font.icon.small
+                                    color: dockTrackRow.isCurrent ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                                }
+
+                                Image {
+                                    id: dockTrackCover
+
+                                    anchors.fill: parent
+                                    asynchronous: true
+                                    cache: false
+                                    smooth: true
+                                    fillMode: Image.PreserveAspectCrop
+                                    sourceSize.width: 64
+                                    sourceSize.height: 64
+                                    source: dockTrackRow.trackPath.length > 0
+                                        ? ("image://nest-thumb/" + encodeURIComponent(dockTrackRow.trackPath))
+                                        : ""
+                                }
+                            }
+
+                            StyledText {
+                                Layout.fillWidth: true
+                                text: dockTrackRow.cleanLabel
+                                font: dockTrackRow.isCurrent ? Tokens.font.label.medium : Tokens.font.body.small
+                                color: dockTrackRow.isCurrent ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                                elide: Text.ElideRight
+                            }
+
+                            StyledText {
+                                text: (dockTrackRow.index + 1)
+                                font: Tokens.font.mono.small
+                                color: dockTrackRow.isCurrent ? Colours.palette.m3primary : Colours.palette.m3outline
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2777,7 +3593,7 @@ Item {
             Layout.fillWidth: true
             implicitHeight: Tokens.dp(34)
             radius: Tokens.rounding.medium
-            color: root.loopMode > 0 ? Qt.alpha(Colours.palette.m3secondaryContainer, 0.72) : "transparent"
+            color: root.loopMode > 0 ? Colours.ui.mediaToggleActiveBg : "transparent"
 
             StateLayer {
                 radius: parent.radius
@@ -2793,20 +3609,20 @@ Item {
                 MaterialIcon {
                     text: root.loopMode === 2 ? "repeat_one" : "repeat"
                     fontStyle: Tokens.font.icon.small
-                    color: root.loopMode > 0 ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                    color: root.loopMode > 0 ? Colours.ui.mediaToggleActiveFg : Colours.palette.m3onSurfaceVariant
                 }
 
                 StyledText {
                     Layout.fillWidth: true
                     text: Tr.empty + Tr.tr("music_repeat")
                     font: Tokens.font.body.small
-                    color: Colours.palette.m3onSurface
+                    color: (root.loopMode > 0 && !Colours.caelestiaActive) ? Colours.ui.mediaToggleActiveFg : Colours.palette.m3onSurface
                 }
 
                 StyledText {
                     text: Tr.empty + (root.loopMode === 0 ? Tr.tr("music_repeat_off") : (root.loopMode === 1 ? Tr.tr("music_repeat_all") : Tr.tr("music_repeat_one")))
                     font: Tokens.font.label.small
-                    color: root.loopMode > 0 ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                    color: root.loopMode > 0 ? Colours.ui.mediaToggleActiveFg : Colours.palette.m3onSurfaceVariant
                 }
             }
         }
@@ -2815,7 +3631,7 @@ Item {
             Layout.fillWidth: true
             implicitHeight: Tokens.dp(34)
             radius: Tokens.rounding.medium
-            color: root.shuffle ? Qt.alpha(Colours.palette.m3secondaryContainer, 0.72) : "transparent"
+            color: root.shuffle ? Colours.ui.mediaToggleActiveBg : "transparent"
             opacity: (root.tracks && root.tracks.length > 1) ? 1.0 : 0.45
 
             StateLayer {
@@ -2833,21 +3649,21 @@ Item {
                 MaterialIcon {
                     text: "shuffle"
                     fontStyle: Tokens.font.icon.small
-                    color: root.shuffle ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                    color: root.shuffle ? Colours.ui.mediaToggleActiveFg : Colours.palette.m3onSurfaceVariant
                 }
 
                 StyledText {
                     Layout.fillWidth: true
                     text: Tr.empty + Tr.tr("music_shuffle")
                     font: Tokens.font.body.small
-                    color: Colours.palette.m3onSurface
+                    color: (root.shuffle && !Colours.caelestiaActive) ? Colours.ui.mediaToggleActiveFg : Colours.palette.m3onSurface
                 }
 
                 MaterialIcon {
                     visible: root.shuffle
                     text: "check"
                     fontStyle: Tokens.font.icon.small
-                    color: Colours.palette.m3primary
+                    color: Colours.ui.mediaToggleActiveFg
                 }
             }
         }
@@ -2963,12 +3779,12 @@ Item {
             Layout.fillWidth: true
             implicitHeight: Tokens.dp(34)
             radius: Tokens.rounding.medium
-            color: AppController.audioPlayerView === "full" ? Qt.alpha(Colours.palette.m3secondaryContainer, 0.72) : "transparent"
+            color: AppController.audioPlayerView === "dock" ? Qt.alpha(Colours.palette.m3secondaryContainer, 0.72) : "transparent"
 
             StateLayer {
                 radius: parent.radius
                 onClicked: {
-                    AppController.audioPlayerView = (AppController.audioPlayerView === "full") ? "dock" : "full";
+                    AppController.audioPlayerView = (AppController.audioPlayerView === "dock") ? "full" : "dock";
                     root.audioPopoverOpen = false;
                 }
             }
@@ -2980,20 +3796,20 @@ Item {
                 spacing: Tokens.spacing.small
 
                 MaterialIcon {
-                    text: "open_in_full"
+                    text: "dock_to_bottom"
                     fontStyle: Tokens.font.icon.small
-                    color: AppController.audioPlayerView === "full" ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+                    color: AppController.audioPlayerView === "dock" ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
                 }
 
                 StyledText {
                     Layout.fillWidth: true
-                    text: Tr.empty + Tr.tr("music_fullscreen_player")
+                    text: Tr.empty + Tr.tr("music_compact_player")
                     font: Tokens.font.body.small
                     color: Colours.palette.m3onSurface
                 }
 
                 MaterialIcon {
-                    visible: AppController.audioPlayerView === "full"
+                    visible: AppController.audioPlayerView === "dock"
                     text: "check"
                     fontStyle: Tokens.font.icon.small
                     color: Colours.palette.m3primary
@@ -3170,6 +3986,78 @@ Item {
                     font: Tokens.font.label.small
                     color: Colours.palette.m3onSurfaceVariant
                 }
+            }
+        }
+    }
+
+    component DockRevealSlot: Item {
+        id: revealSlot
+
+        property bool shown: false
+        property bool frozen: false
+        property bool _effectiveShown: shown
+        property real gapBefore: 0
+        property real gapAfter: 0
+        property bool alignLeft: false
+        property real progress: _effectiveShown ? 1.0 : 0.0
+        property real _cachedW: 0
+        default property alias innerData: innerWrap.data
+
+        readonly property real _naturalW: innerWrap.childrenRect.width
+        readonly property real _naturalH: innerWrap.childrenRect.height
+
+        onShownChanged: {
+            if (!frozen) {
+                _effectiveShown = shown;
+                if (shown && _naturalW > 0)
+                    _cachedW = _naturalW;
+            }
+        }
+        onFrozenChanged: {
+            if (!frozen) {
+                _effectiveShown = shown;
+                if (shown && _naturalW > 0)
+                    _cachedW = _naturalW;
+            }
+        }
+        on_NaturalWChanged: {
+            if (_effectiveShown || _cachedW <= 0)
+                _cachedW = _naturalW;
+        }
+        Component.onCompleted: _cachedW = _naturalW
+
+        clip: false
+        visible: progress > 0.001
+        enabled: shown && !frozen
+        Layout.minimumWidth: 0
+        Layout.preferredWidth: (_cachedW + gapBefore + gapAfter) * progress
+        implicitWidth: Layout.preferredWidth
+        implicitHeight: _naturalH
+
+        Behavior on progress {
+            enabled: Tokens.animationsEnabled
+            NumberAnimation {
+                duration: Math.round(220 * Tokens.anim.durations.scale)
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        Item {
+            id: innerWrap
+
+            anchors.verticalCenter: parent.verticalCenter
+            x: revealSlot.alignLeft ? revealSlot.gapBefore : (revealSlot.width - revealSlot.gapAfter - width)
+            width: revealSlot._naturalW
+            height: revealSlot._naturalH
+            implicitWidth: revealSlot._naturalW
+            implicitHeight: revealSlot._naturalH
+            opacity: Math.max(0, Math.min(1, (revealSlot.progress - 0.12) / 0.88))
+
+            transform: Scale {
+                xScale: 0.86 + 0.14 * revealSlot.progress
+                yScale: 0.86 + 0.14 * revealSlot.progress
+                origin.x: innerWrap.width * 0.5
+                origin.y: innerWrap.height * 0.5
             }
         }
     }

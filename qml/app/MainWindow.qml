@@ -16,14 +16,46 @@ Window {
     readonly property int outerPad: Tokens.padding.large
     property bool sidebarResizing: false
     property bool sidebarSwipeHidden: false
+    property real _sidebarSnapFrom: AppController.sidebarWidth
+    property real _sidebarSnapProg: 1.0
+    property bool sidebarCompactSnapped: AppController.sidebarWidth < sidebarMinExpandedW
     property real sidebarResistRatio: 0
+    property real sidebarCompactResist: 0
     property real sidebarDragWidth: AppController.sidebarWidth
     readonly property int sidebarMinCompactW: Tokens.dp(48)
-    readonly property int sidebarCompactThreshold: Tokens.dp(120)
+    readonly property int sidebarMinExpandedW: Tokens.dp(128)
     readonly property int sidebarMaxW: Math.min(Tokens.dp(360), Math.max(Tokens.dp(240), Math.round(rootContainer.width * 0.42)))
-    readonly property int sidebarWidth: Math.round(sidebarResizing
+    readonly property real sidebarTargetWidth: sidebarResizing
         ? sidebarDragWidth
-        : Math.min(sidebarMaxW, Math.max(sidebarMinCompactW, AppController.sidebarWidth)))
+        : (AppController.sidebarWidth < sidebarMinExpandedW
+            ? sidebarMinCompactW
+            : Math.min(sidebarMaxW, Math.max(sidebarMinExpandedW, AppController.sidebarWidth)))
+    readonly property real animatedSidebarWidth: _sidebarSnapProg < 0.999
+        ? (_sidebarSnapFrom + (sidebarTargetWidth - _sidebarSnapFrom) * _sidebarSnapProg)
+        : sidebarTargetWidth
+    readonly property int sidebarWidth: Math.round(animatedSidebarWidth)
+
+    function triggerSidebarSnap(): void {
+        if (!Tokens.animationsEnabled) {
+            sidebarSnapAnim.stop();
+            _sidebarSnapProg = 1.0;
+            return;
+        }
+        _sidebarSnapFrom = animatedSidebarWidth;
+        _sidebarSnapProg = 0.0;
+        sidebarSnapAnim.restart();
+    }
+
+    NumberAnimation {
+        id: sidebarSnapAnim
+
+        target: win
+        property: "_sidebarSnapProg"
+        from: 0.0
+        to: 1.0
+        duration: Math.round(220 * Tokens.anim.durations.scale)
+        easing.type: Easing.OutCubic
+    }
     property bool standaloneMediaMode: win.winCfg.startupMediaPath.length > 0 && win.winCfg.windowRole === "media"
     property bool standaloneTextMode: win.winCfg.startupTextPath.length > 0 && win.winCfg.windowRole === "media"
     property bool standaloneAudioMode: win.winCfg.startupAudioStandalone && win.winCfg.windowRole === "media"
@@ -64,13 +96,14 @@ Window {
     property bool settingsOpen: false
     property int contextMenuIndex: -1
     property int preFullscreenVisibility: Window.Windowed
+    property bool _wasWindowFullScreen: visibility === Window.FullScreen
     readonly property bool fullscreenActive: win.activeMediaOpen && mediaViewer.isFullscreen
     readonly property bool chromeHidden: standaloneMode || fullscreenActive
     readonly property bool hideSidebarForPluginTab: !settingsOpen && shownStage === "plugin_page" && !pluginPageShowSidebar && tabModel.activeIsPluginTab
     readonly property bool hideTabBarForPluginTab: !settingsOpen && shownStage === "plugin_page" && !pluginPageShowTabBar && tabModel.activeIsPluginTab
     readonly property bool anyModalOpen: confirmDialog.open || inputDialog.open || conflictDialog.open ||
                                         compressDialog.open || formatDialog.open || writeImageDialog.open ||
-                                        propertiesDialog.open || openWithDialog.open || ctxMenu.expanded
+                                        bookmarkIconDialog.open || propertiesDialog.open || openWithDialog.open || ctxMenu.expanded
     readonly property bool shortcutsBlocked: win.anyModalOpen || (win.settingsOpen && settingsPage.item && Boolean(settingsPage.item.capturingShortcut))
 
     property string pendingStartupAudio: win.winCfg.startupAudioPath
@@ -194,27 +227,27 @@ Window {
         videoHandoffTimer.stop();
         const shouldClose = _pendingCloseAfterVideoHandoff;
         _pendingCloseAfterVideoHandoff = false;
+        if (shouldClose)
+            win.forceClosing = true;
         if (mediaViewer.open) {
             mediaViewer.close();
             if (!shouldClose)
                 bottomDock.fadeInAfterVideo();
         }
-        if (shouldClose) {
-            win.forceClosing = true;
+        if (shouldClose)
             win.close();
-        }
     }
 
     function completeAudioHandoff(): void {
         audioHandoffTimer.stop();
         const shouldClose = _pendingCloseAfterAudioHandoff;
         _pendingCloseAfterAudioHandoff = false;
+        if (shouldClose)
+            win.forceClosing = true;
         if (bottomDock.musicOpen)
             bottomDock.stopMusic();
-        if (shouldClose) {
-            win.forceClosing = true;
+        if (shouldClose)
             win.close();
-        }
     }
 
     function openDetachedPhoto(): void {
@@ -589,9 +622,9 @@ Window {
         if (item.hasOwnProperty("closeTabMode"))
             item.closeTabMode = !isPage && Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]);
         if (item.hasOwnProperty("topLeftReserve"))
-            item.topLeftReserve = Qt.binding(() => (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0);
+            item.topLeftReserve = Qt.binding(() => rootContainer.sidebarBlobW);
         if (item.hasOwnProperty("topRightReserve"))
-            item.topRightReserve = Qt.binding(() => rootContainer.tabBarShown ? 0 : windowBtnRect.width);
+            item.topRightReserve = Qt.binding(() => rootContainer.tabBarShown ? 0 : rootContainer.topRightCutoutWidth);
         if (pendingState && typeof item.restoreState === "function") {
             item.restoreState(pendingState);
             if (isPage)
@@ -627,7 +660,8 @@ Window {
         const targetDir = (dirPath && !dirPath.startsWith("trash:") && !dirPath.startsWith("recent:")
             && !dirPath.startsWith("plugin:") && !AppController.isArchiveUri(dirPath))
             ? dirPath : AppController.homePath();
-        if (PluginManager.hasTerminalProvider) {
+        const termChoice = String(AppController.terminalApp || "auto");
+        if (PluginManager.hasTerminalProvider && termChoice === "auto") {
             const tp = PluginManager.terminalProviderInfo;
             const pid = String(tp.pluginId || "");
             const pageId = String(tp.pageId || "");
@@ -639,7 +673,7 @@ Window {
                 return;
             }
         }
-        if (AppController.builtInTerminalEnabled) {
+        if (termChoice === "nest") {
             win.withLeaveViewerGuard(() => {
                 win.settingsOpen = false;
                 win.builtInTerminalPendingDir = targetDir;
@@ -1024,49 +1058,12 @@ Window {
             if (tid === win.bgVideoTabId)
                 win.releaseBackgroundVideo();
             if (tid === win.audioFullTabId) {
-                win.audioFullTabId = -1;
                 bottomDock.stopMusic();
+                win.audioFullTabId = -1;
             }
             tabModel.setTabMediaPlaying(tid, false);
             win.requestCloseTab(idx);
         }
-    }
-
-    function insertExternalTab(payload: var, targetIdx: int): void {
-        if (!payload || !payload.path)
-            return;
-        const tabPath = String(payload.path);
-        const tabMode = String(payload.viewMode || "");
-        const vs = payload.viewerState || null;
-        win.settingsOpen = false;
-        const addedIdx = tabModel.addTab(tabPath, true);
-        if (addedIdx < 0)
-            return;
-        if (tabMode)
-            tabModel.setActiveViewMode(tabMode);
-        const clampedTarget = Math.max(0, Math.min(tabModel.count - 1, targetIdx));
-        if (addedIdx !== clampedTarget)
-            tabModel.moveTab(addedIdx, clampedTarget);
-        const tid = tabModel.activeTabId;
-        if (tid > 0 && vs && vs.kind) {
-            const nextStates = Object.assign({}, win.tabViewerStates);
-            nextStates[String(tid)] = vs;
-            win.tabViewerStates = nextStates;
-            if (vs.kind === "media") {
-                win.releaseBackgroundVideo();
-                mediaViewer.restoreState(vs);
-            } else if (vs.kind === "text") {
-                textViewer.restoreState(vs);
-            } else if (vs.kind === "plugin_viewer") {
-                win.openPluginViewerInCurrentTab(String(vs.viewerKey || ""), String(vs.filePath || ""), vs);
-            } else if (vs.kind === "plugin_page") {
-                win.openPluginPageInCurrentHost(String(vs.uri || tabPath), vs.params || ({}), vs);
-            } else if (vs.kind === "audio") {
-                win.audioFullTabId = tid;
-                bottomDock.restoreAudioState(vs);
-            }
-        }
-        Qt.callLater(() => win.syncTabDecorations());
     }
 
     function openFileInNewTab(entry: var): void {
@@ -1421,15 +1418,18 @@ Window {
             if (AppController.fileExists(target)) {
                 conflictDialog.openLocalConflict(target, false, action => {
                     if (action === "overwrite") {
+                        AppController.lastPickerSaveDir = base;
                         win.forceClosing = true;
                         win.winCfg.completePicker([target]);
                     } else if (action === "keepBoth") {
+                        AppController.lastPickerSaveDir = base;
                         win.forceClosing = true;
                         win.winCfg.completePicker([win.uniqueLocalKeepBoth(target)]);
                     }
                 });
                 return;
             }
+            AppController.lastPickerSaveDir = base;
             win.forceClosing = true;
             win.winCfg.completePicker([target]);
             return;
@@ -1448,16 +1448,19 @@ Window {
                     }
                 }
                 const out = dirs.length > 0 ? (win.winCfg.pickerMultiple ? dirs : [dirs[0]]) : [tabModel.activePath];
+                AppController.lastPickerOpenDir = tabModel.activePath;
                 win.forceClosing = true;
                 win.winCfg.completePicker(out);
                 return;
             }
             if (mediaViewer.open && mediaViewer.currentPath.length > 0) {
+                AppController.lastPickerOpenDir = tabModel.activePath;
                 win.forceClosing = true;
                 win.winCfg.completePicker([mediaViewer.currentPath]);
                 return;
             }
             if (textViewer.open && textViewer.filePath.length > 0) {
+                AppController.lastPickerOpenDir = tabModel.activePath;
                 win.forceClosing = true;
                 win.winCfg.completePicker([textViewer.filePath]);
                 return;
@@ -1473,6 +1476,7 @@ Window {
                     picked.push(sel[i]);
             }
             if (picked.length > 0) {
+                AppController.lastPickerOpenDir = tabModel.activePath;
                 win.forceClosing = true;
                 win.winCfg.completePicker(win.winCfg.pickerMultiple ? picked : [picked[0]]);
             }
@@ -1548,6 +1552,9 @@ Window {
     SequentialAnimation {
         id: stageSwapAnim
 
+        ScriptAction {
+            script: navBar.freezeCrumbs = true
+        }
         Anim {
             target: filesView
             property: "opacity"
@@ -1557,6 +1564,7 @@ Window {
         ScriptAction {
             script: {
                 win.shownStage = win.targetStage;
+                navBar.freezeCrumbs = false;
                 stageHostTranslate.y = win.shownStage === "folder" ? -Tokens.padding.large : Tokens.padding.large;
             }
         }
@@ -1833,8 +1841,8 @@ Window {
         const tid = tabModel.tabIdAt(idx);
         const cleanupAudio = () => {
             if (tid === win.audioFullTabId) {
-                win.audioFullTabId = -1;
                 bottomDock.stopMusic();
+                win.audioFullTabId = -1;
             }
         };
         if (idx === tabModel.activeIndex) {
@@ -1907,6 +1915,74 @@ Window {
                 tabModel.navigate(dir);
             folderView.revealPath(filePath);
         });
+    }
+
+    function navigateFromAddressBar(rawPath: string): void {
+        const info = AppController.inspectAddressTarget(rawPath);
+        if (!info || info.kind !== "file") {
+            tabModel.navigate((info && info.path) ? String(info.path) : rawPath);
+            return;
+        }
+        const filePath = String(info.path);
+        const parentDir = String(info.parentDir || AppController.parentDir(filePath));
+        if (!win.winCfg.isPickerMode && !win.inlineExtractActive && AppController.isArchiveFile(filePath)) {
+            win.openArchivePath(filePath, false);
+            return;
+        }
+        if (tabModel.count === 0)
+            tabModel.addTab((parentDir && parentDir.length > 0) ? parentDir : AppController.homePath(), true);
+        else if (parentDir && parentDir.length > 0 && parentDir !== tabModel.activePath)
+            tabModel.navigate(parentDir);
+        folderView.revealPath(filePath);
+
+        if (win.winCfg.isPickerMode || win.inlineExtractActive) {
+            if (win.winCfg.pickerMode === "save" && !win.winCfg.pickerExtractMode && info.name)
+                bottomDock.setPickerSuggestedText(String(info.name));
+            return;
+        }
+
+        const mime = mimeApps.mimeTypeForPath(filePath);
+        const overrideId = AppController.mimeDefaultOverride(mime);
+        if (overrideId.startsWith("__nest_plugin__:")) {
+            const explicitKey = overrideId.substring("__nest_plugin__:".length);
+            const infoV = PluginManager.viewerInfoByKey(explicitKey);
+            if (infoV && infoV.key) {
+                win.openPluginViewer(String(infoV.key), filePath);
+                return;
+            }
+        }
+        if (overrideId === "__nest_builtin__") {
+            if (AppController.isVisualMediaFile(filePath) || AppController.isAudioMediaFile(filePath)
+                    || AppController.isTextFile(filePath)) {
+                win.openBuiltinViewerForPath(filePath);
+                return;
+            }
+        } else if (overrideId.length > 0) {
+            if (!AppController.ignoreDefaultViewerInExplorer)
+                return;
+        }
+
+        const ovrViewer = PluginManager.matchViewerForPath(filePath, true);
+        if (ovrViewer && ovrViewer.key) {
+            win.openPluginViewer(String(ovrViewer.key), filePath);
+            return;
+        }
+
+        if (AppController.isVisualMediaFile(filePath) || AppController.isAudioMediaFile(filePath)
+                || AppController.isAutoInAppTextFile(filePath)) {
+            if (!AppController.ignoreDefaultViewerInExplorer && overrideId !== "__nest_builtin__"
+                    && mimeApps.hasExternalDefaultAppForPath(filePath)) {
+                return;
+            }
+            win.openBuiltinViewerForPath(filePath);
+            return;
+        }
+
+        const anyViewer = PluginManager.matchViewerForPath(filePath, false);
+        if (anyViewer && anyViewer.key) {
+            win.openPluginViewer(String(anyViewer.key), filePath);
+            return;
+        }
     }
 
     function openBuiltinViewerForPath(filePath: string): void {
@@ -1989,7 +2065,16 @@ Window {
     }
 
     onFramelessChanged: updateBlurRegion()
-    onVisibilityChanged: updateBlurRegion()
+    onVisibilityChanged: {
+        if (win.visibility === Window.FullScreen) {
+            win._wasWindowFullScreen = true;
+        } else if (win._wasWindowFullScreen && win.visibility !== Window.Minimized && win.visibility !== Window.Hidden) {
+            win._wasWindowFullScreen = false;
+            if (mediaViewerLoader.item && mediaViewerLoader.item.isFullscreen)
+                mediaViewerLoader.item.isFullscreen = false;
+        }
+        updateBlurRegion();
+    }
     onActiveChanged: {
         if (active) {
             AppController.markWindowActivated(win);
@@ -2088,6 +2173,30 @@ Window {
 
         function onSettingsChanged(): void {
             win.updateBlurRegion();
+        }
+
+        function onIconThemeRevisionChanged(): void {
+            AppController.trimMemory();
+        }
+    }
+
+    Timer {
+        id: lowMemNavTrimTimer
+
+        interval: 1500
+        repeat: false
+        onTriggered: {
+            if (AppController.performanceProfile === "low_memory")
+                AppController.trimMemory();
+        }
+    }
+
+    Connections {
+        target: tabModel
+
+        function onActivePathChanged(): void {
+            if (AppController.performanceProfile === "low_memory")
+                lowMemNavTrimTimer.restart();
         }
     }
 
@@ -2336,8 +2445,8 @@ Window {
 
     width: win.winCfg.isPickerMode ? 880 : 1060
     height: win.winCfg.isPickerMode ? 560 : 660
-    minimumWidth: 680
-    minimumHeight: 460
+    minimumWidth: win.standaloneMode ? 360 : 680
+    minimumHeight: win.standaloneMode ? 360 : 460
     visible: false
     color: "transparent"
     flags: (win.winCfg.isPickerMode && AppController.nativeTilingWm && AppController.pickerWindowMode === "floating")
@@ -2512,7 +2621,7 @@ Window {
         }
         onActiveStateChanged: sessionSaveTimer.restart()
         onActivePathNavigated: {
-            if ((win.winCfg.isPickerMode || win.inlineExtractActive) && tabModel.activePath === "trash:///") {
+            if ((win.winCfg.isPickerMode || win.inlineExtractActive) && (tabModel.activePath === "trash:///" || tabModel.activePath === "recent:///")) {
                 Qt.callLater(() => tabModel.navigate(AppController.homePath()));
                 return;
             }
@@ -2550,8 +2659,8 @@ Window {
                     bottomDock.fadeInAfterVideo();
             }
             if (win.audioFullTabId === tabId) {
-                win.audioFullTabId = -1;
                 bottomDock.stopMusic();
+                win.audioFullTabId = -1;
             }
             if (win.tabViewerStates[String(tabId)]) {
                 const next = Object.assign({}, win.tabViewerStates);
@@ -3206,6 +3315,11 @@ Window {
         property string hoveredTargetLabel: ""
         property string hoveredTargetZone: ""
         property int hoveredTabIndex: -1
+        property real _nativeStartX: -1
+        property real _nativeStartY: -1
+        property real _nativeLastRawX: -1
+        property real _nativeLastRawY: -1
+        property bool _nativeHoverUnlocked: false
 
         function cleanPath(p: string): string {
             if (!p || p === "/")
@@ -3292,11 +3406,74 @@ Window {
             }
         }
 
-        function startNativeDrag(dragPaths: var): void {
+        function executeDropAt(paths: var, wx: real, wy: real, copy: bool): bool {
+            if (!paths || paths.length === 0)
+                return false;
+            copyMode = copy;
+            updateHover(wx, wy);
+            const target = hoveredTargetPath;
+            const anyArc = paths.some(item => AppController.isArchiveUri(item));
+            if (target.length > 0) {
+                if (target === "trash:///") {
+                    if (!anyArc) {
+                        fileOps.trashFiles(paths);
+                        return true;
+                    }
+                    return false;
+                }
+                AppController.transferOrExtractPaths(paths, target, fileOps, copy);
+                return true;
+            }
+            const fpt = folderView.mapFromItem(rootContainer, wx, wy);
+            const insideFolder = fpt.x >= 0 && fpt.y >= 0 && fpt.x <= folderView.width && fpt.y <= folderView.height;
+            if (insideFolder && !win.settingsOpen && !win.activeMediaOpen && !textViewer.open && !win.pluginViewerOpen && !win.pluginPageOpen
+                    && tabModel.activeModel && !tabModel.activeModel.isTrash
+                    && !tabModel.activeModel.isArchive && !tabModel.activeModel.isRecent) {
+                const cur = cleanPath(tabModel.activePath) || "/";
+                const allSameDir = !anyArc && paths.every(item => parentDirOf(item) === cur);
+                if (anyArc || copy || !allSameDir) {
+                    AppController.transferOrExtractPaths(paths, tabModel.activePath, fileOps, copy);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function startNativeDrag(dragPaths: var, startX: real, startY: real): void {
             if (!dragPaths || dragPaths.length === 0 || ownsNativeDrag)
                 return;
+            _nativeStartX = (startX !== undefined && !isNaN(startX)) ? Number(startX) : -1;
+            _nativeStartY = (startY !== undefined && !isNaN(startY)) ? Number(startY) : -1;
             _pendingNativeDragPaths = dragPaths.slice();
             nativeDragDeferredTimer.restart();
+        }
+
+        function acceptNativeMove(wx: real, wy: real): bool {
+            if (!ownsNativeDrag || _nativeHoverUnlocked)
+                return true;
+            if (_nativeStartX < 0 || _nativeStartY < 0) {
+                if (_nativeLastRawX < 0) {
+                    _nativeLastRawX = wx;
+                    _nativeLastRawY = wy;
+                    return false;
+                }
+                if (Math.hypot(wx - _nativeLastRawX, wy - _nativeLastRawY) < 4)
+                    return false;
+                _nativeHoverUnlocked = true;
+                return true;
+            }
+            const dStart = Math.hypot(wx - _nativeStartX, wy - _nativeStartY);
+            if (dStart <= 48) {
+                _nativeHoverUnlocked = true;
+                return true;
+            }
+            if (_nativeLastRawX >= 0 && Math.hypot(wx - _nativeLastRawX, wy - _nativeLastRawY) >= 2 && dStart <= 160) {
+                _nativeHoverUnlocked = true;
+                return true;
+            }
+            _nativeLastRawX = wx;
+            _nativeLastRawY = wy;
+            return false;
         }
 
         function _execPendingNativeDrag(): void {
@@ -3304,6 +3481,9 @@ Window {
             _pendingNativeDragPaths = [];
             if (!dragPaths || dragPaths.length === 0 || ownsNativeDrag)
                 return;
+            _nativeLastRawX = -1;
+            _nativeLastRawY = -1;
+            _nativeHoverUnlocked = false;
             winX = -1;
             winY = -1;
             hasPointerPos = false;
@@ -3338,6 +3518,11 @@ Window {
             hoveredTargetLabel = "";
             hoveredTargetZone = "";
             hoveredTabIndex = -1;
+            _nativeStartX = -1;
+            _nativeStartY = -1;
+            _nativeLastRawX = -1;
+            _nativeLastRawY = -1;
+            _nativeHoverUnlocked = false;
             tabHoverSwitchTimer.stop();
         }
     }
@@ -3642,6 +3827,31 @@ Window {
         }
     }
 
+    function pushOpenMenuItems(dest: var, iconName: string, defaultAction: var, childrenList: var, shortcutSeq: string, replaceWhenSingle: bool): void {
+        const cleanChildren = [];
+        if (childrenList) {
+            for (let i = 0; i < childrenList.length; ++i) {
+                if (childrenList[i])
+                    cleanChildren.push(childrenList[i]);
+            }
+        }
+        if (cleanChildren.length === 1) {
+            if (replaceWhenSingle) {
+                dest.push(cleanChildren[0]);
+            } else {
+                dest.push({
+                    icon: iconName,
+                    text: Tr.tr("ctx_open"),
+                    shortcut: shortcutSeq || "",
+                    action: defaultAction
+                });
+                dest.push(cleanChildren[0]);
+            }
+            return;
+        }
+        dest.push(win.buildOpenMenuItem(iconName, defaultAction, cleanChildren, shortcutSeq));
+    }
+
     function buildOpenMenuItem(iconName: string, defaultAction: var, childrenList: var, shortcutSeq: string): var {
         const cleanChildren = [];
         if (childrenList) {
@@ -3733,12 +3943,14 @@ Window {
                     if (AppController.windowMode !== "single" && !win.winCfg.isPickerMode)
                         arcOpenSub.push({ icon: "open_in_new", text: Tr.tr("ctx_open_new_window"), action: () => AppController.openNewExplorerWindow(entry.path, "") });
                 }
-                items.push(win.buildOpenMenuItem(
+                win.pushOpenMenuItems(
+                    items,
                     entry.isDir ? "folder_open" : "open_in_new",
                     () => folderView.activateEntry(idx, entry),
                     arcOpenSub,
-                    "Enter"
-                ));
+                    "Enter",
+                    false
+                );
                 items.push({ separator: true });
             }
             items.push({ icon: "content_copy", text: Tr.tr("ctx_copy"), shortcut: win.fmtShortcut(AppController.shortcutFor("copy")), action: () => AppController.copyToClipboard(selPaths, false) });
@@ -3763,7 +3975,7 @@ Window {
             items.push({ icon: "note_add", text: Tr.tr("new_file"), shortcut: win.fmtShortcut(AppController.shortcutFor("new_file")), action: () => win.requestNewFile() });
             items.push({ separator: true });
             items.push({ icon: "content_paste", text: Tr.tr("ctx_paste"), shortcut: win.fmtShortcut(AppController.shortcutFor("paste")), disabled: !AppController.hasClipboardPaste, action: () => AppController.pasteFromClipboard(tabModel.activePath, fileOps) });
-            items.push({ icon: "link", text: Tr.tr("ctx_paste_as_link"), disabled: !AppController.hasClipboardFiles, action: () => AppController.pasteAsSymlinksFromClipboard(tabModel.activePath, fileOps) });
+            items.push({ icon: "add_link", text: Tr.tr("ctx_paste_as_link"), disabled: !AppController.hasClipboardFiles, action: () => AppController.pasteAsSymlinksFromClipboard(tabModel.activePath, fileOps) });
             items.push({ separator: true });
             items.push({ icon: "select_all", text: Tr.tr("ctx_select_all"), shortcut: win.fmtShortcut(AppController.shortcutFor("select_all")), action: () => m.selectAll() });
             items.push({ icon: "terminal", text: Tr.tr("open_terminal"), shortcut: win.fmtShortcut(AppController.shortcutFor("open_terminal")), action: () => win.openTerminalInNest(tabModel.activePath) });
@@ -3804,12 +4016,14 @@ Window {
                 }
             }
 
-            items.push(win.buildOpenMenuItem(
+            win.pushOpenMenuItems(
+                items,
                 entry.isDir ? "folder_open" : "open_in_new",
                 () => folderView.activateEntry(idx, entry),
                 openSub,
-                "Enter"
-            ));
+                "Enter",
+                false
+            );
 
             if (!entry.isDir) {
                 const isArc = AppController.isArchiveFile(entry.path);
@@ -3836,20 +4050,22 @@ Window {
                 action: () => fileOps.copyFiles(paths, opDestDir)
             });
         }
-        const createLinkAction = {
-            icon: "link",
-            text: Tr.tr("ctx_create_link"),
-            action: () => {
-                if (paths.length === 1)
-                    fileOps.createSymlink(paths[0], opDestDir);
-                else
-                    fileOps.createSymlinks(paths, opDestDir);
-            }
-        };
-        if (compact)
-            moreItems.push(createLinkAction);
-        else
-            items.push(createLinkAction);
+        if (AppController.showCreateSymlinkAction) {
+            const createLinkAction = {
+                icon: "add_link",
+                text: Tr.tr("ctx_create_link"),
+                action: () => {
+                    if (paths.length === 1)
+                        fileOps.createSymlink(paths[0], opDestDir);
+                    else
+                        fileOps.createSymlinks(paths, opDestDir);
+                }
+            };
+            if (compact)
+                moreItems.push(createLinkAction);
+            else
+                items.push(createLinkAction);
+        }
 
         items.push({ separator: true });
 
@@ -3888,7 +4104,10 @@ Window {
         if (compact) {
             moreItems.push(propsAction);
             win.injectPluginMenuItems(m.isRecent ? "recent_item" : "file", fileCtx, items, moreItems);
-            items.push({ icon: "more_horiz", text: Tr.tr("ctx_more"), children: moreItems });
+            if (moreItems.length === 1)
+                items.push(moreItems[0]);
+            else if (moreItems.length > 1)
+                items.push({ icon: "more_horiz", text: Tr.tr("ctx_more"), children: moreItems });
         } else {
             items.push(propsAction);
             win.injectPluginMenuItems(m.isRecent ? "recent_item" : "file", fileCtx, items, null);
@@ -3900,41 +4119,45 @@ Window {
         if (!path)
             return;
         if (path === "trash:///") {
-            const trashItems = [
-                win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), ""),
+            const trashItems = [];
+            win.pushOpenMenuItems(trashItems, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), "", false);
+            trashItems.push(
                 { icon: "route", text: Tr.tr("ctx_copy_path"), action: () => AppController.copyTextToClipboard(path) },
                 { separator: true },
                 { icon: "delete_forever", text: Tr.tr("ctx_empty_trash"), destructive: true,
                     disabled: !tabModel.activeModel || tabModel.activeModel.count === 0, action: () => win.requestEmptyTrash() }
-            ];
+            );
             win.injectPluginMenuItems("breadcrumb", { dirPath: path, label: label }, trashItems, null);
             ctxMenu.open(wx, wy, trashItems);
             return;
         }
         if (path === "recent:///") {
-            const recentItems = [
-                win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), ""),
+            const recentItems = [];
+            win.pushOpenMenuItems(recentItems, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), "", false);
+            recentItems.push(
                 { icon: "route", text: Tr.tr("ctx_copy_path"), action: () => AppController.copyTextToClipboard(path) }
-            ];
+            );
             win.injectPluginMenuItems("breadcrumb", { dirPath: path, label: label }, recentItems, null);
             ctxMenu.open(wx, wy, recentItems);
             return;
         }
         if (AppController.isArchiveUri(path)) {
             const parts = AppController.parseArchiveUri(path);
-            const arcItems = [
-                win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), ""),
+            const arcItems = [];
+            win.pushOpenMenuItems(arcItems, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), "", false);
+            arcItems.push(
                 { icon: "route", text: Tr.tr("ctx_copy_path"), action: () => AppController.copyTextToClipboard(path) },
                 { separator: true },
                 { icon: "folder_zip", text: Tr.tr("btn_extract"), action: () => { if (parts.valid) win.beginInlineExtract(parts.archivePath, []); } }
-            ];
+            );
             win.injectPluginMenuItems("breadcrumb", { dirPath: path, label: label }, arcItems, null);
             ctxMenu.open(wx, wy, arcItems);
             return;
         }
         const pinned = placesModel.isBookmarked(path);
-        const items = [
-            win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), ""),
+        const items = [];
+        win.pushOpenMenuItems(items, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), "", false);
+        items.push(
             { separator: true },
             {
                 icon: pinned ? "bookmark_remove" : "bookmark_add",
@@ -3944,7 +4167,7 @@ Window {
             { icon: "route", text: Tr.tr("ctx_copy_path"), action: () => AppController.copyTextToClipboard(path) },
             { separator: true },
             { icon: "info", text: Tr.tr("ctx_properties"), action: () => propertiesDialog.openForPaths([path]) }
-        ];
+        );
         win.injectPluginMenuItems("breadcrumb", { dirPath: path, label: label }, items, null);
         ctxMenu.open(wx, wy, items);
     }
@@ -3959,18 +4182,15 @@ Window {
         if (drv.locked) {
             items.push({ icon: "lock_open", text: Tr.tr("ctx_unlock"), action: () => win.promptUnlockDrive(drv) });
         } else if (drv.isMounted) {
-            items.push(win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(mp); }), win.folderOpenSubmenu(mp, true), ""));
+            win.pushOpenMenuItems(items, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(mp); }), win.folderOpenSubmenu(mp, true), "", false);
         } else if (objPath.length > 0) {
             items.push({ icon: isUsbOrCard ? "usb" : "hard_drive", text: Tr.tr("ctx_mount"), action: () => placesModel.mountDrive(objPath) });
         }
         const canFormat = !drv.locked && isUsbOrCard && objPath.length > 0;
         const canUnmount = !drv.locked && drv.isMounted && mp !== "/" && objPath.length > 0;
         const canEject = drv.isMounted && !drv.locked && isUsbOrCard && objPath.length > 0;
-        if (canFormat) {
-            if (items.length > 0)
-                items.push({ separator: true });
+        if (canFormat)
             items.push({ icon: "cleaning_services", text: Tr.tr("ctx_format"), action: () => formatDialog.openForDrive(drv) });
-        }
         if (canUnmount || canEject) {
             if (items.length > 0)
                 items.push({ separator: true });
@@ -3980,6 +4200,19 @@ Window {
                 items.push({ icon: "eject", text: Tr.tr("ctx_safely_remove"), action: () => win.requestEjectDrive(drv) });
         }
         win.injectPluginMenuItems("sidebar_drive", { dirPath: mp, mounted: Boolean(drv.isMounted) }, items, null);
+        if (!win.winCfg.isPickerMode) {
+            if (items.length > 0)
+                items.push({ separator: true });
+            items.push({
+                icon: "settings",
+                fill: 1,
+                text: Tr.tr("ctx_configure_drives"),
+                action: () => {
+                    win.settingsOpen = true;
+                    settingsPage.openSubPage("places");
+                }
+            });
+        }
         if (items.length > 0)
             ctxMenu.open(wx, wy, items);
     }
@@ -3989,9 +4222,8 @@ Window {
             return;
         const p = String(place.path);
         const inPicker = win.winCfg.isPickerMode;
-        const items = [
-            win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(p); }), inPicker ? [] : win.folderOpenSubmenu(p, true), "")
-        ];
+        const items = [];
+        win.pushOpenMenuItems(items, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(p); }), inPicker ? [] : win.folderOpenSubmenu(p, true), "", false);
         if (p === "trash:///") {
             items.push({ separator: true });
             items.push({ icon: "delete_forever", text: Tr.tr("ctx_empty_trash"), destructive: true, disabled: placesModel.trashCount === 0, action: () => win.requestEmptyTrash() });
@@ -4023,9 +4255,24 @@ Window {
         if (AppController.windowMode !== "single" && !win.winCfg.isPickerMode && !win.standaloneMediaMode)
             openSub.push({ icon: "open_in_new", text: Tr.tr("ctx_open_new_window"), action: () => mediaViewer.isVideo ? win.openDetachedVideo() : win.openDetachedPhoto() });
 
-        const items = [
-            win.buildOpenMenuItem("open_in_new", () => openWithDialog.openForPaths([p]), openSub, "")
-        ];
+        const items = [];
+        win.pushOpenMenuItems(items, "open_in_new", () => openWithDialog.openForPaths([p]), openSub, "", true);
+        if (!win.winCfg.isPickerMode) {
+            items.push({
+                icon: "folder_open",
+                text: Tr.tr("ctx_music_reveal"),
+                action: () => {
+                    if (win.standaloneAudioMode) {
+                        if (!AppController.revealFileInExplorer(p, win.winCfg.windowInstanceId)) {
+                            const dir = AppController.parentDir(p) || AppController.homePath();
+                            AppController.openNewExplorerWindow(dir, "", { _revealPath: p });
+                        }
+                    } else {
+                        win.navigateAndRevealFile(p);
+                    }
+                }
+            });
+        }
         if (AppController.windowMode === "single" && !win.winCfg.isPickerMode) {
             items.push({
                 icon: win.standaloneMediaMode ? "folder" : "visibility_off",
@@ -4102,9 +4349,24 @@ Window {
         if (AppController.windowMode !== "single" && !win.winCfg.isPickerMode && !win.standaloneTextMode)
             openSub.push({ icon: "open_in_new", text: Tr.tr("ctx_open_new_window"), action: () => win.openDetachedText() });
 
-        const items = [
-            win.buildOpenMenuItem("open_in_new", () => openWithDialog.openForPaths([p]), openSub, "")
-        ];
+        const items = [];
+        win.pushOpenMenuItems(items, "open_in_new", () => openWithDialog.openForPaths([p]), openSub, "", true);
+        if (!win.winCfg.isPickerMode) {
+            items.push({
+                icon: "folder_open",
+                text: Tr.tr("ctx_music_reveal"),
+                action: () => {
+                    if (win.standaloneAudioMode) {
+                        if (!AppController.revealFileInExplorer(p, win.winCfg.windowInstanceId)) {
+                            const dir = AppController.parentDir(p) || AppController.homePath();
+                            AppController.openNewExplorerWindow(dir, "", { _revealPath: p });
+                        }
+                    } else {
+                        win.navigateAndRevealFile(p);
+                    }
+                }
+            });
+        }
         if (AppController.windowMode === "single" && !win.winCfg.isPickerMode) {
             items.push({
                 icon: win.standaloneTextMode ? "folder" : "visibility_off",
@@ -4184,9 +4446,8 @@ Window {
         if (AppController.windowMode !== "single" && !win.winCfg.isPickerMode && !win.standalonePluginViewerMode)
             openSub.push({ icon: "open_in_new", text: Tr.tr("ctx_open_new_window"), action: () => win.detachPluginViewer() });
 
-        const items = [
-            win.buildOpenMenuItem("open_in_new", () => openWithDialog.openForPaths([p]), openSub, "")
-        ];
+        const items = [];
+        win.pushOpenMenuItems(items, "open_in_new", () => openWithDialog.openForPaths([p]), openSub, "", true);
         if (AppController.windowMode === "balanced" && !win.winCfg.isPickerMode && win.standalonePluginViewerMode &&
                 AppController.hasOtherExplorerWindow(win.winCfg.windowInstanceId)) {
             items.push({
@@ -4243,9 +4504,24 @@ Window {
         if (AppController.windowMode !== "single" && !win.winCfg.isPickerMode && !win.standaloneAudioMode)
             openSub.push({ icon: "open_in_new", text: Tr.tr("ctx_open_new_window"), action: () => win.openDetachedAudio() });
 
-        const items = [
-            win.buildOpenMenuItem("open_in_new", () => openWithDialog.openForPaths([p]), openSub, "")
-        ];
+        const items = [];
+        win.pushOpenMenuItems(items, "open_in_new", () => openWithDialog.openForPaths([p]), openSub, "", true);
+        if (!win.winCfg.isPickerMode) {
+            items.push({
+                icon: "folder_open",
+                text: Tr.tr("ctx_music_reveal"),
+                action: () => {
+                    if (win.standaloneAudioMode) {
+                        if (!AppController.revealFileInExplorer(p, win.winCfg.windowInstanceId)) {
+                            const dir = AppController.parentDir(p) || AppController.homePath();
+                            AppController.openNewExplorerWindow(dir, "", { _revealPath: p });
+                        }
+                    } else {
+                        win.navigateAndRevealFile(p);
+                    }
+                }
+            });
+        }
         if (AppController.windowMode === "single" && !win.winCfg.isPickerMode) {
             items.push({
                 icon: win.standaloneAudioMode ? "folder" : "visibility_off",
@@ -4412,6 +4688,26 @@ Window {
         onActivated: {
             win.settingsOpen = false;
             tabModel.prevTab();
+        }
+    }
+    Instantiator {
+        model: 9
+        delegate: Shortcut {
+            required property int index
+            sequence: "Ctrl+" + (index + 1)
+            autoRepeat: false
+            // qmllint disable missing-property
+            enabled: !win.shortcutsBlocked && !win.chromeHidden && !win.winCfg.isPickerMode
+                && !win.standaloneMode && !win.builtInTerminalOpen && AppController.showTabBar
+                && index < tabModel.count
+                && !(win.pluginPageOpen && pluginPageHost.item && Boolean(pluginPageHost.item.consumesCtrlKeys))
+                && String(AppController.shortcuts["view_list"] || "") !== sequence
+                && String(AppController.shortcuts["view_grid"] || "") !== sequence
+            // qmllint enable missing-property
+            onActivated: {
+                win.settingsOpen = false;
+                tabModel.setActiveIndex(index);
+            }
         }
     }
     Shortcut {
@@ -4596,8 +4892,8 @@ Window {
         autoRepeat: false
         enabled: sequence.length > 0 && !win.shortcutsBlocked && !win.chromeHidden && !win.hideSidebarForPluginTab
             && !win.fullscreenActive && !win.standaloneMode && !win.settingsOpen && win.shownWorkspace !== "settings"
-            && !win.activeMediaOpen && !textViewer.open && win.shownStage !== "audio"
-            && !win.pluginViewerOpen && !win.pluginPageOpen && !win.builtInTerminalOpen
+            && !(textViewer.open && (textViewer.editing || textViewer.searchOpen))
+            && !win.builtInTerminalOpen
             && !navBar.editingPath && !navBar.searchFocused && folderView.renamingPath === ""
         onActivated: win.sidebarHidden = !win.sidebarHidden
     }
@@ -4881,7 +5177,7 @@ Window {
 
         anchors.fill: parent
         radius: (!win.fullscreenActive && win.frameless && win.visibility === Window.Windowed) ? Tokens.rounding.large : 0
-        color: win.fullscreenActive ? Colours.palette.m3scrim : Colours.tPalette.m3surface
+        color: win.fullscreenActive ? Colours.palette.m3scrim : Colours.ui.canvasBg
 
         Behavior on color {
             CAnim {}
@@ -4908,23 +5204,32 @@ Window {
 
         anchors.fill: parent
 
-        property color blobColour: Colours.tPalette.m3surfaceContainerLow
+        property color blobColour: Colours.ui.frameBg
         property real chromeReveal: (win.chromeHidden || win.sidebarSwipeHidden || (win.targetWorkspace !== "settings" && (win.hideSidebarForPluginTab || win.sidebarHidden))) ? 0 : 1
         readonly property real activeLeftSpan: win.sidebarWidth + win.outerPad * 2
         readonly property bool tabBarShown: !win.chromeHidden && win.shownWorkspace !== "settings" && !win.hideTabBarForPluginTab && !win.winCfg.isPickerMode && AppController.showTabBar && (!AppController.autoHideTabBar || tabModel.count > 1)
         property real tabBarReveal: tabBarShown ? 1 : 0
         readonly property bool navCompactTabControls: win.shownStage === "folder" && !rootContainer.tabBarShown && !win.winCfg.isPickerMode && !win.standaloneMode && !win.hideTabBarForPluginTab && AppController.showTabBar
-        readonly property bool navCompactSidebarToggle: navCompactTabControls && !win.hideSidebarForPluginTab
+        readonly property bool navCompactSidebarToggle: AppController.windowControlsMode === "none" && win.shownStage === "folder" && !rootContainer.tabBarShown && !win.standaloneMode && !win.hideSidebarForPluginTab && !win.chromeHidden && win.shownWorkspace !== "settings"
+        readonly property bool hasWindowControls: !win.fullscreenActive && AppController.windowControlsMode !== "none"
+        readonly property real windowBtnH: windowControlsRow.implicitHeight + Tokens.padding.extraSmall
+        readonly property real windowBtnCompactW: windowControlsRow.implicitWidth + Tokens.padding.extraSmall * 2
+        readonly property real topRightCutoutWidth: (hasWindowControls && windowBtnRect.visible) ? windowBtnRect.width : 0
         readonly property bool sidebarExpandShown: win.sidebarHidden && !win.chromeHidden && !win.hideSidebarForPluginTab && !win.fullscreenActive && win.shownWorkspace !== "settings"
-        readonly property bool sidebarToggleShown: !win.chromeHidden && !win.hideSidebarForPluginTab && !win.fullscreenActive && !win.standaloneMode && win.shownWorkspace !== "settings" && !navCompactSidebarToggle && (tabBarShown || win.sidebarHidden)
+        readonly property bool sidebarToggleShown: win.sidebarHidden && !win.chromeHidden && !win.hideSidebarForPluginTab && !win.fullscreenActive && !win.standaloneMode && win.shownWorkspace !== "settings" && !navCompactSidebarToggle
+        readonly property bool sidebarUsesBlob: AppController.windowControlsMode !== "none" || (!tabBarShown && !navCompactSidebarToggle)
         readonly property real topBezelHeight: win.fullscreenActive ? 0 : Tokens.padding.medium
+        property real _sbRevealAnim: (sidebarExpandShown && sidebarUsesBlob) ? 1 : 0
+        readonly property real sidebarToggleReveal: win.sidebarHidden ? _sbRevealAnim : 0
+        readonly property real sidebarBlobW: sidebarToggleReveal * (sidebarToggleBtn.implicitWidth + Tokens.padding.extraSmall * 2)
+        property real tabSlotToggleReveal: (AppController.windowControlsMode === "none" && win.sidebarHidden && tabBarShown && !win.chromeHidden && !win.hideSidebarForPluginTab && !win.fullscreenActive && !win.standaloneMode && win.shownWorkspace !== "settings") ? 1 : 0
         readonly property real tabPillInset: Math.round((tabBar.implicitHeight - 32) * 0.5)
         readonly property real tabRowTopOffset: topBezelHeight + Tokens.padding.small - tabPillInset
         readonly property real tabRowPad: Tokens.padding.small - tabPillInset
         readonly property real expandedTabTopMargin: tabRowTopOffset + tabBar.implicitHeight + tabRowPad
         readonly property real contentTopMargin: win.fullscreenActive
             ? 0
-            : (Tokens.padding.medium + tabBarReveal * (expandedTabTopMargin - Tokens.padding.medium))
+            : (topBezelHeight + tabBarReveal * (expandedTabTopMargin - topBezelHeight))
         readonly property real leftBezelW: Tokens.padding.medium + chromeReveal * (activeLeftSpan - Tokens.padding.medium)
         readonly property real bottomBezelHeight: win.fullscreenActive
             ? 0
@@ -4932,7 +5237,17 @@ Window {
 
         Behavior on tabBarReveal {
             enabled: Tokens.animationsEnabled && !win.fullscreenActive && !win.skipNextStageAnim
-            NumberAnimation { duration: Math.round(220 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+            NumberAnimation { duration: Math.round(140 * Tokens.anim.durations.scale); easing.type: Easing.InOutQuad }
+        }
+
+        Behavior on _sbRevealAnim {
+            enabled: Tokens.animationsEnabled && !win.fullscreenActive && !win.skipNextStageAnim
+            NumberAnimation { duration: Math.round(140 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+        }
+
+        Behavior on tabSlotToggleReveal {
+            enabled: Tokens.animationsEnabled && !win.fullscreenActive && !win.skipNextStageAnim
+            NumberAnimation { duration: Math.round(180 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
         }
 
         Behavior on chromeReveal {
@@ -4958,6 +5273,21 @@ Window {
                 else
                     win.showMaximized();
             }
+        }
+
+        // Top-frame drag strip for tiling window managers (excludes window control buttons)
+        MouseArea {
+            id: tilingTopDragArea
+
+            anchors.top: parent.top
+            anchors.left: sidebarExpandBlob.visible ? sidebarExpandBlob.right : parent.left
+            anchors.right: windowControlsRow.visible ? windowControlsRow.left : parent.right
+            height: rootContainer.topBezelHeight
+            z: 19
+            visible: AppController.nativeTilingWm && !win.fullscreenActive && !win.anyModalOpen
+            enabled: visible
+            acceptedButtons: Qt.LeftButton
+            onPressed: win.startSystemMove()
         }
 
         TapHandler {
@@ -5012,14 +5342,19 @@ Window {
             BlobRect {
                 id: sidebarExpandBlob
 
-                visible: rootContainer.sidebarExpandShown && !rootContainer.tabBarShown && !rootContainer.navCompactSidebarToggle
+                visible: rootContainer.sidebarToggleReveal > 0.01 && !rootContainer.navCompactSidebarToggle
                 anchors.left: parent.left
                 anchors.top: parent.top
                 anchors.margins: 0
+                anchors.leftMargin: -(1 - rootContainer.sidebarToggleReveal) * implicitWidth
 
                 group: visible ? blobGroup : null
                 opacity: rootContainer.blobColour.a
-                radius: Tokens.rounding.medium
+                deformScale: 0
+                topLeftRadius: 0
+                topRightRadius: 0
+                bottomLeftRadius: 0
+                bottomRightRadius: Tokens.rounding.medium
 
                 implicitWidth: sidebarToggleBtn.implicitWidth + Tokens.padding.extraSmall * 2
                 implicitHeight: sidebarToggleBtn.implicitHeight + Tokens.padding.extraSmall
@@ -5028,49 +5363,56 @@ Window {
             BlobRect {
                 id: windowBtnRect
 
-                visible: !win.fullscreenActive && (mainBezel.borderTop < windowBtnRect.implicitHeight + blobGroup.smoothing)
+                visible: rootContainer.hasWindowControls && (mainBezel.borderTop < implicitHeight + blobGroup.smoothing)
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: 0
 
                 group: visible ? blobGroup : null
                 opacity: rootContainer.blobColour.a
-                radius: Tokens.rounding.medium
+                deformScale: 0
+                topLeftRadius: 0
+                topRightRadius: 0
+                bottomRightRadius: 0
+                bottomLeftRadius: Tokens.rounding.medium
 
-                implicitWidth: windowControlsRow.implicitWidth + Tokens.padding.extraSmall * 2
-                implicitHeight: windowControlsRow.implicitHeight + Tokens.padding.extraSmall
+                implicitWidth: rootContainer.windowBtnCompactW
+                implicitHeight: rootContainer.windowBtnH
             }
+
         }
 
         IconButton {
             id: sidebarToggleBtn
 
-            readonly property bool _tabSlotToggle: (rootContainer.tabBarShown || rootContainer.tabBarReveal > 0.01)
+            readonly property bool _tabSlotToggle: AppController.windowControlsMode === "none"
+                && win.sidebarHidden
                 && !win.chromeHidden && !win.hideSidebarForPluginTab && !win.fullscreenActive
-                && !win.standaloneMode && win.shownWorkspace !== "settings" && !sidebarExpandBlob.visible
+                && !win.standaloneMode && win.shownWorkspace !== "settings"
+                && (rootContainer.tabBarShown || rootContainer.tabBarReveal > 0.01)
+                && !sidebarExpandBlob.visible
 
-            visible: rootContainer.sidebarToggleShown || _tabSlotToggle
+            visible: rootContainer.sidebarToggleShown || _tabSlotToggle || opacity > 0.01
             enabled: rootContainer.sidebarToggleShown
-            opacity: _tabSlotToggle ? rootContainer.tabBarReveal : (rootContainer.sidebarToggleShown ? 1 : 0)
-            implicitWidth: 32
-            implicitHeight: 32
-            padding: 0
+            opacity: _tabSlotToggle
+                ? (rootContainer.tabBarReveal * rootContainer.tabSlotToggleReveal)
+                : rootContainer.sidebarToggleReveal
             anchors.left: parent.left
             anchors.top: parent.top
             anchors.leftMargin: _tabSlotToggle
                 ? (rootContainer.leftBezelW + Tokens.padding.small)
-                : Tokens.padding.extraSmall
+                : (Tokens.padding.extraSmall - (1 - rootContainer.sidebarToggleReveal) * (sidebarToggleBtn.implicitWidth + Tokens.padding.extraSmall * 2))
             anchors.topMargin: _tabSlotToggle
                 ? (rootContainer.tabRowTopOffset + Math.max(0, Math.round((tabBar.implicitHeight - implicitHeight) * 0.5)))
                 : Math.round(Tokens.padding.extraSmall * 0.5)
             z: 20
-            icon: win.sidebarHidden ? "arrow_right" : "arrow_left"
+            icon: "chevron_right"
             type: IconButton.Text
-            isRound: true
-            label.fill: 1
-            font: Tokens.font.icon.size(20 * Tokens.uiScale).build()
+            label.fill: 0
+            font: Tokens.font.icon.medium
             inactiveOnColour: hovered ? Colours.palette.m3onSurface : Colours.palette.m3onSurfaceVariant
-            onClicked: win.sidebarHidden = !win.sidebarHidden
+            stateLayer.opacity: 0
+            onClicked: win.sidebarHidden = false
 
             transform: Translate {
                 y: sidebarToggleBtn._tabSlotToggle ? ((1 - rootContainer.tabBarReveal) * -Tokens.dp(14)) : 0
@@ -5093,11 +5435,10 @@ Window {
             anchors.top: parent.top
             anchors.topMargin: rootContainer.tabRowTopOffset
             anchors.left: parent.left
-            anchors.leftMargin: sidebarToggleBtn.visible
-                ? (sidebarToggleBtn.x + sidebarToggleBtn.width + Tokens.spacing.extraSmall)
-                : (rootContainer.leftBezelW + Tokens.padding.medium)
-            anchors.right: windowControlsRow.left
-            anchors.rightMargin: Tokens.padding.medium
+            anchors.leftMargin: Math.max(rootContainer.leftBezelW + Tokens.padding.small, rootContainer.sidebarBlobW + Tokens.padding.small)
+                + rootContainer.tabSlotToggleReveal * (sidebarToggleBtn.implicitWidth + Tokens.spacing.extraSmall)
+            anchors.right: windowControlsRow.visible ? windowControlsRow.left : parent.right
+            anchors.rightMargin: windowControlsRow.visible ? Tokens.padding.medium : (Tokens.padding.medium + Tokens.padding.small)
 
             transform: Translate {
                 y: (1 - rootContainer.tabBarReveal) * -Tokens.dp(14)
@@ -5106,27 +5447,19 @@ Window {
             tabModel: tabModel
             fileOps: fileOps
             dragController: dragController
-            windowInstanceId: win.winCfg.windowInstanceId
-            captureTabPayload: idx => ({
-                path: tabModel.pathAt(idx),
-                viewMode: tabModel.viewModeAt(idx),
-                viewerState: win.captureTabViewerStateAt(idx) || ({})
-            })
             closeTabGuard: idx => win.requestCloseTab(idx)
             onTabInteracted: {
                 win.settingsOpen = false;
             }
             onTabContextRequested: (wx, wy, idx) => win.openContextMenuForTab(wx, wy, idx)
             onEmptyAreaContextRequested: (wx, wy) => win.openContextMenuForTabBarEmpty(wx, wy)
-            onTabDetachRequested: idx => win.detachTabAt(idx)
-            onExternalTabDropped: (payload, targetIdx) => win.insertExternalTab(payload, targetIdx)
         }
 
-        // Window Controls (Close always shown; Minimize & Maximize configurable & auto-set by WM type on first launch)
+        // Window Controls (full / close_only / none; auto-set by WM type on first launch)
         RowLayout {
             id: windowControlsRow
 
-            visible: !win.fullscreenActive
+            visible: rootContainer.hasWindowControls
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.topMargin: Math.round(Tokens.padding.extraSmall * 0.5)
@@ -5135,7 +5468,7 @@ Window {
             spacing: 0
 
             IconButton {
-                visible: AppController.showWindowControls
+                visible: AppController.windowControlsMode === "full"
                 icon: "horizontal_rule"
                 type: IconButton.Text
                 label.fill: 0
@@ -5152,7 +5485,7 @@ Window {
             }
 
             IconButton {
-                visible: AppController.showWindowControls
+                visible: AppController.windowControlsMode === "full"
                 icon: win.visibility === Window.Maximized ? "filter_none" : "crop_square"
                 type: IconButton.Text
                 label.fill: 0
@@ -5176,6 +5509,7 @@ Window {
             IconButton {
                 id: windowBtn
 
+                visible: AppController.windowControlsMode !== "none"
                 icon: "close"
                 type: IconButton.Text
                 label.fill: 0
@@ -5195,9 +5529,10 @@ Window {
         Sidebar {
             id: sidebar
 
+            z: sidebar.anyDragVisual ? 60 : 0
             visible: !win.fullscreenActive && opacity > 0.01
             enabled: !win.fullscreenActive && !win.chromeHidden && (win.settingsOpen || (!win.sidebarHidden && !win.hideSidebarForPluginTab))
-            opacity: rootContainer.chromeReveal * (1.0 - (win.sidebarSwipeHidden ? 0 : win.sidebarResistRatio * 0.25))
+            opacity: rootContainer.chromeReveal * (1.0 - (win.sidebarSwipeHidden ? 0 : Math.max(win.sidebarResistRatio, win.sidebarCompactResist) * 0.22))
             anchors.left: parent.left
             anchors.top: parent.top
             anchors.bottom: parent.bottom
@@ -5214,23 +5549,24 @@ Window {
             placesModel: placesModel
             fileOps: fileOps
             dragController: dragController
-            compact: win.sidebarWidth < win.sidebarCompactThreshold
+            compact: win.sidebarResizing ? win.sidebarCompactSnapped : (AppController.sidebarWidth < win.sidebarMinExpandedW)
+            compactResist: win.sidebarCompactResist
             settingsActive: win.settingsOpen
             showSettings: !win.winCfg.isPickerMode
             hideTrash: win.winCfg.isPickerMode || win.inlineExtractActive
 
-            onNavigateRequested: path => {
-                if ((win.winCfg.isPickerMode || win.inlineExtractActive) && path === "trash:///")
+            onNavigateRequested: (path, directionHint) => {
+                if ((win.winCfg.isPickerMode || win.inlineExtractActive) && (path === "trash:///" || path === "recent:///"))
                     return;
                 win.withLeaveViewerGuard(() => {
                     win.settingsOpen = false;
-                    tabModel.navigate(path);
+                    tabModel.navigateWithDirection(path, directionHint);
                     if (AppController.sidebarMode === "auto_hide")
                         win.sidebarHidden = true;
                 });
             }
             onAddTabRequested: path => {
-                if ((win.winCfg.isPickerMode || win.inlineExtractActive) && path === "trash:///")
+                if ((win.winCfg.isPickerMode || win.inlineExtractActive) && (path === "trash:///" || path === "recent:///"))
                     return;
                 win.openFolderSecondary(path);
             }
@@ -5241,11 +5577,13 @@ Window {
             }
             onPlaceContextRequested: (wx, wy, place) => win.openContextMenuForPlace(wx, wy, place)
             onBookmarkContextRequested: (wx, wy, path, label) => {
-                const items = [
-                    win.buildOpenMenuItem("folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), ""),
+                const items = [];
+                win.pushOpenMenuItems(items, "folder_open", () => win.withLeaveViewerGuard(() => { win.settingsOpen = false; tabModel.navigate(path); }), win.folderOpenSubmenu(path, true), "", false);
+                items.push(
+                    { icon: "palette", text: Tr.tr("bookmark_set_icon"), action: () => bookmarkIconDialog.openForBookmark(path, label, placesModel.bookmarkIcon(path)) },
                     { separator: true },
                     { icon: "bookmark_remove", text: Tr.tr("bookmark_remove"), destructive: true, action: () => placesModel.removeBookmark(path) }
-                ];
+                );
                 win.injectPluginMenuItems("sidebar_bookmark", { dirPath: path, label: label }, items, null);
                 ctxMenu.open(wx, wy, items);
             }
@@ -5279,13 +5617,14 @@ Window {
             }
         }
 
-        // Resizable Sidebar Edge Handle (persisted width + swipe-hide with rubber-band resistance)
+        // Resizable Sidebar Edge Handle (persisted width + two-stage barrier & snap to compact/hide)
         MouseArea {
             id: sidebarResizeHandle
 
             property real startRootX: 0
             property real startWidth: 0
             property real dragFrozenX: 0
+            property bool startWasCompact: false
 
             x: win.sidebarResizing ? dragFrozenX : (rootContainer.leftBezelW - Tokens.dp(5))
             width: Tokens.dp(10)
@@ -5304,10 +5643,15 @@ Window {
             onPressed: mouse => {
                 dragFrozenX = rootContainer.leftBezelW - Tokens.dp(5);
                 startRootX = sidebarResizeHandle.mapToItem(rootContainer, mouse.x, 0).x;
-                startWidth = win.sidebarWidth;
-                win.sidebarDragWidth = win.sidebarWidth;
+                sidebarSnapAnim.stop();
+                win._sidebarSnapProg = 1.0;
+                win.sidebarCompactSnapped = AppController.sidebarWidth < win.sidebarMinExpandedW;
+                startWasCompact = win.sidebarCompactSnapped;
+                startWidth = win.sidebarTargetWidth;
+                win.sidebarDragWidth = win.sidebarTargetWidth;
                 win.sidebarSwipeHidden = false;
                 win.sidebarResistRatio = 0;
+                win.sidebarCompactResist = 0;
                 win.sidebarResizing = true;
             }
 
@@ -5316,26 +5660,72 @@ Window {
                     return;
                 const curRootX = sidebarResizeHandle.mapToItem(rootContainer, mouse.x, 0).x;
                 const rawW = startWidth + (curRootX - startRootX);
+                const compactPullDist = Tokens.dp(40);
+
+                if (!win.sidebarCompactSnapped) {
+                    win.sidebarSwipeHidden = false;
+                    win.sidebarResistRatio = 0;
+                    if (rawW >= win.sidebarMinExpandedW) {
+                        win.sidebarDragWidth = Math.min(win.sidebarMaxW, rawW);
+                        win.sidebarCompactResist = 0;
+                    } else if (rawW > win.sidebarMinExpandedW - compactPullDist) {
+                        const pull = win.sidebarMinExpandedW - rawW;
+                        const ratio = Math.max(0, Math.min(1, pull / compactPullDist));
+                        win.sidebarCompactResist = ratio;
+                        win.sidebarDragWidth = win.sidebarMinExpandedW - ratio * Tokens.dp(8);
+                    } else {
+                        win.triggerSidebarSnap();
+                        win.sidebarCompactSnapped = true;
+                        win.sidebarCompactResist = 0;
+                        win.sidebarDragWidth = win.sidebarMinCompactW;
+                    }
+                    return;
+                }
+
                 if (win.sidebarSwipeHidden) {
                     if (rawW >= Tokens.dp(24)) {
                         win.sidebarSwipeHidden = false;
                     } else {
                         win.sidebarDragWidth = win.sidebarMinCompactW;
                         win.sidebarResistRatio = 1;
+                        win.sidebarCompactResist = 0;
                         return;
                     }
                 }
+
                 if (rawW <= Tokens.dp(8)) {
                     win.sidebarDragWidth = win.sidebarMinCompactW;
                     win.sidebarResistRatio = 1;
+                    win.sidebarCompactResist = 0;
                     win.sidebarSwipeHidden = true;
-                } else if (rawW < win.sidebarMinCompactW) {
-                    const pull = win.sidebarMinCompactW - rawW;
+                    return;
+                }
+
+                if (rawW < win.sidebarMinCompactW) {
+                    const pullHide = win.sidebarMinCompactW - rawW;
                     win.sidebarDragWidth = win.sidebarMinCompactW;
-                    win.sidebarResistRatio = Math.max(0, Math.min(1, pull / Tokens.dp(40)));
+                    win.sidebarResistRatio = Math.max(0, Math.min(1, pullHide / Tokens.dp(40)));
+                    win.sidebarCompactResist = 0;
+                    return;
+                }
+
+                win.sidebarResistRatio = 0;
+                const expandStartW = startWasCompact ? win.sidebarMinCompactW : (win.sidebarMinExpandedW - compactPullDist);
+                const expandBreakW = startWasCompact ? (win.sidebarMinCompactW + Tokens.dp(40)) : (win.sidebarMinExpandedW - Tokens.dp(12));
+
+                if (rawW >= expandBreakW) {
+                    win.triggerSidebarSnap();
+                    win.sidebarCompactSnapped = false;
+                    startWasCompact = false;
+                    win.sidebarCompactResist = 0;
+                    win.sidebarDragWidth = Math.min(win.sidebarMaxW, Math.max(win.sidebarMinExpandedW, rawW));
+                } else if (rawW > expandStartW) {
+                    const ratio = Math.max(0, Math.min(1, (rawW - expandStartW) / Math.max(1, expandBreakW - expandStartW)));
+                    win.sidebarCompactResist = ratio;
+                    win.sidebarDragWidth = win.sidebarMinCompactW + ratio * Tokens.dp(8);
                 } else {
-                    win.sidebarDragWidth = Math.min(win.sidebarMaxW, rawW);
-                    win.sidebarResistRatio = 0;
+                    win.sidebarCompactResist = 0;
+                    win.sidebarDragWidth = win.sidebarMinCompactW;
                 }
             }
 
@@ -5344,16 +5734,24 @@ Window {
                     return;
                 const shouldHide = commit && win.sidebarSwipeHidden;
                 win.sidebarResistRatio = 0;
+                win.sidebarCompactResist = 0;
                 if (shouldHide) {
+                    sidebarSnapAnim.stop();
+                    win._sidebarSnapProg = 1.0;
                     win.sidebarHidden = true;
                     win.sidebarSwipeHidden = false;
                     win.sidebarResizing = false;
                 } else {
                     win.sidebarSwipeHidden = false;
-                    if (commit) {
-                        const finalW = Math.round(Math.max(win.sidebarMinCompactW, Math.min(win.sidebarMaxW, win.sidebarDragWidth)));
+                    const finalW = commit
+                        ? (win.sidebarCompactSnapped
+                            ? win.sidebarMinCompactW
+                            : Math.round(Math.max(win.sidebarMinExpandedW, Math.min(win.sidebarMaxW, win.sidebarDragWidth))))
+                        : win.sidebarTargetWidth;
+                    if (Math.abs(win.animatedSidebarWidth - finalW) > 0.5)
+                        win.triggerSidebarSnap();
+                    if (commit)
                         AppController.sidebarWidth = finalW;
-                    }
                     win.sidebarResizing = false;
                 }
             }
@@ -5408,22 +5806,22 @@ Window {
                         id: navBar
 
                         readonly property real expandedRightMargin: Tokens.padding.medium
-                        readonly property real compactRightMargin: Math.max(Tokens.padding.medium, windowBtnRect.width - Tokens.padding.medium + Tokens.padding.small)
+                        readonly property real compactRightMargin: rootContainer.topRightCutoutWidth > 0
+                            ? Math.max(Tokens.padding.medium, rootContainer.topRightCutoutWidth - Tokens.padding.medium + Tokens.padding.small)
+                            : Tokens.padding.medium
 
                         z: 50
                         visible: !win.chromeHidden && (win.shownStage === "folder" || (win.shownStage === "plugin_page" && win.pluginPageShowNavBar))
                         Layout.fillWidth: true
                         Layout.topMargin: Math.round((1 - rootContainer.tabBarReveal) * Tokens.padding.small)
-                        Layout.leftMargin: (!rootContainer.tabBarShown && sidebarExpandBlob.visible)
-                            ? Math.max(Tokens.padding.medium, sidebarExpandBlob.width - Tokens.padding.medium + Tokens.padding.small)
-                            : Tokens.padding.medium
+                        Layout.leftMargin: Math.round(Tokens.padding.medium + (1 - rootContainer.tabBarReveal) * Math.max(0, rootContainer.sidebarBlobW - Tokens.padding.medium + Tokens.padding.small - Tokens.padding.medium))
                         Layout.rightMargin: Math.round(expandedRightMargin + (1 - rootContainer.tabBarReveal) * (compactRightMargin - expandedRightMargin))
                         tabModel: tabModel
                         placesModel: placesModel
                         dragController: dragController
                         isPickerMode: win.winCfg.isPickerMode
                         showCompactTabControls: rootContainer.navCompactTabControls
-                        showSidebarToggle: !win.hideSidebarForPluginTab
+                        showSidebarToggle: rootContainer.navCompactSidebarToggle
                         sidebarHidden: win.sidebarHidden
                         onToggleSidebarRequested: win.sidebarHidden = !win.sidebarHidden
                         onNewTabRequested: {
@@ -5433,6 +5831,7 @@ Window {
                         onCrumbContextRequested: (wx, wy, path, label) => win.openContextMenuForCrumb(wx, wy, path, label)
                         onOverflowMenuRequested: (wx, wy) => win.openOverflowMenuForNavBar(wx, wy)
                         onScaleNoticeRequested: msg => win.showCornerNotice(msg)
+                        onPathSubmitted: rawPath => win.navigateFromAddressBar(rawPath)
                     }
 
                     Item {
@@ -5604,6 +6003,7 @@ Window {
                                         _loaded = true;
                                     return mediaViewerLoader.item;
                                 }
+                                function rotateRight(): void { if (_item) _item.rotateRight(); }
                                 function openItem(items: var, startPath: string): void {
                                     const it = ensureLoaded();
                                     if (it)
@@ -5673,8 +6073,8 @@ Window {
                                     Binding { target: mediaViewerLoader.item; property: "hideBackButton"; value: false; when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "closeTabMode"; value: Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]); when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "hudVisible"; value: !win.fullscreenActive || win.fsHudVisible; when: mediaViewerLoader.item !== null }
-                                    Binding { target: mediaViewerLoader.item; property: "topLeftReserve"; value: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0; when: mediaViewerLoader.item !== null }
-                                    Binding { target: mediaViewerLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : windowBtnRect.width; when: mediaViewerLoader.item !== null }
+                                    Binding { target: mediaViewerLoader.item; property: "topLeftReserve"; value: rootContainer.sidebarBlobW; when: mediaViewerLoader.item !== null }
+                                    Binding { target: mediaViewerLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : rootContainer.topRightCutoutWidth; when: mediaViewerLoader.item !== null }
                                     Binding { target: mediaViewerLoader.item; property: "topHeaderTopMargin"; value: rootContainer.tabBarShown ? 0 : Tokens.padding.medium; when: mediaViewerLoader.item !== null }
 
                                     Connections {
@@ -5712,8 +6112,11 @@ Window {
                                                     AppController.pauseMusicInOtherWindows(win.winCfg.windowInstanceId);
                                                 win.preFullscreenVisibility = (!AppController.nativeTilingWm && win.visibility === Window.Maximized)
                                                     ? Window.Maximized : Window.Windowed;
+                                                if (win.visibility === Window.FullScreen)
+                                                    win._wasWindowFullScreen = true;
                                                 win.showFullScreen();
                                             } else {
+                                                win._wasWindowFullScreen = false;
                                                 if (!AppController.nativeTilingWm && win.preFullscreenVisibility === Window.Maximized)
                                                     win.showMaximized();
                                                 else
@@ -5817,8 +6220,8 @@ Window {
                                     Binding { target: textViewerLoader.item; property: "standalone"; value: win.standaloneTextMode; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "hideBackButton"; value: false; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "closeTabMode"; value: Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)]); when: textViewerLoader.item !== null }
-                                    Binding { target: textViewerLoader.item; property: "topLeftReserve"; value: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0; when: textViewerLoader.item !== null }
-                                    Binding { target: textViewerLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : windowBtnRect.width; when: textViewerLoader.item !== null }
+                                    Binding { target: textViewerLoader.item; property: "topLeftReserve"; value: rootContainer.sidebarBlobW; when: textViewerLoader.item !== null }
+                                    Binding { target: textViewerLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : rootContainer.topRightCutoutWidth; when: textViewerLoader.item !== null }
                                     Binding { target: textViewerLoader.item; property: "topHeaderTopMargin"; value: rootContainer.tabBarShown ? 0 : Tokens.padding.medium; when: textViewerLoader.item !== null }
 
                                     Connections {
@@ -5854,8 +6257,8 @@ Window {
                                 asynchronous: false
                                 source: "BuiltInTerminal.qml"
 
-                                Binding { target: builtInTerminalLoader.item; property: "topLeftReserve"; value: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0; when: builtInTerminalLoader.item !== null }
-                                Binding { target: builtInTerminalLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : windowBtnRect.width; when: builtInTerminalLoader.item !== null }
+                                Binding { target: builtInTerminalLoader.item; property: "topLeftReserve"; value: rootContainer.sidebarBlobW; when: builtInTerminalLoader.item !== null }
+                                Binding { target: builtInTerminalLoader.item; property: "topRightReserve"; value: rootContainer.tabBarShown ? 0 : rootContainer.topRightCutoutWidth; when: builtInTerminalLoader.item !== null }
                                 Binding { target: builtInTerminalLoader.item; property: "topHeaderTopMargin"; value: rootContainer.tabBarShown ? 0 : Tokens.padding.medium; when: builtInTerminalLoader.item !== null }
 
                                 onLoaded: {
@@ -5897,14 +6300,14 @@ Window {
                                 sourceComponent: Component {
                                     AudioStandaloneView {
                                         dock: bottomDock
-                                        topLeftReserve: (!rootContainer.tabBarShown && sidebarExpandBlob.visible) ? sidebarExpandBlob.width : 0
-                                        topRightReserve: rootContainer.tabBarShown ? 0 : windowBtnRect.width
+                                        topLeftReserve: rootContainer.sidebarBlobW
+                                        topRightReserve: rootContainer.tabBarShown ? 0 : rootContainer.topRightCutoutWidth
                                         topHeaderTopMargin: rootContainer.tabBarShown ? 0 : Tokens.padding.medium
                                         showBackButton: !win.standaloneAudioMode
                                         closeTabMode: Boolean(win.viewerOnlyTabIds[String(tabModel.activeTabId)])
                                         onCloseRequested: {
-                                            win.audioFullTabId = -1;
                                             bottomDock.stopMusic();
+                                            win.audioFullTabId = -1;
                                             win.closeTextViewerTabIfNeeded();
                                         }
                                     }
@@ -6094,7 +6497,11 @@ Window {
                         id: settingsUnloadTimer
                         interval: Math.max(400, AppController.componentUnloadDelayMs)
                         repeat: false
-                        onTriggered: AppController.trimMemory()
+                        onTriggered: {
+                            if (!win.settingsOpen && win.shownWorkspace !== "settings" && AppController.componentUnloadDelayMs >= 0)
+                                settingsPage._keepLoaded = false;
+                            AppController.trimMemory();
+                        }
                     }
 
                     Connections {
@@ -6163,7 +6570,8 @@ Window {
 
                     sourceComponent: Component {
                         SettingsPage {
-                            topRightReserve: rootContainer.tabBarShown ? 0 : windowBtnRect.width
+                            placesModel: placesModel
+                            topRightReserve: rootContainer.tabBarShown ? 0 : rootContainer.topRightCutoutWidth
                             onBackRequested: {
                                 settingsPage._pendingSubPage = "";
                                 win.settingsOpen = false;
@@ -6224,10 +6632,25 @@ Window {
             CurrentItem {
                 id: cornerBadge
 
+                property bool _wasMultiSel: false
+                property string _lastAnimPath: ""
+
+                shouldAnimateSwap: function() {
+                    const m = (win.shownStage === "folder") ? tabModel.activeModel : null;
+                    const nowMulti = m !== null && m.selectedCount >= 2;
+                    const nowPath = m ? m.path : "";
+                    const skip = cornerBadge._wasMultiSel && nowMulti && cornerBadge._lastAnimPath === nowPath;
+                    cornerBadge._wasMultiSel = nowMulti;
+                    cornerBadge._lastAnimPath = nowPath;
+                    return !skip;
+                }
+
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 z: 80
-                opacity: (!win.fullscreenActive && !win.settingsOpen) ? 1 : 0
+                maxWidth: Math.max(Tokens.dp(120), workspacePane.width * 0.42)
+                opacity: (!win.fullscreenActive && !win.settingsOpen && AppController.showSelectionBar) ? 1 : 0
+                visible: AppController.showSelectionBar && opacity > 0.001
                 fillColour: rootContainer.blobColour
                 text: {
                     if (win.shownStage === "folder" && tabModel.activeModel)
@@ -6244,7 +6667,8 @@ Window {
                 alignLeft: true
                 z: 81
                 maxWidth: Math.max(Tokens.dp(120), workspacePane.width * 0.55)
-                opacity: (!win.fullscreenActive && !win.settingsOpen) ? 1 : 0
+                opacity: (!win.fullscreenActive && !win.settingsOpen && AppController.showNotificationsBar) ? 1 : 0
+                visible: AppController.showNotificationsBar && opacity > 0.001
                 fillColour: rootContainer.blobColour
                 text: win.cornerNoticeText
             }
@@ -6257,7 +6681,9 @@ Window {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.leftMargin: win.fullscreenActive ? 0 : rootContainer.leftBezelW
+            anchors.leftMargin: win.fullscreenActive
+                ? 0
+                : (rootContainer.chromeReveal * rootContainer.activeLeftSpan + Tokens.padding.medium)
             anchors.rightMargin: win.fullscreenActive ? 0 : Tokens.padding.medium
             anchors.bottomMargin: win.fullscreenActive ? 0 : Tokens.padding.medium
             z: 50
@@ -6333,7 +6759,7 @@ Window {
                         if (prevAudioTid === tabModel.activeTabId)
                             tabModel.clearTabOverride(prevAudioTid);
                     }
-                    if (win.standaloneAudioMode) {
+                    if (win.standaloneAudioMode && !win.forceClosing) {
                         if (win.winCfg.startupAudioStandalone) {
                             win.forceClosing = true;
                             win.close();
@@ -6385,31 +6811,12 @@ Window {
             }
         }
 
-        // Unified window-level DropArea (preserves folder highlights/animations, file D&D, and Tab D&D)
+        // Unified window-level DropArea (preserves folder highlights/animations and file D&D)
         DropArea {
             id: windowDropArea
 
             anchors.fill: parent
-            keys: ["text/uri-list", "application/x-nest-archive-uris", "application/x-nest-tab"]
-
-            function isTabDrag(evt: var): bool {
-                const fmts = evt && evt.formats ? evt.formats : [];
-                if (fmts.indexOf("application/x-nest-tab") >= 0)
-                    return true;
-                const active = AppController.activeTabDrag;
-                return Boolean(active && active.active);
-            }
-
-            function resolveTabPayload(evt: var): var {
-                const fmts = evt && evt.formats ? evt.formats : [];
-                if (fmts.indexOf("application/x-nest-tab") >= 0) {
-                    const parsed = AppController.parseTabDropData(evt.getDataAsString("application/x-nest-tab"));
-                    if (parsed && parsed.path)
-                        return parsed;
-                }
-                const active = AppController.activeTabDrag;
-                return (active && active.active) ? active : null;
-            }
+            keys: ["text/uri-list", "application/x-nest-archive-uris"]
 
             function droppedPathsFor(evt: var): var {
                 const fmts = evt.formats || [];
@@ -6419,14 +6826,6 @@ Window {
             }
 
             onEntered: drag => {
-                if (isTabDrag(drag)) {
-                    const info = resolveTabPayload(drag);
-                    const isSelf = info && String(info.sourceInstanceId || "") === win.winCfg.windowInstanceId;
-                    const w = Number(info ? (info.tabWidth || 140) : 140);
-                    tabBar.setWindowBodyTabHover(true, isSelf, w);
-                    drag.accept(Qt.MoveAction);
-                    return;
-                }
                 if (win.fullscreenActive || win.settingsOpen) {
                     drag.accepted = false;
                     return;
@@ -6442,30 +6841,16 @@ Window {
             }
 
             onPositionChanged: drag => {
-                if (isTabDrag(drag)) {
-                    const info = resolveTabPayload(drag);
-                    const isSelf = info && String(info.sourceInstanceId || "") === win.winCfg.windowInstanceId;
-                    const w = Number(info ? (info.tabWidth || 140) : 140);
-                    tabBar.setWindowBodyTabHover(true, isSelf, w);
-                    drag.accept(Qt.MoveAction);
-                    return;
-                }
                 const p = droppedPathsFor(drag);
                 const copyMode = drag.proposedAction === Qt.CopyAction;
+                const allowHover = !dragController.ownsNativeDrag || dragController.acceptNativeMove(drag.x, drag.y);
                 if (p.length > 0)
-                    dragController.beginExternalHover(p, drag.x, drag.y, copyMode, true);
-                else
+                    dragController.beginExternalHover(p, drag.x, drag.y, copyMode, allowHover);
+                else if (allowHover)
                     dragController.updateHover(drag.x, drag.y);
             }
 
             onExited: {
-                const active = AppController.activeTabDrag;
-                if (active && active.active) {
-                    const isSelf = String(active.sourceInstanceId || "") === win.winCfg.windowInstanceId;
-                    tabBar.setWindowBodyTabHover(false, isSelf, 0);
-                } else {
-                    tabBar.setWindowBodyTabHover(false, false, 0);
-                }
                 dragController.hoveredTargetPath = "";
                 dragController.hoveredTargetLabel = "";
                 dragController.hoveredTargetZone = "";
@@ -6477,47 +6862,14 @@ Window {
             }
 
             onDropped: drop => {
-                if (isTabDrag(drop)) {
-                    const payload = resolveTabPayload(drop);
-                    const isSelf = payload && String(payload.sourceInstanceId || "") === win.winCfg.windowInstanceId;
-                    AppController.markTabDropAccepted(win.winCfg.windowInstanceId);
-                    drop.accept(Qt.MoveAction);
-                    tabBar.acceptWindowBodyTabDrop(payload, isSelf);
-                    return;
-                }
                 const p = droppedPathsFor(drop);
                 const copyMode = drop.proposedAction === Qt.CopyAction;
                 if (p.length > 0)
                     dragController.beginExternalHover(p, drop.x, drop.y, copyMode, true);
-                const target = dragController.hoveredTargetPath;
+                const accepted = dragController.executeDropAt(p, drop.x, drop.y, copyMode);
                 dragController.endExternalDrag();
-                if (p.length === 0)
-                    return;
-                const anyArc = p.some(item => AppController.isArchiveUri(item));
-                if (target.length > 0) {
-                    if (target === "trash:///") {
-                        if (!anyArc) {
-                            drop.accept();
-                            fileOps.trashFiles(p);
-                        }
-                        return;
-                    }
+                if (accepted)
                     drop.accept();
-                    AppController.transferOrExtractPaths(p, target, fileOps, copyMode);
-                    return;
-                }
-                const fpt = folderView.mapFromItem(windowDropArea, drop.x, drop.y);
-                const insideFolder = fpt.x >= 0 && fpt.y >= 0 && fpt.x <= folderView.width && fpt.y <= folderView.height;
-                if (insideFolder && !win.settingsOpen && !win.activeMediaOpen && !textViewer.open && !win.pluginViewerOpen && !win.pluginPageOpen
-                        && tabModel.activeModel && !tabModel.activeModel.isTrash
-                        && !tabModel.activeModel.isArchive && !tabModel.activeModel.isRecent) {
-                    const cur = dragController.cleanPath(tabModel.activePath) || "/";
-                    const allSameDir = !anyArc && p.every(item => dragController.parentDirOf(item) === cur);
-                    if (anyArc || copyMode || !allSameDir) {
-                        drop.accept();
-                        AppController.transferOrExtractPaths(p, tabModel.activePath, fileOps, copyMode);
-                    }
-                }
             }
         }
 
@@ -6779,6 +7131,57 @@ Window {
         }
 
         Item {
+            id: bookmarkIconDialog
+
+            anchors.fill: parent
+            z: 909
+            readonly property bool open: bookmarkIconLoader.item ? bookmarkIconLoader.item.open : false
+
+            function openForBookmark(path: string, label: string, currentIcon: string): void {
+                bookmarkIconLoader.active = true;
+                if (bookmarkIconLoader.item)
+                    bookmarkIconLoader.item.openForBookmark(path, label, currentIcon);
+            }
+
+            function close(): void {
+                if (bookmarkIconLoader.item)
+                    bookmarkIconLoader.item.open = false;
+            }
+
+            Timer {
+                id: bookmarkIconUnloadTimer
+                interval: 400
+                onTriggered: if (bookmarkIconLoader.item && !bookmarkIconLoader.item.open) bookmarkIconLoader.active = false
+            }
+
+            Connections {
+                target: bookmarkIconLoader.item
+                function onOpenChanged(): void {
+                    if (bookmarkIconLoader.item && bookmarkIconLoader.item.open)
+                        bookmarkIconUnloadTimer.stop();
+                    else
+                        bookmarkIconUnloadTimer.restart();
+                }
+            }
+
+            Loader {
+                id: bookmarkIconLoader
+
+                anchors.fill: parent
+                active: false
+                asynchronous: false
+
+                sourceComponent: Component {
+                    BookmarkIconDialog {
+                        onIconSelected: (path, iconName) => {
+                            placesModel.setBookmarkIcon(path, iconName);
+                        }
+                    }
+                }
+            }
+        }
+
+        Item {
             id: propertiesDialog
 
             anchors.fill: parent
@@ -6914,7 +7317,7 @@ Window {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.leftMargin: 10
-        anchors.rightMargin: windowBtnRect.width + 6
+        anchors.rightMargin: rootContainer.hasWindowControls ? (windowControlsRow.width + 12) : 10
         height: 5
     }
     ResizeEdge {

@@ -19,8 +19,10 @@ Switch {
         color: {
             if (root.disabled)
                 return root.checked ? Qt.alpha(Colours.palette.m3onSurface, 0.12) : Qt.alpha(Colours.palette.m3surfaceContainerHighest, 0.38);
-            return root.checked ? Colours.palette.m3primary : Colours.layer(Colours.palette.m3surfaceContainerHighest, root.cLayer);
+            return root.checked ? Colours.palette.m3primary : Colours.ui.switchUncheckedTrack;
         }
+        border.width: (!root.checked && Colours.ui.switchUncheckedBorder.a > 0.01) ? Tokens.dp(1.5) : 0
+        border.color: root.disabled ? Qt.alpha(Colours.palette.m3onSurface, 0.12) : Colours.ui.switchUncheckedBorder
 
         implicitWidth: implicitHeight * 1.7
         implicitHeight: Tokens.font.body.medium.pointSize + Tokens.padding.small * 2
@@ -32,7 +34,7 @@ Switch {
             color: {
                 if (root.disabled)
                     return root.checked ? Colours.palette.m3surface : Qt.alpha(Colours.palette.m3onSurface, 0.12);
-                return root.checked ? Colours.palette.m3onPrimary : Colours.layer(Colours.palette.m3outline, root.cLayer + 1);
+                return root.checked ? Colours.palette.m3onPrimary : Colours.ui.switchUncheckedThumb;
             }
 
             x: root.checked ? parent.implicitWidth - nonAnimWidth - Tokens.padding.extraSmall / 2 : Tokens.padding.extraSmall / 2

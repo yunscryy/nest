@@ -21,9 +21,14 @@ ConnectedRect {
 
     signal selected(MenuItem item)
 
+    readonly property real minTwoLineHeight: _titleMetrics.height + _subMetrics.height
+
+    FontMetrics { id: _titleMetrics; font: Tokens.font.body.small }
+    FontMetrics { id: _subMetrics; font: Tokens.font.label.small }
+
     Layout.fillWidth: true
-    implicitHeight: rowLayout.implicitHeight + rowLayout.anchors.topMargin + rowLayout.anchors.bottomMargin
-    color: flat ? "transparent" : Colours.tPalette.m3surfaceContainer
+    implicitHeight: Math.max(rowLayout.implicitHeight, minTwoLineHeight) + rowLayout.anchors.topMargin + rowLayout.anchors.bottomMargin
+    color: flat ? "transparent" : Colours.ui.contentCardBg
     topLeftRadius: flat ? 0 : (first ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
     topRightRadius: flat ? 0 : (first ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
     bottomLeftRadius: flat ? 0 : (last ? Tokens.rounding.extraLarge : Tokens.rounding.extraSmall)
@@ -154,7 +159,7 @@ ConnectedRect {
                     StyledRect {
                         anchors.fill: parent
                         radius: parent.radius
-                        color: Colours.palette.m3surfaceContainerLow
+                        color: Colours.ui.popoverBg
                         border.width: 1
                         border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
 

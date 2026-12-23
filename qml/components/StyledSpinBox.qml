@@ -9,6 +9,7 @@ SpinBox {
     property int repeatRate: 400
     property int repeatDecay: 50
     property int cLayer: 1
+    property bool compact: false
 
     function increase(): void {
         const nextVal = Math.min(to, value + stepSize);
@@ -42,7 +43,9 @@ SpinBox {
     }
 
     implicitWidth: contentItem.implicitWidth + leftPadding + rightPadding
-    implicitHeight: Math.max(upButton.implicitHeight, downButton.implicitHeight, contentItem.implicitHeight) + topPadding + bottomPadding
+    implicitHeight: root.compact
+        ? Tokens.dp(30)
+        : (Math.max(upButton.implicitHeight, downButton.implicitHeight, contentItem.implicitHeight) + topPadding + bottomPadding)
 
     leftPadding: downButton.implicitWidth + Tokens.spacing.extraSmall / 2
     rightPadding: upButton.implicitWidth + Tokens.spacing.extraSmall / 2
@@ -57,15 +60,20 @@ SpinBox {
 
     contentItem: TextFieldBase {
         text: root.textFromValue(root.value, root.locale)
+        font: root.compact ? Tokens.font.body.small : Tokens.font.body.medium
 
         readOnly: !root.editable
         validator: root.validator
         inputMethodHints: Qt.ImhFormattedNumbersOnly
 
-        leftPadding: Tokens.padding.medium
-        rightPadding: Tokens.padding.medium
+        leftPadding: root.compact ? Tokens.padding.extraSmall : Tokens.padding.medium
+        rightPadding: root.compact ? Tokens.padding.extraSmall : Tokens.padding.medium
+        topPadding: root.compact ? 0 : Tokens.padding.small
+        bottomPadding: root.compact ? 0 : Tokens.padding.small
 
-        implicitWidth: Tokens.dp(68)
+        implicitWidth: root.compact ? Tokens.dp(50) : Tokens.dp(68)
+        implicitHeight: root.compact ? Tokens.dp(30) : (contentHeight + topPadding + bottomPadding)
+        verticalAlignment: TextField.AlignVCenter
         horizontalAlignment: TextField.AlignHCenter
 
         onAccepted: {
@@ -94,10 +102,13 @@ SpinBox {
         bottomRightRadius: pressed ? Tokens.rounding.small : Tokens.rounding.extraSmall
 
         icon: "remove"
+        font: root.compact ? Tokens.font.icon.small : Tokens.font.icon.medium
+        implicitHeight: root.compact ? Tokens.dp(30) : ((label.implicitHeight + padding * 2) % 2 !== 0 ? label.implicitHeight + padding * 2 + 1 : label.implicitHeight + padding * 2)
+        implicitWidth: root.compact ? Tokens.dp(28) : implicitHeight
         disabledColour: Qt.alpha(Colours.palette.m3surfaceContainerHighest, 0.4)
         color: disabled ? disabledColour : Colours.layer(Colours.palette.m3surfaceContainerHighest, root.cLayer)
         type: IconButton.Text
-        padding: Tokens.padding.extraSmall
+        padding: root.compact ? 0 : Tokens.padding.extraSmall
         isRound: true
         label.anchors.horizontalCenterOffset: pressed ? 0 : 2
         disabled: !root.enabled || root.value <= root.from
@@ -132,10 +143,13 @@ SpinBox {
         bottomLeftRadius: pressed ? Tokens.rounding.small : Tokens.rounding.extraSmall
 
         icon: "add"
+        font: root.compact ? Tokens.font.icon.small : Tokens.font.icon.medium
+        implicitHeight: root.compact ? Tokens.dp(30) : ((label.implicitHeight + padding * 2) % 2 !== 0 ? label.implicitHeight + padding * 2 + 1 : label.implicitHeight + padding * 2)
+        implicitWidth: root.compact ? Tokens.dp(28) : implicitHeight
         disabledColour: Qt.alpha(Colours.palette.m3surfaceContainerHighest, 0.4)
         color: disabled ? disabledColour : Colours.layer(Colours.palette.m3surfaceContainerHighest, root.cLayer)
         type: IconButton.Text
-        padding: Tokens.padding.extraSmall
+        padding: root.compact ? 0 : Tokens.padding.extraSmall
         isRound: true
         label.anchors.horizontalCenterOffset: pressed ? 0 : -2
         disabled: !root.enabled || root.value >= root.to

@@ -6,6 +6,7 @@ ButtonBase {
 
     property alias icon: label.text
     readonly property alias label: label
+    property real iconFill: -1
 
     font: Tokens.font.icon.medium
     padding: type === IconButton.Text ? Tokens.padding.extraSmall / 2 : Tokens.padding.small
@@ -37,7 +38,7 @@ ButtonBase {
         anchors.centerIn: parent
         color: root.onColour
         fontStyle: root.font
-        fill: !root.isToggle || root.internalChecked ? 1 : 0
+        fill: root.iconFill >= 0 ? root.iconFill : (!root.isToggle || root.internalChecked ? 1 : 0)
 
         Behavior on fill {
             Anim {

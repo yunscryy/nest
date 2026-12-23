@@ -1,9 +1,12 @@
 #include "tokens.hpp"
 
+#include <qcoreapplication.h>
 #include <qdir.h>
 #include <qfile.h>
 #include <qfileinfo.h>
 #include <qfontdatabase.h>
+#include <qguiapplication.h>
+#include <qhash.h>
 #include <qjsengine.h>
 #include <qjsondocument.h>
 #include <qjsonobject.h>
@@ -176,15 +179,17 @@ FontBuilder IconFontStyle::size(qreal pointSize) const {
     return FontBuilder(m_small).size(pointSize);
 }
 
-QFont FontTokens::makeFont(const QString& family, qreal pointSize, QFont::Weight weight, bool applyRond) {
+QFont FontTokens::makeFont(const QStringList& families, qreal pointSize, float weight, float rond) {
     QFont f;
-    f.setFamily(family);
+    if (families.size() > 1)
+        f.setFamilies(families);
+    else if (!families.isEmpty())
+        f.setFamily(families.first());
     f.setPointSizeF(pointSize);
-    f.setVariableAxis("opsz", static_cast<float>(pointSize));
-    f.setWeight(weight);
-    f.setVariableAxis("wght", static_cast<float>(weight));
-    if (applyRond)
-        f.setVariableAxis("ROND", 25.0f);
+    f.setWeight(static_cast<QFont::Weight>(std::clamp(qRound(weight), 1, 1000)));
+    f.setVariableAxis("wght", weight);
+    if (rond >= 0.0f)
+        f.setVariableAxis("ROND", rond);
     return f;
 }
 
@@ -196,12 +201,9 @@ FontTokens::FontTokens(QObject* parent)
     , m_label(new FontStyle(this))
     , m_mono(new FontStyle(this))
     , m_icon(new IconFontStyle(this)) {
-    const QString defaultSans = QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
-    m_sansFamily = pickFontFamily(
-        { QStringLiteral("Google Sans Flex"), QStringLiteral("GoogleSansFlex"), QStringLiteral("Google Sans"),
-            QStringLiteral("Rubik"), QStringLiteral("Inter"), QStringLiteral("Adwaita Sans"),
-            QStringLiteral("Noto Sans") },
-        defaultSans);
+    // Unified KittyTune Flex (Google Sans Flex 3.007 + full 6-axis Cyrillic)
+    m_sansFamilies = { QStringLiteral("KittyTune Flex") };
+    m_sansFamily = m_sansFamilies.first();
 
     const QString defaultMono = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
     m_monoFamily = pickFontFamily(
@@ -230,22 +232,51 @@ void FontTokens::setScale(qreal scale) {
     applyScale();
 }
 
+void FontTokens::setStyle(const QString& style) {
+    const QString norm = (style == QLatin1String("expressive")) ? QStringLiteral("expressive") : QStringLiteral("default");
+    if (m_style == norm)
+        return;
+    m_style = norm;
+    applyScale();
+}
+
+QFont FontTokens::badge(qreal pixelSize, int weight) const {
+    QFont f;
+    f.setFamilies(m_sansFamilies);
+    const int px = std::max(1, qRound(pixelSize));
+    const int w = std::clamp(weight, 100, 900);
+    f.setPixelSize(px);
+    f.setWeight(static_cast<QFont::Weight>(w));
+    f.setVariableAxis("wght", static_cast<float>(w));
+    f.setVariableAxis("ROND", 100.0f);
+    return f;
+}
+
 void FontTokens::applyScale() {
     const qreal s = m_scale;
+    const QStringList monoFams = { m_monoFamily };
+    const QStringList iconFams = { m_iconFamily };
+    const bool expr = (m_style == QLatin1String("expressive"));
+    const float rond = expr ? 100.0f : 25.0f;
+    const float wHeadline = expr ? 590.0f : 500.0f;
+    const float wTitle = expr ? 580.0f : 500.0f;
+    const float wBody = expr ? 490.0f : 400.0f;
+    const float wLabel = expr ? 575.0f : 500.0f;
+    const float wLabelSm = expr ? 490.0f : 400.0f;
     // Compact desktop-optimal Material 3 Expressive typography scale (in pt)
-    m_headline->setFonts(makeFont(m_sansFamily, 24.0 * s, QFont::Medium),
-        makeFont(m_sansFamily, 20.0 * s, QFont::Medium), makeFont(m_sansFamily, 18.0 * s, QFont::Medium));
-    m_title->setFonts(makeFont(m_sansFamily, 17.0 * s, QFont::Medium),
-        makeFont(m_sansFamily, 13.5 * s, QFont::Medium), makeFont(m_sansFamily, 12.0 * s, QFont::Medium));
-    m_body->setFonts(makeFont(m_sansFamily, 13.0 * s, QFont::Normal),
-        makeFont(m_sansFamily, 11.5 * s, QFont::Normal), makeFont(m_sansFamily, 10.5 * s, QFont::Normal));
-    m_label->setFonts(makeFont(m_sansFamily, 11.5 * s, QFont::Medium),
-        makeFont(m_sansFamily, 10.0 * s, QFont::Medium), makeFont(m_sansFamily, 9.5 * s, QFont::Normal));
-    m_mono->setFonts(makeFont(m_monoFamily, 12.5 * s, QFont::Normal, false),
-        makeFont(m_monoFamily, 11.0 * s, QFont::Normal, false), makeFont(m_monoFamily, 10.0 * s, QFont::Normal, false));
-    m_icon->setIconFonts(makeFont(m_iconFamily, 32.0 * s, QFont::Normal, false),
-        makeFont(m_iconFamily, 20.0 * s, QFont::Normal, false), makeFont(m_iconFamily, 16.0 * s, QFont::Normal, false),
-        makeFont(m_iconFamily, 14.0 * s, QFont::Normal, false));
+    m_headline->setFonts(makeFont(m_sansFamilies, 24.0 * s, wHeadline, rond),
+        makeFont(m_sansFamilies, 20.0 * s, wHeadline, rond), makeFont(m_sansFamilies, 18.0 * s, wHeadline, rond));
+    m_title->setFonts(makeFont(m_sansFamilies, 17.0 * s, wTitle, rond),
+        makeFont(m_sansFamilies, 13.5 * s, wTitle, rond), makeFont(m_sansFamilies, 12.0 * s, wTitle, rond));
+    m_body->setFonts(makeFont(m_sansFamilies, 13.0 * s, wBody, rond),
+        makeFont(m_sansFamilies, 11.5 * s, wBody, rond), makeFont(m_sansFamilies, 10.5 * s, wBody, rond));
+    m_label->setFonts(makeFont(m_sansFamilies, 11.5 * s, wLabel, rond),
+        makeFont(m_sansFamilies, 10.0 * s, wLabel, rond), makeFont(m_sansFamilies, 9.5 * s, wLabelSm, rond));
+    m_mono->setFonts(makeFont(monoFams, 12.5 * s, 400.0f, -1.0f),
+        makeFont(monoFams, 11.0 * s, 400.0f, -1.0f), makeFont(monoFams, 10.0 * s, 400.0f, -1.0f));
+    m_icon->setIconFonts(makeFont(iconFams, 32.0 * s, 400.0f, -1.0f),
+        makeFont(iconFams, 20.0 * s, 400.0f, -1.0f), makeFont(iconFams, 16.0 * s, 400.0f, -1.0f),
+        makeFont(iconFams, 14.0 * s, 400.0f, -1.0f));
 }
 
 TransparencyTokens::TransparencyTokens(QObject* parent)
@@ -364,14 +395,19 @@ Tokens::Tokens(QObject* parent)
 
 void Tokens::setUiScale(qreal scale) {
     const qreal clamped = std::clamp(scale, 0.85, 1.30);
-    if (qFuzzyCompare(m_uiScale + 1.0, clamped + 1.0))
+    if (qFuzzyCompare(m_uiScale.value() + 1.0, clamped + 1.0))
         return;
-    m_uiScale = clamped;
+    m_uiScale.setValue(clamped);
     m_rounding->setScale(clamped);
     m_spacing->setScale(clamped);
     m_padding->setScale(clamped);
     m_font->setScale(clamped);
-    emit uiScaleChanged();
+}
+
+void Tokens::setFontStyle(const QString& style) {
+    m_font->setStyle(style);
+    if (QGuiApplication::instance())
+        QGuiApplication::setFont(m_font->body()->medium());
 }
 
 void Tokens::setAnimationsEnabled(bool enabled) {
@@ -382,7 +418,7 @@ void Tokens::setAnimationsEnabled(bool enabled) {
 }
 
 int Tokens::dp(qreal px) const {
-    return qRound(px * m_uiScale);
+    return qRound(px * m_uiScale.value());
 }
 
 Tokens* Tokens::instance() {

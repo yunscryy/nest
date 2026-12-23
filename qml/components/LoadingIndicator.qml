@@ -1,61 +1,56 @@
 import QtQuick
+import M3Shapes
 import Nest.Core
 
-LoadingShape {
+MaterialShape {
     id: root
 
+    property bool containsIcon: false
     property list<int> shapes: containsIcon
-        ? [LoadingShape.SoftBurst, LoadingShape.Cookie9Sided, LoadingShape.Pill, LoadingShape.Sunny, LoadingShape.Cookie4Sided, LoadingShape.Oval]
-        : [LoadingShape.SoftBurst, LoadingShape.Cookie9Sided, LoadingShape.Pentagon, LoadingShape.Pill, LoadingShape.Sunny, LoadingShape.Cookie4Sided, LoadingShape.Oval]
-
+        ? [MaterialShape.SoftBurst, MaterialShape.Cookie9Sided, MaterialShape.Pill, MaterialShape.Sunny, MaterialShape.Cookie4Sided, MaterialShape.Oval]
+        : [MaterialShape.SoftBurst, MaterialShape.Cookie9Sided, MaterialShape.Pentagon, MaterialShape.Pill, MaterialShape.Sunny, MaterialShape.Cookie4Sided, MaterialShape.Oval]
     property int shapeIndex: 0
     property real cRotation: 0
     property real lRotation: 0
     property real thisLRotation: 0
-    property bool containsIcon: false
+    property bool springSettled: true
+    property real _elapsedSec: 0
 
     property bool animated: true
     property int morphAnimRotation: 60
     property real morphScale: 0.14
     property alias rotateAnimDuration: rotateAnim.duration
-
     property real stiffness: 180
     property real dampingRatio: 0.6
     property real visibilityThreshold: 0.075
 
     readonly property real springDuration: {
-        const wn = Math.sqrt(stiffness);
-        const r = -dampingRatio * wn;
-        const c = 1 / Math.sqrt(1 - dampingRatio * dampingRatio);
-        return Math.log(visibilityThreshold / c) / r;
+        const wn = Math.sqrt(root.stiffness);
+        const r = -root.dampingRatio * wn;
+        const c = 1 / Math.sqrt(1 - root.dampingRatio * root.dampingRatio);
+        return Math.log(root.visibilityThreshold / c) / r;
     }
     readonly property real springMaxVelocity: {
-        const wn = Math.sqrt(stiffness);
-        const z = dampingRatio;
+        const wn = Math.sqrt(root.stiffness);
+        const z = root.dampingRatio;
         const factor = Math.exp(-z * Math.acos(z) / Math.sqrt(1 - z * z));
         return wn * factor;
     }
-    property bool springSettled: true
-    property real _elapsedSec: 0
 
     function spring(t: real): var {
-        const wn = Math.sqrt(stiffness);
-        const za = dampingRatio * wn;
-
-        const wd = wn * Math.sqrt(1 - dampingRatio * dampingRatio);
+        const wn = Math.sqrt(root.stiffness);
+        const za = root.dampingRatio * wn;
+        const wd = wn * Math.sqrt(1 - root.dampingRatio * root.dampingRatio);
         const r = za / wd;
         const pos = 1 - Math.exp(-za * t) * (Math.cos(wd * t) + r * Math.sin(wd * t));
         const vel = Math.exp(-za * t) * (wn * wn / wd) * Math.sin(wd * t);
-
         return [pos, vel];
     }
 
-    property real implicitSize: 38
-    implicitWidth: implicitSize
-    implicitHeight: implicitSize
+    implicitSize: 38
     color: Colours.palette.m3primary
     toShape: shapes[0]
-    rotation: root.cRotation + root.lRotation + root.thisLRotation
+    rotation: cRotation + lRotation + thisLRotation
 
     FrameAnimation {
         running: root.animated && !root.springSettled
@@ -86,14 +81,18 @@ LoadingShape {
         running: root.animated
 
         onTriggered: {
+            root.beginBatchUpdate();
             root.fromShape = root.toShape;
             root.shapeIndex = (root.shapeIndex + 1) % root.shapes.length;
             root.toShape = root.shapes[root.shapeIndex];
             root.morphProgress = 0;
+
             root.lRotation = (root.lRotation + root.thisLRotation) % 360;
             root.thisLRotation = 0;
+
             root._elapsedSec = 0;
             root.springSettled = false;
+            root.endBatchUpdate();
         }
     }
 

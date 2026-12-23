@@ -36,6 +36,11 @@ Slider {
         return clamped;
     }
 
+    function posFromMouseX(mx: real): real {
+        const handleCenterStart = sliderHandle.anchors.leftMargin + sliderHandle.implicitWidth * 0.5;
+        return snapNorm((mx - handleCenterStart) / Math.max(1, root.maxTrackW));
+    }
+
     implicitWidth: 200
     implicitHeight: 12
 
@@ -148,9 +153,11 @@ Slider {
                     startX: x
                     fullLength: Math.max(1, root.maxTrackW)
                     color: root.fgColour
+                    value: Math.max(0, Math.min(1, root.filledWidth / Math.max(1, root.maxTrackW)))
 
-                    implicitWidth: Math.max(0, root.filledWidth)
-                    implicitHeight: Math.ceil(lineWidth * amplitudeMultiplier * 2 + lineWidth + 2)
+                    width: Math.max(1, root.maxTrackW)
+                    height: Math.ceil(lineWidth * amplitudeMultiplier * 2 + lineWidth + 4)
+                    implicitHeight: height
 
                     Anim on waveProgress {
                         running: root.wavy && root.visible
@@ -223,7 +230,7 @@ Slider {
             pointerDown = true;
             root.smoothSeek = false;
             smoothSeekReset.stop();
-            dragPos = root.snapNorm(e.x / Math.max(1, width));
+            dragPos = root.posFromMouseX(e.x);
             if (root.interactionOnMove)
                 root.interaction(dragPos);
         }
@@ -232,12 +239,12 @@ Slider {
                 return;
             if (!didDrag && Math.abs(e.x - pressedX) > 4)
                 didDrag = true;
-            dragPos = root.snapNorm(e.x / Math.max(1, width));
+            dragPos = root.posFromMouseX(e.x);
             if (didDrag && root.interactionOnMove)
                 root.interaction(dragPos);
         }
         onReleased: e => {
-            dragPos = root.snapNorm(e.x / Math.max(1, width));
+            dragPos = root.posFromMouseX(e.x);
             if (!didDrag) {
                 root.smoothSeek = true;
                 smoothSeekReset.restart();

@@ -13,6 +13,7 @@ ConnectedRect {
     property string trailingIcon
     property alias disabled: stateLayer.disabled
     property string iconUrl
+    property bool compact: false
 
     readonly property alias iconLabel: iconLabel
     readonly property alias label: label
@@ -20,8 +21,13 @@ ConnectedRect {
 
     signal clicked(event: MouseEvent)
 
+    readonly property real minTwoLineHeight: _titleMetrics.height + _subMetrics.height
+
+    FontMetrics { id: _titleMetrics; font: Tokens.font.body.small }
+    FontMetrics { id: _subMetrics; font: Tokens.font.label.small }
+
     Layout.fillWidth: true
-    implicitHeight: row.implicitHeight + Tokens.padding.small * 2
+    implicitHeight: (root.compact ? row.implicitHeight : Math.max(row.implicitHeight, minTwoLineHeight)) + Tokens.padding.medium * 2
 
     StateLayer {
         id: stateLayer
@@ -59,7 +65,7 @@ ConnectedRect {
 
             visible: root.iconUrl.length === 0 && text.length > 0
             color: Colours.palette.m3onSurfaceVariant
-            fontStyle: Tokens.font.icon.medium
+            fontStyle: root.compact ? Tokens.font.icon.small : Tokens.font.icon.medium
             fill: 1
         }
 
@@ -100,7 +106,7 @@ ConnectedRect {
             sourceComponent: MaterialIcon {
                 text: root.trailingIcon
                 color: Colours.palette.m3onSurfaceVariant
-                fontStyle: Tokens.font.icon.medium
+                fontStyle: root.compact ? Tokens.font.icon.small : Tokens.font.icon.medium
             }
         }
     }

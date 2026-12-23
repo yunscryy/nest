@@ -56,8 +56,17 @@ Item {
     property bool pendingAutoPlay: true
     property string _pendingHandoffFrom: ""
     property bool showLoader: false
+    property bool _reloadingVideo: false
+    readonly property int maxPhotoDecodePx: Math.min(3840, Math.max(2048, Math.round(Math.max(Screen.width, Screen.height) * Screen.devicePixelRatio * 1.5)))
+    readonly property size photoDecodeSize: (!isVideo && !isAnimatedImage && open && currentPath.length > 0)
+        ? AppController.cappedImageSourceSize(currentPath, maxPhotoDecodePx)
+        : Qt.size(0, 0)
     property int _stepDirection: 0
     property int _skipAttempts: 0
+    property int photoRotationSteps: 0
+    property bool _animateRotation: false
+    property var _rotationByPath: ({})
+    readonly property bool isQuarterTurn: !isVideo && (Math.abs(photoRotationSteps) % 2 === 1)
 
     readonly property color fsLightOnDark: Colours.light ? Colours.palette.m3surfaceBright : Colours.palette.m3onSurface
 
@@ -102,20 +111,22 @@ Item {
         ? animImg.status === AnimatedImage.Ready
         : photoImg.status === Image.Ready)
 
-    readonly property real natW: {
+    readonly property real rawNatW: {
         if (isVideo)
             return (videoStageLoader.item && Number(videoStageLoader.item.sourceWidth) > 0)
                 ? Number(videoStageLoader.item.sourceWidth) : 1280;
         const src = isAnimatedImage ? animImg : photoImg;
         return src.implicitWidth > 0 ? src.implicitWidth : 1;
     }
-    readonly property real natH: {
+    readonly property real rawNatH: {
         if (isVideo)
             return (videoStageLoader.item && Number(videoStageLoader.item.sourceHeight) > 0)
                 ? Number(videoStageLoader.item.sourceHeight) : 720;
         const src = isAnimatedImage ? animImg : photoImg;
         return src.implicitHeight > 0 ? src.implicitHeight : 1;
     }
+    readonly property real natW: isQuarterTurn ? rawNatH : rawNatW
+    readonly property real natH: isQuarterTurn ? rawNatW : rawNatH
     readonly property real fitScale: (stage.width > 0 && stage.height > 0 && natW > 0 && natH > 0)
         ? Math.min(stage.width / natW, stage.height / natH)
         : 1.0
@@ -176,6 +187,19 @@ Item {
         panY = 0;
     }
 
+    function rotateRight(): void {
+        if (isVideo || !photoReady)
+            return;
+        resetZoom();
+        _animateRotation = true;
+        photoRotationSteps += 1;
+        if (currentPath.length > 0) {
+            const nextMap = Object.assign({}, _rotationByPath);
+            nextMap[currentPath] = ((photoRotationSteps % 4) + 4) % 4;
+            _rotationByPath = nextMap;
+        }
+    }
+
     function clampPan(nextZoom: real): void {
         const imgW = root.baseW * nextZoom;
         const imgH = root.baseH * nextZoom;
@@ -210,18 +234,46 @@ Item {
 
     function loadCurrentItem(startPosMs: int, autoPlay: bool): void {
         resetZoom();
+        _animateRotation = false;
+        photoRotationSteps = (!isVideo && currentPath.length > 0 && _rotationByPath[currentPath] !== undefined)
+            ? Number(_rotationByPath[currentPath]) : 0;
         mediaError = false;
         pendingSeekMs = startPosMs > 0 ? startPosMs : -1;
         pendingAutoPlay = autoPlay;
 
-        videoPlayer.stop();
-        clearVideoSurface();
         if (!currentItem || !isVideo) {
+            videoPlayer.stop();
+            clearVideoSurface();
             if (videoPlayer.source !== "")
                 videoPlayer.source = "";
             return;
         }
         const nextUrl = fileUrlOf(currentPath);
+        if (videoStageLoader.item && videoPlayer.source !== nextUrl) {
+            videoPlayer.stop();
+            clearVideoSurface();
+            videoPlayer.source = "";
+            _reloadingVideo = true;
+            AppController.trimMemory();
+            Qt.callLater(() => {
+                if (!root.open || !root.isVideo || root.fileUrlOf(root.currentPath) !== nextUrl) {
+                    root._reloadingVideo = false;
+                    return;
+                }
+                root._reloadingVideo = false;
+                videoPlayer.source = nextUrl;
+                if (autoPlay) {
+                    videoPlayer.play();
+                    root.playbackStarted();
+                } else {
+                    videoPlayer.pause();
+                }
+                root.syncVideoMpris();
+            });
+            return;
+        }
+        videoPlayer.stop();
+        clearVideoSurface();
         videoPlayer.source = nextUrl;
         if (autoPlay) {
             videoPlayer.play();
@@ -692,6 +744,8 @@ Item {
 
                 visible: root.playlistCount > 1
                 type: TextButton.Tonal
+                inactiveColour: Colours.ui.mediaCounterBg
+                inactiveOnColour: Colours.ui.mediaCounterFg
                 isRound: true
                 font: Tokens.font.label.medium
                 horizontalPadding: Tokens.padding.medium
@@ -772,7 +826,7 @@ Item {
                         StyledRect {
                             anchors.fill: parent
                             radius: parent.radius
-                            color: Colours.palette.m3surfaceContainerLow
+                            color: Colours.ui.popoverBg
                             border.width: 1
                             border.color: Qt.alpha(Colours.palette.m3outlineVariant, 0.35)
 
@@ -856,7 +910,7 @@ Item {
 
                                                 anchors.fill: parent
                                                 asynchronous: true
-                                                cache: true
+                                                cache: false
                                                 smooth: true
                                                 fillMode: Image.PreserveAspectCrop
                                                 sourceSize.width: 64
@@ -930,12 +984,24 @@ Item {
 
             anchors.fill: parent
             visible: !root.mediaError
-            hoverEnabled: false
+            hoverEnabled: root.isVideo
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: {
                 if (root.zoom > 1.02)
                     return root.panningNow ? Qt.ClosedHandCursor : Qt.OpenHandCursor;
-                return root.isVideo ? Qt.PointingHandCursor : Qt.ArrowCursor;
+                return (root.isVideo && isPointOnVideo(mouseX, mouseY)) ? Qt.PointingHandCursor : Qt.ArrowCursor;
+            }
+
+            function isPointOnVideo(mx: real, my: real): bool {
+                if (!root.isVideo)
+                    return false;
+                const rw = root.baseW * root.visualZoom;
+                const rh = root.baseH * root.visualZoom;
+                if (rw <= 0 || rh <= 0 || width <= 0 || height <= 0)
+                    return false;
+                const rx = (width - rw) * 0.5 + root.panX;
+                const ry = (height - rh) * 0.5 + root.panY;
+                return mx >= rx && mx <= (rx + rw) && my >= ry && my <= (ry + rh);
             }
 
             property real pressX: 0
@@ -979,7 +1045,7 @@ Item {
             }
             onReleased: mouse => {
                 root.panningNow = false;
-                if (mouse.button === Qt.LeftButton && !didDrag && root.isVideo)
+                if (mouse.button === Qt.LeftButton && !didDrag && root.isVideo && isPointOnVideo(mouse.x, mouse.y))
                     root.toggleVideoPlayPause();
                 didDrag = false;
             }
@@ -1040,14 +1106,22 @@ Item {
                     anchors.centerIn: parent
                     anchors.horizontalCenterOffset: root.panX
                     anchors.verticalCenterOffset: root.panY
-                    width: root.baseW * root.visualZoom
-                    height: root.baseH * root.visualZoom
+                    width: (root.isQuarterTurn ? root.baseH : root.baseW) * root.visualZoom
+                    height: (root.isQuarterTurn ? root.baseW : root.baseH) * root.visualZoom
+                    rotation: root.photoRotationSteps * 90
                     visible: !root.isAnimatedImage
+
+                    Behavior on rotation {
+                        enabled: Tokens.animationsEnabled && root._animateRotation
+                        NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                    }
                     asynchronous: true
                     autoTransform: true
                     cache: false
                     smooth: true
                     fillMode: Image.PreserveAspectFit
+                    sourceSize.width: root.photoDecodeSize.width
+                    sourceSize.height: root.photoDecodeSize.height
                     source: (!root.isVideo && !root.isAnimatedImage && root.open && root.currentPath.length > 0)
                         ? root.fileUrlOf(root.currentPath) : ""
 
@@ -1077,9 +1151,15 @@ Item {
                     anchors.centerIn: parent
                     anchors.horizontalCenterOffset: root.panX
                     anchors.verticalCenterOffset: root.panY
-                    width: root.baseW * root.visualZoom
-                    height: root.baseH * root.visualZoom
+                    width: (root.isQuarterTurn ? root.baseH : root.baseW) * root.visualZoom
+                    height: (root.isQuarterTurn ? root.baseW : root.baseH) * root.visualZoom
+                    rotation: root.photoRotationSteps * 90
                     visible: root.isAnimatedImage
+
+                    Behavior on rotation {
+                        enabled: Tokens.animationsEnabled && root._animateRotation
+                        NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                    }
                     playing: false
                     paused: !root.animShouldPlay
                     asynchronous: true
@@ -1116,7 +1196,7 @@ Item {
                 id: videoStageLoader
 
                 anchors.fill: parent
-                active: root.open && root.isVideo && String(videoPlayer.source).length > 0
+                active: !root._reloadingVideo && root.open && root.isVideo && String(videoPlayer.source).length > 0
                 visible: root.isVideo && root.videoFrameReady
                 asynchronous: false
                 source: "VideoPlayerStage.qml"
@@ -1172,7 +1252,7 @@ Item {
             anchors.centerIn: parent
             visible: root.showLoader
             animated: visible
-            implicitSize: Tokens.dp(36)
+            implicitSize: Tokens.dp(38)
         }
 
         // Error state

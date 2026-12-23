@@ -6,6 +6,8 @@
 #include <qdir.h>
 #include <qfile.h>
 #include <qfileinfo.h>
+#include <qjsondocument.h>
+#include <qjsonobject.h>
 #include <qmimedatabase.h>
 #include <qset.h>
 #include <qstandardpaths.h>
@@ -488,18 +490,44 @@ uint PortalService::launchDialog(const QString& mode, const QDBusObjectPath& han
         args.append(acceptLabel);
     }
 
+    QString lastOpenDir;
+    QString lastSaveDir;
+    {
+        QString cfgHome = qEnvironmentVariable("XDG_CONFIG_HOME");
+        if (cfgHome.isEmpty())
+            cfgHome = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+        if (cfgHome.isEmpty())
+            cfgHome = QDir::homePath() + QStringLiteral("/.config");
+        QFile sf(cfgHome + QStringLiteral("/nest/settings.json"));
+        if (sf.exists() && sf.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(sf.readAll());
+            if (doc.isObject()) {
+                const QJsonObject obj = doc.object();
+                lastOpenDir = obj.value(QStringLiteral("lastPickerOpenDir")).toString().trimmed();
+                lastSaveDir = obj.value(QStringLiteral("lastPickerSaveDir")).toString().trimmed();
+            }
+        }
+    }
+
     QString suggestedName = options.value(QStringLiteral("current_name")).toString().trimmed();
     QString initialFolder;
     if (mode == QLatin1String("save")) {
-        const QString dlDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
-        initialFolder = (!dlDir.isEmpty() && QFileInfo::exists(dlDir)) ? dlDir : QDir::homePath();
+        if (!lastSaveDir.isEmpty() && QFileInfo(lastSaveDir).isDir()) {
+            initialFolder = lastSaveDir;
+        } else {
+            const QString dlDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+            initialFolder = (!dlDir.isEmpty() && QFileInfo::exists(dlDir)) ? dlDir : QDir::homePath();
+        }
         if (suggestedName.isEmpty() && options.contains(QStringLiteral("current_file"))) {
             const QString curFile = decodePortalPathBytes(options.value(QStringLiteral("current_file")));
             if (!curFile.isEmpty())
                 suggestedName = QFileInfo(curFile).fileName();
         }
     } else {
-        initialFolder = QDir::homePath();
+        if (!lastOpenDir.isEmpty() && QFileInfo(lastOpenDir).isDir())
+            initialFolder = lastOpenDir;
+        else
+            initialFolder = QDir::homePath();
     }
 
     if (!suggestedName.isEmpty()) {

@@ -39,6 +39,7 @@ struct DesktopApp {
     QString type;
     QString url;
     QStringList mimeTypes;
+    QStringList categories;
     bool noDisplay = false;
     bool terminal = false;
 };
@@ -92,6 +93,8 @@ DesktopApp parseDesktopFile(const QString& filePath, const QString& id) {
             app.url = val;
         else if (key == QLatin1String("MimeType"))
             app.mimeTypes = val.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        else if (key == QLatin1String("Categories"))
+            app.categories = val.split(QLatin1Char(';'), Qt::SkipEmptyParts);
         else if (key == QLatin1String("NoDisplay"))
             app.noDisplay = (val.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0);
         else if (key == QLatin1String("Hidden") && val.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0)
@@ -445,6 +448,42 @@ QString findPreferredTerminal() {
     return {};
 }
 
+QString resolveConfiguredTerminalExe() {
+    const QString configured = AppController::instance()->terminalApp().trimmed();
+    if (!configured.isEmpty() && configured != QLatin1String("auto") && configured != QLatin1String("nest")) {
+        const QString resolved = resolveTerminalCandidate(configured);
+        if (!resolved.isEmpty())
+            return resolved;
+    }
+    return findPreferredTerminal();
+}
+
+bool launchDesktopTerminalById(const QString& desktopId, const QString& workDir) {
+    if (!desktopId.endsWith(QLatin1String(".desktop"), Qt::CaseInsensitive))
+        return false;
+    const QStringList appDirs = QStandardPaths::standardLocations(QStandardPaths::ApplicationsLocation);
+    for (const QString& dir : appDirs) {
+        const QString dp = dir + QLatin1Char('/') + desktopId;
+        if (!QFileInfo::exists(dp))
+            continue;
+        const DesktopApp app = parseDesktopFile(dp, desktopId);
+        QStringList tokens = splitCommandLine(app.exec);
+        QStringList clean;
+        for (const QString& t : tokens) {
+            if (!t.startsWith(QLatin1Char('%')))
+                clean.append(t);
+        }
+        if (clean.isEmpty())
+            continue;
+        const QString prog = clean.takeFirst();
+        if (QFileInfo(prog).baseName().toLower() == QLatin1String("flatpak")) {
+            return QProcess::startDetached(prog, clean, workDir);
+        }
+        break;
+    }
+    return false;
+}
+
 bool launchCommandInTerminal(const QString& termExe, const QStringList& cmd, const QString& workDir) {
     if (termExe.isEmpty() || cmd.isEmpty())
         return false;
@@ -454,8 +493,11 @@ bool launchCommandInTerminal(const QString& termExe, const QStringList& cmd, con
         tArgs << QStringLiteral("--dir=") + workDir << QStringLiteral("--");
     } else if (base == QLatin1String("wezterm")) {
         tArgs << QStringLiteral("start") << QStringLiteral("--cwd") << workDir << QStringLiteral("--");
-    } else if (base == QLatin1String("gnome-terminal") || base == QLatin1String("mate-terminal")) {
+    } else if (base == QLatin1String("gnome-terminal") || base == QLatin1String("mate-terminal") ||
+               base == QLatin1String("kgx")) {
         tArgs << QStringLiteral("--working-directory=") + workDir << QStringLiteral("--");
+    } else if (base == QLatin1String("ptyxis")) {
+        tArgs << QStringLiteral("--working-directory") << workDir << QStringLiteral("--");
     } else if (base == QLatin1String("xfce4-terminal")) {
         tArgs << QStringLiteral("--working-directory=") + workDir << QStringLiteral("-x");
     } else if (base == QLatin1String("konsole")) {
@@ -464,7 +506,7 @@ bool launchCommandInTerminal(const QString& termExe, const QStringList& cmd, con
         tArgs << QStringLiteral("--directory") << workDir;
     } else if (base == QLatin1String("alacritty")) {
         tArgs << QStringLiteral("--working-directory") << workDir << QStringLiteral("-e");
-    } else if (base == QLatin1String("foot")) {
+    } else if (base == QLatin1String("foot") || base == QLatin1String("footclient")) {
         tArgs << QStringLiteral("--working-directory=") + workDir;
     } else if (base == QLatin1String("ghostty")) {
         tArgs << QStringLiteral("--working-directory=") + workDir << QStringLiteral("-e");
@@ -629,7 +671,7 @@ bool MimeApps::launchExecutable(const QString& path, bool makeExecutableFirst) {
             ? dapp.workPath
             : fi.absolutePath();
         if (dapp.terminal) {
-            const QString termExe = findPreferredTerminal();
+            const QString termExe = resolveConfiguredTerminalExe();
             if (!termExe.isEmpty() && launchCommandInTerminal(termExe, cleanCmd, workDir))
                 return true;
         }
@@ -667,7 +709,7 @@ bool MimeApps::launchExecutable(const QString& path, bool makeExecutableFirst) {
             if (interp.isEmpty())
                 interp = QStringLiteral("/bin/sh");
         }
-        const QString termExe = findPreferredTerminal();
+        const QString termExe = resolveConfiguredTerminalExe();
         if (!termExe.isEmpty()) {
             const QStringList wrapperCmd = {
                 QStringLiteral("/bin/sh"),
@@ -926,7 +968,12 @@ bool MimeApps::openWith(const QString& desktopId, const QStringList& paths) {
 
 bool MimeApps::openTerminal(const QString& dirPath) {
     const QString workDir = QFileInfo(dirPath).isDir() ? dirPath : QDir::homePath();
-    const QString exe = findPreferredTerminal();
+    const QString configured = AppController::instance()->terminalApp().trimmed();
+    if (!configured.isEmpty() && configured != QLatin1String("auto") && configured != QLatin1String("nest")) {
+        if (launchDesktopTerminalById(configured, workDir))
+            return true;
+    }
+    const QString exe = resolveConfiguredTerminalExe();
     if (exe.isEmpty()) {
         emit errorMessage(QStringLiteral("No terminal emulator found on PATH"));
         return false;
@@ -940,17 +987,24 @@ bool MimeApps::openTerminal(const QString& dirPath) {
         args << QStringLiteral("start") << QStringLiteral("--cwd") << workDir;
     else if (base == QLatin1String("kitty"))
         args << QStringLiteral("--directory") << workDir;
-    else if (base == QLatin1String("qterminal") || base == QLatin1String("tilix"))
+    else if (base == QLatin1String("qterminal") || base == QLatin1String("tilix") ||
+             base == QLatin1String("blackbox") || base == QLatin1String("deepin-terminal"))
         args << QStringLiteral("-w") << workDir;
     else if (base == QLatin1String("lxterminal") || base == QLatin1String("foot") ||
-             base == QLatin1String("ghostty"))
+             base == QLatin1String("footclient") || base == QLatin1String("ghostty") ||
+             base == QLatin1String("kgx"))
         args << (QStringLiteral("--working-directory=") + workDir);
     else if (base == QLatin1String("konsole"))
         args << QStringLiteral("--workdir") << workDir;
     else if (base == QLatin1String("alacritty") || base == QLatin1String("ptyxis") ||
              base == QLatin1String("gnome-terminal") || base == QLatin1String("xfce4-terminal") ||
-             base == QLatin1String("mate-terminal") || base == QLatin1String("terminator"))
+             base == QLatin1String("mate-terminal") || base == QLatin1String("terminator") ||
+             base == QLatin1String("rio"))
         args << QStringLiteral("--working-directory") << workDir;
+    else if (base == QLatin1String("sakura") || base == QLatin1String("terminology"))
+        args << QStringLiteral("-d") << workDir;
+    else if (base == QLatin1String("roxterm"))
+        args << (QStringLiteral("--directory=") + workDir);
 
     if (QProcess::startDetached(exe, args, workDir))
         return true;
@@ -960,6 +1014,157 @@ bool MimeApps::openTerminal(const QString& dirPath) {
 
     emit errorMessage(QStringLiteral("No terminal emulator found on PATH"));
     return false;
+}
+
+QVariantList MimeApps::detectInstalledTerminals() {
+    QVariantList result;
+    QSet<QString> seenCanonPaths;
+    QSet<QString> seenIds;
+
+    const bool ru = I18n::instance()->isRussian();
+    const QList<DesktopApp> apps = scanDesktopApps(false);
+    for (const DesktopApp& app : apps) {
+        if (!app.categories.contains(QLatin1String("TerminalEmulator"), Qt::CaseInsensitive))
+            continue;
+        if (isOwnNestDesktopId(app.id) ||
+            app.id.compare(QLatin1String("dev.nest.Terminal.desktop"), Qt::CaseInsensitive) == 0)
+            continue;
+        if (app.id.endsWith(QLatin1String("-server.desktop"), Qt::CaseInsensitive))
+            continue;
+
+        const QStringList rawTokens = splitCommandLine(app.exec);
+        QStringList tokens;
+        for (const QString& t : rawTokens) {
+            if (!t.startsWith(QLatin1Char('%')))
+                tokens.append(t);
+        }
+        if (tokens.isEmpty())
+            continue;
+        if (tokens.contains(QLatin1String("--server")) ||
+            tokens.contains(QLatin1String("--daemon")) ||
+            tokens.contains(QLatin1String("+open")))
+            continue;
+
+        QString binToken;
+        for (int i = 0; i < tokens.size(); ++i) {
+            const QString& tk = tokens[i];
+            if (i == 0 && (tk == QLatin1String("env") || tk == QLatin1String("/usr/bin/env")))
+                continue;
+            if (tk.contains(QLatin1Char('=')) && !tk.startsWith(QLatin1Char('-')) && !tk.startsWith(QLatin1Char('/')))
+                continue;
+            binToken = tk;
+            break;
+        }
+        if (binToken.isEmpty())
+            continue;
+
+        const QString resolvedExe = resolveTerminalCandidate(binToken);
+        if (resolvedExe.isEmpty())
+            continue;
+
+        const QString displayName = (ru && !app.nameRu.isEmpty()) ? app.nameRu : app.name;
+        QString id;
+        if (QFileInfo(resolvedExe).baseName().toLower() == QLatin1String("flatpak")) {
+            id = app.id;
+            if (seenIds.contains(id))
+                continue;
+            seenIds.insert(id);
+        } else {
+            QString canon = QFileInfo(resolvedExe).canonicalFilePath();
+            if (canon.isEmpty())
+                canon = resolvedExe;
+            if (seenCanonPaths.contains(canon))
+                continue;
+            seenCanonPaths.insert(canon);
+
+            const QString fname = QFileInfo(resolvedExe).fileName();
+            id = (QStandardPaths::findExecutable(fname) == resolvedExe) ? fname : resolvedExe;
+            if (seenIds.contains(id))
+                continue;
+            seenIds.insert(id);
+        }
+
+        result.append(QVariantMap{
+            { QStringLiteral("id"), id },
+            { QStringLiteral("name"), displayName },
+            { QStringLiteral("exec"), resolvedExe },
+        });
+    }
+
+    static const QStringList kKnownBins = {
+        QStringLiteral("foot"),
+        QStringLiteral("alacritty"),
+        QStringLiteral("ghostty"),
+        QStringLiteral("wezterm"),
+        QStringLiteral("konsole"),
+        QStringLiteral("gnome-terminal"),
+        QStringLiteral("kgx"),
+        QStringLiteral("ptyxis"),
+        QStringLiteral("xfce4-terminal"),
+        QStringLiteral("kitty"),
+        QStringLiteral("mate-terminal"),
+        QStringLiteral("lxterminal"),
+        QStringLiteral("qterminal"),
+        QStringLiteral("tilix"),
+        QStringLiteral("terminator"),
+        QStringLiteral("rio"),
+        QStringLiteral("sakura"),
+        QStringLiteral("contour"),
+        QStringLiteral("tabby"),
+        QStringLiteral("blackbox"),
+        QStringLiteral("warp-terminal"),
+        QStringLiteral("urxvt"),
+        QStringLiteral("st"),
+        QStringLiteral("xterm"),
+    };
+    for (const QString& bin : kKnownBins) {
+        const QString exe = QStandardPaths::findExecutable(bin);
+        if (exe.isEmpty())
+            continue;
+        QString canon = QFileInfo(exe).canonicalFilePath();
+        if (canon.isEmpty())
+            canon = exe;
+        if (seenCanonPaths.contains(canon) || seenIds.contains(bin))
+            continue;
+        seenCanonPaths.insert(canon);
+        seenIds.insert(bin);
+        result.append(QVariantMap{
+            { QStringLiteral("id"), bin },
+            { QStringLiteral("name"), bin },
+            { QStringLiteral("exec"), exe },
+        });
+    }
+
+    std::sort(result.begin(), result.end(), [](const QVariant& a, const QVariant& b) {
+        return a.toMap().value(QStringLiteral("name")).toString().compare(
+                   b.toMap().value(QStringLiteral("name")).toString(), Qt::CaseInsensitive) < 0;
+    });
+    return result;
+}
+
+QString MimeApps::detectAutoTerminalName() {
+    QString exe = findPreferredTerminal();
+    if (exe.isEmpty())
+        return {};
+    if (QFileInfo(exe).baseName().toLower() == QLatin1String("xdg-terminal-exec")) {
+        const QString listed = detectXdgTerminalsList();
+        if (!listed.isEmpty())
+            exe = listed;
+    }
+    QString canon = QFileInfo(exe).canonicalFilePath();
+    if (canon.isEmpty())
+        canon = exe;
+    const QVariantList terms = detectInstalledTerminals();
+    for (const QVariant& v : terms) {
+        const QVariantMap m = v.toMap();
+        const QString tex = m.value(QStringLiteral("exec")).toString();
+        QString tCanon = QFileInfo(tex).canonicalFilePath();
+        if (tCanon.isEmpty())
+            tCanon = tex;
+        if (tCanon == canon)
+            return m.value(QStringLiteral("name")).toString();
+    }
+    return QFileInfo(exe).fileName();
 }
 
 } // namespace nest::core

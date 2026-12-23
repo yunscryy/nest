@@ -10,12 +10,11 @@ Item {
 
     property real topRightReserve: 0
     property bool showBackButton: true
-    property bool previewDark: !Colours.light
 
     signal backRequested()
 
-    readonly property string accentParam: "?nest=1&v=" + AppController.iconThemeRevision
-        + "&a=" + encodeURIComponent(Colours.palette.m3primary.toString())
+    readonly property string accentParam: "?nest=1&a=" + encodeURIComponent(Colours.palette.m3primary.toString())
+        + (Colours.light ? "&l=1" : "")
 
     readonly property var previewIcons: [
         "folder",
@@ -121,9 +120,7 @@ Item {
                     Layout.fillWidth: true
                     implicitHeight: previewCol.implicitHeight + Tokens.padding.large * 2
                     radius: Tokens.rounding.large
-                    color: root.previewDark
-                        ? (Colours.light ? "#1d1b20" : Colours.layer(Colours.palette.m3surfaceContainerHigh, 1))
-                        : (Colours.light ? Colours.layer(Colours.palette.m3surfaceContainerHigh, 1) : "#f4f1f8")
+                    color: Colours.layer(Colours.palette.m3surfaceContainerHigh, 1)
 
                     ColumnLayout {
                         id: previewCol
@@ -134,24 +131,11 @@ Item {
                         anchors.margins: Tokens.padding.large
                         spacing: Tokens.spacing.medium
 
-                        RowLayout {
+                        StyledText {
                             Layout.fillWidth: true
-
-                            StyledText {
-                                Layout.fillWidth: true
-                                text: Tr.empty + Tr.tr("icons_preview_title")
-                                font: Tokens.font.title.small
-                                color: root.previewDark ? "#eae6ef" : "#1d1b20"
-                            }
-
-                            TextButton {
-                                type: TextButton.Tonal
-                                isRound: true
-                                horizontalPadding: Tokens.padding.medium
-                                verticalPadding: Tokens.dp(5)
-                                text: root.previewDark ? (Tr.empty + Tr.tr("settings_theme_dark")) : (Tr.empty + Tr.tr("settings_theme_light"))
-                                onClicked: root.previewDark = !root.previewDark
-                            }
+                            text: Tr.empty + Tr.tr("icons_preview_title")
+                            font: Tokens.font.title.small
+                            color: Colours.palette.m3onSurface
                         }
 
                         Grid {
@@ -178,6 +162,7 @@ Item {
                                         width: Tokens.dp(38)
                                         height: Tokens.dp(38)
                                         asynchronous: true
+                                        cache: false
                                         smooth: true
                                         fillMode: Image.PreserveAspectFit
                                         sourceSize.width: 64
@@ -217,7 +202,7 @@ Item {
                             last: index === 2
                             Layout.fillWidth: true
                             implicitHeight: scopeRow.implicitHeight + Tokens.padding.small * 2
-                            color: selected ? Colours.palette.m3secondaryContainer : Colours.tPalette.m3surfaceContainer
+                            color: selected ? Colours.palette.m3secondaryContainer : Colours.ui.contentCardBg
 
                             StateLayer {
                                 onClicked: AppController.applyNestIconThemeScope(scopeCard.modelData.scope)

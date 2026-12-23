@@ -18,7 +18,7 @@ ConnectedRect {
 
     Layout.fillWidth: true
     implicitHeight: (showList && list.count > 0 ? list.contentHeight : placeholder.implicitHeight + Tokens.padding.extraLarge * 2) + extraHeight
-    color: Colours.tPalette.m3surfaceContainer
+    color: Colours.ui.contentCardBg
     clip: true
 
     Behavior on implicitHeight {

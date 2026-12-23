@@ -87,18 +87,52 @@ bool isMimeThumbnailable(const QString& mime, const QString& suffix) {
     }
     static const QSet<QString> kExts = {
         QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("webp"),
-        QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("svg"),  QStringLiteral("avif"),
-        QStringLiteral("heic"), QStringLiteral("tiff"), QStringLiteral("tif"), QStringLiteral("ico"),
-        QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("mov"),
-        QStringLiteral("avi"), QStringLiteral("pdf"),
+        QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("svg"), QStringLiteral("svgz"),
+        QStringLiteral("avif"), QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("jxl"),
+        QStringLiteral("tiff"), QStringLiteral("tif"), QStringLiteral("ico"), QStringLiteral("icns"),
+        QStringLiteral("cur"), QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("webm"),
+        QStringLiteral("mov"), QStringLiteral("avi"), QStringLiteral("pdf"),
+        QStringLiteral("exe"), QStringLiteral("dll"), QStringLiteral("scr"), QStringLiteral("ocx"),
+        QStringLiteral("desktop"), QStringLiteral("apk"),
     };
     if (kExts.contains(suffix.toLower()))
         return true;
     return PluginManager::instance()->hasThumbnailerFor(mime, suffix);
 }
 
-FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb, bool isTrashEntry = false,
-    const QString& origPath = QString(), const QString& tName = QString(), const QDateTime& delDate = QDateTime()) {
+bool isPartialDownloadSuffix(const QString& lowSuffix) {
+    static const QSet<QString> kPartialExts = {
+        QStringLiteral("crdownload"), QStringLiteral("part"), QStringLiteral("download"),
+        QStringLiteral("opdownload"), QStringLiteral("aria2"), QStringLiteral("filepart"),
+    };
+    return kPartialExts.contains(lowSuffix);
+}
+
+QHash<QString, QString> buildStdPlaceIcons() {
+    QHash<QString, QString> map;
+    const QString home = QDir::cleanPath(QDir::homePath());
+    if (!home.isEmpty())
+        map.insert(home, QStringLiteral("user-home"));
+    auto add = [&map](const char* id, const QString& icon) {
+        const QString sp = AppController::resolveStandardPlacePath(QLatin1String(id));
+        if (!sp.isEmpty())
+            map.insert(QDir::cleanPath(sp), icon);
+    };
+    add("desktop", QStringLiteral("folder-desktop"));
+    add("documents", QStringLiteral("folder-documents"));
+    add("downloads", QStringLiteral("folder-downloads"));
+    add("music", QStringLiteral("folder-music"));
+    add("pictures", QStringLiteral("folder-pictures"));
+    add("videos", QStringLiteral("folder-videos"));
+    add("public", QStringLiteral("folder-publicshare"));
+    add("templates", QStringLiteral("folder-templates"));
+    return map;
+}
+
+FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb,
+    const QHash<QString, QString>& stdPlaceIcons, bool probeChildren = true,
+    bool isTrashEntry = false, const QString& origPath = QString(),
+    const QString& tName = QString(), const QDateTime& delDate = QDateTime()) {
     FileEntry e;
     e.name = fi.fileName();
     e.path = fi.filePath();
@@ -120,29 +154,9 @@ FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb, bool isTr
         e.mimeType = QStringLiteral("inode/directory");
         e.mimeDescription = I18n::instance()->tr(QStringLiteral("folder"));
         const QString clean = QDir::cleanPath(fi.filePath());
-        const QString home = QDir::cleanPath(QDir::homePath());
-        auto matchesStdPlace = [&clean](const char* id) {
-            const QString sp = AppController::resolveStandardPlacePath(QLatin1String(id));
-            return !sp.isEmpty() && clean == QDir::cleanPath(sp);
-        };
-        if (clean == home) {
-            e.iconName = QStringLiteral("user-home");
-        } else if (matchesStdPlace("desktop")) {
-            e.iconName = QStringLiteral("folder-desktop");
-        } else if (matchesStdPlace("documents")) {
-            e.iconName = QStringLiteral("folder-documents");
-        } else if (matchesStdPlace("downloads")) {
-            e.iconName = QStringLiteral("folder-downloads");
-        } else if (matchesStdPlace("music")) {
-            e.iconName = QStringLiteral("folder-music");
-        } else if (matchesStdPlace("pictures")) {
-            e.iconName = QStringLiteral("folder-pictures");
-        } else if (matchesStdPlace("videos")) {
-            e.iconName = QStringLiteral("folder-videos");
-        } else if (matchesStdPlace("public")) {
-            e.iconName = QStringLiteral("folder-publicshare");
-        } else if (matchesStdPlace("templates")) {
-            e.iconName = QStringLiteral("folder-templates");
+        const auto stdIt = stdPlaceIcons.constFind(clean);
+        if (stdIt != stdPlaceIcons.constEnd()) {
+            e.iconName = stdIt.value();
         } else if (e.isSymlink) {
             e.iconName = QStringLiteral("folder-symlink");
         } else if (QFileInfo::exists(fi.filePath() + QStringLiteral("/.git"))) {
@@ -151,7 +165,7 @@ FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb, bool isTr
             e.iconName = QStringLiteral("inode-directory");
         }
         e.isThumbnailable = false;
-        e.childFlags = isTrashEntry ? 0 : probeDirChildren(fi.filePath());
+        e.childFlags = (!isTrashEntry && probeChildren) ? probeDirChildren(fi.filePath()) : 0;
     } else {
         static const QSet<QString> kDownloadPartExts = {
             QStringLiteral("part"), QStringLiteral("crdownload"), QStringLiteral("tmp"),
@@ -178,7 +192,19 @@ FileEntry buildEntry(const QFileInfo& fi, const QMimeDatabase& mimeDb, bool isTr
             e.iconName = mt.genericIconName();
         if (e.iconName.isEmpty())
             e.iconName = QStringLiteral("application-x-generic");
-        e.isThumbnailable = !isTrashEntry && isMimeThumbnailable(e.mimeType, lowSuffix);
+        e.isPartialDownload = !isTrashEntry && isPartialDownloadSuffix(lowSuffix);
+        if (e.isPartialDownload) {
+            e.iconName = QStringLiteral("application-x-partial-download");
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const qint64 modMs = e.modified.isValid() ? e.modified.toMSecsSinceEpoch() : 0;
+            e.isDownloadingActively = (modMs > 0 && (nowMs - modMs) <= 3000);
+            e.lastGrowthMs = e.isDownloadingActively ? nowMs : modMs;
+            e.isThumbnailable = false;
+        } else {
+            if (lowSuffix == QLatin1String("exe"))
+                e.iconName = QStringLiteral("application-x-ms-dos-executable");
+            e.isThumbnailable = !isTrashEntry && isMimeThumbnailable(e.mimeType, lowSuffix);
+        }
     }
     return e;
 }
@@ -340,12 +366,13 @@ QList<FileEntry> loadRecentEntries(
     if (valid.size() > kMaxRecent)
         valid.resize(kMaxRecent);
 
+    const QHash<QString, QString> stdPlaceIcons = buildStdPlaceIcons();
     QList<FileEntry> out;
     out.reserve(valid.size());
     for (const Candidate& c : valid) {
         if (cancelled.load())
             return {};
-        FileEntry e = buildEntry(c.fi, mimeDb);
+        FileEntry e = buildEntry(c.fi, mimeDb, stdPlaceIcons, false);
         if (c.recency.isValid()) {
             e.modified = c.recency;
             e.formattedDate = formatDateTime(c.recency);
@@ -434,9 +461,14 @@ FileModel::FileModel(QObject* parent)
                 e.mimeDescription = folderLabel;
         }
         if (!m_visible.isEmpty())
-            emit dataChanged(index(0, 0), index(static_cast<int>(m_visible.size()) - 1, 0), { MimeDescriptionRole });
+            emit dataChanged(index(0, 0), index(static_cast<int>(m_visible.size()) - 1, 0), { MimeDescriptionRole, DisplayNameRole, BaseNameRole });
         emit selectionChanged();
     });
+
+    m_partialPollTimer.setInterval(1000);
+    m_partialPollTimer.setSingleShot(false);
+    connect(&m_partialPollTimer, &QTimer::timeout, this, &FileModel::pollPartialDownloads);
+    connect(&m_partialWatcher, &QFileSystemWatcher::fileChanged, this, &FileModel::onPartialFileChanged);
 }
 
 FileModel::~FileModel() {
@@ -500,6 +532,10 @@ QVariant FileModel::data(const QModelIndex& index, int role) const {
         return e.iconName;
     case IsThumbnailableRole:
         return e.isThumbnailable;
+    case IsPartialDownloadRole:
+        return e.isPartialDownload;
+    case IsDownloadingActivelyRole:
+        return e.isDownloadingActively;
     case SelectedRole:
         return m_selectedPaths.contains(e.path);
     case OriginalPathRole:
@@ -541,6 +577,35 @@ QVariant FileModel::data(const QModelIndex& index, int role) const {
         const FileEntry& next = m_visible.at(row + 1);
         return e.treeDepth != next.treeDepth;
     }
+    case SelectedPrevRole: {
+        const int row = index.row();
+        if (row <= 0 || !m_selectedPaths.contains(e.path))
+            return false;
+        const FileEntry& prev = m_visible.at(row - 1);
+        if (!m_selectedPaths.contains(prev.path))
+            return false;
+        if (m_treeEnabled && !isTrash() && !isArchive()) {
+            const bool prevExpanded = prev.isDir && m_expandedPaths.contains(prev.path);
+            if (prevExpanded || e.treeDepth != prev.treeDepth)
+                return false;
+        }
+        return true;
+    }
+    case SelectedNextRole: {
+        const int row = index.row();
+        const int last = static_cast<int>(m_visible.size()) - 1;
+        if (row >= last || !m_selectedPaths.contains(e.path))
+            return false;
+        if (m_treeEnabled && !isTrash() && !isArchive()) {
+            const bool curExpanded = e.isDir && m_expandedPaths.contains(e.path);
+            if (curExpanded)
+                return false;
+            const FileEntry& next = m_visible.at(row + 1);
+            if (e.treeDepth != next.treeDepth)
+                return false;
+        }
+        return m_selectedPaths.contains(m_visible.at(row + 1).path);
+    }
     default:
         return {};
     }
@@ -576,6 +641,10 @@ QHash<int, QByteArray> FileModel::roleNames() const {
         { HasChildrenRole, "hasChildren" },
         { GroupFirstRole, "isGroupFirst" },
         { GroupLastRole, "isGroupLast" },
+        { SelectedPrevRole, "selectedPrev" },
+        { SelectedNextRole, "selectedNext" },
+        { IsPartialDownloadRole, "isPartialDownload" },
+        { IsDownloadingActivelyRole, "isDownloadingActively" },
     };
 }
 
@@ -670,6 +739,7 @@ void FileModel::setPath(const QString& path) {
         m_savedScrollY = 0.0;
         emit savedScrollYChanged();
     }
+    m_loadInFlight = true;
     if (m_hasLoadedOnce) {
         m_hasLoadedOnce = false;
         emit hasLoadedOnceChanged();
@@ -839,9 +909,11 @@ void FileModel::startLoad(bool clearImmediately) {
                          ArchiveHelper::isArchiveUri(targetPath) || isVfs);
     const bool doRecursive = m_recursiveSearch && !m_filterQuery.trimmed().isEmpty() && !isVirt;
     const QString query = m_filterQuery.trimmed();
+    const bool probeChildren = m_treeEnabled;
 
-    QThreadPool::globalInstance()->start([this, targetPath, trashOverride, xbelOverride, doRecursive, query, isVfs, cancelFlag, gen]() {
+    QThreadPool::globalInstance()->start([this, targetPath, trashOverride, xbelOverride, doRecursive, query, isVfs, probeChildren, cancelFlag, gen]() {
         QMimeDatabase mimeDb;
+        const QHash<QString, QString> stdPlaceIcons = buildStdPlaceIcons();
         QList<FileEntry> entries;
         QString err;
         bool arcNeedsPassword = false;
@@ -854,7 +926,7 @@ void FileModel::startLoad(bool clearImmediately) {
                 if (cancelFlag->load())
                     return;
                 const QFileInfo fi(te.trashFilePath);
-                entries.append(buildEntry(fi, mimeDb, true, te.originalPath, te.trashName, te.deletionDate));
+                entries.append(buildEntry(fi, mimeDb, stdPlaceIcons, false, true, te.originalPath, te.trashName, te.deletionDate));
             }
             trashBytes = TrashHelper::totalSize(trashOverride);
         } else if (targetPath == QLatin1String("recent:///")) {
@@ -919,7 +991,7 @@ void FileModel::startLoad(bool clearImmediately) {
                     it.next();
                     const QFileInfo fi = it.fileInfo();
                     if (fi.fileName().contains(query, Qt::CaseInsensitive)) {
-                        entries.append(buildEntry(fi, mimeDb));
+                        entries.append(buildEntry(fi, mimeDb, stdPlaceIcons, false));
                         if (++count >= kMaxRecursiveResults)
                             break;
                     }
@@ -930,7 +1002,7 @@ void FileModel::startLoad(bool clearImmediately) {
                     if (cancelFlag->load())
                         return;
                     dirIt.next();
-                    entries.append(buildEntry(dirIt.fileInfo(), mimeDb));
+                    entries.append(buildEntry(dirIt.fileInfo(), mimeDb, stdPlaceIcons, probeChildren));
                 }
             }
         }
@@ -940,11 +1012,12 @@ void FileModel::startLoad(bool clearImmediately) {
 
         QMetaObject::invokeMethod(
             this,
-            [this, gen, entries = std::move(entries), err, arcNeedsPassword, trashBytes]() mutable {
+            [this, gen, entries = std::move(entries), err, arcNeedsPassword, trashBytes, probeChildren]() mutable {
                 if (gen != m_generation)
                     return;
 
                 m_loadInFlight = false;
+                m_probedTreeChildren = probeChildren;
                 m_trashTotalSize = trashBytes;
                 m_pendingLoadingFlag = false;
                 m_loadingDelay.stop();
@@ -969,12 +1042,12 @@ void FileModel::startLoad(bool clearImmediately) {
                 }
 
                 m_allEntries = std::move(entries);
-                applyFilterAndSort(m_incrementalReload);
-                m_incrementalReload = false;
                 if (!m_hasLoadedOnce) {
                     m_hasLoadedOnce = true;
                     emit hasLoadedOnceChanged();
                 }
+                applyFilterAndSort(m_incrementalReload);
+                m_incrementalReload = false;
                 if (m_reloadPending) {
                     m_reloadPending = false;
                     m_watchDebounce.start();
@@ -1183,7 +1256,7 @@ void FileModel::applyFilterAndSort(bool allowIncremental) {
             } else {
                 const int beforeSel = m_selectedPaths.size();
                 pruneSelectionToVisible();
-                if (m_selectedPaths.size() != beforeSel || firstChanged >= 0)
+                if (m_selectedPaths.size() != beforeSel || firstChanged >= 0 || static_cast<int>(m_visible.size()) != oldCount)
                     notifySelectionChanged();
             }
 
@@ -1191,6 +1264,7 @@ void FileModel::applyFilterAndSort(bool allowIncremental) {
                 emit countChanged();
             if (!m_pendingScrollPath.isEmpty())
                 emit pendingScrollPathChanged();
+            updatePartialDownloadTimer();
             return;
         }
     } else if (allowIncremental && !m_visible.isEmpty() && filtered.isEmpty()) {
@@ -1201,6 +1275,7 @@ void FileModel::applyFilterAndSort(bool allowIncremental) {
         pruneSelectionToVisible();
         emit countChanged();
         notifySelectionChanged();
+        updatePartialDownloadTimer();
         return;
     }
 
@@ -1217,6 +1292,7 @@ void FileModel::applyFilterAndSort(bool allowIncremental) {
 
     emit countChanged();
     notifySelectionChanged();
+    updatePartialDownloadTimer();
     emit modelResetCompleted();
 }
 
@@ -1244,7 +1320,7 @@ void FileModel::pruneSelectionToVisible() {
 
 void FileModel::emitSelectedDataChanged() {
     if (!m_visible.isEmpty())
-        emit dataChanged(index(0, 0), index(static_cast<int>(m_visible.size()) - 1, 0), { SelectedRole });
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_visible.size()) - 1, 0), { SelectedRole, SelectedPrevRole, SelectedNextRole });
     notifySelectionChanged();
 }
 
@@ -1392,6 +1468,8 @@ QVariantMap FileModel::get(int index) const {
         { QStringLiteral("mimeDescription"), e.mimeDescription },
         { QStringLiteral("iconName"), e.iconName },
         { QStringLiteral("isThumbnailable"), e.isThumbnailable },
+        { QStringLiteral("isPartialDownload"), e.isPartialDownload },
+        { QStringLiteral("isDownloadingActively"), e.isDownloadingActively },
         { QStringLiteral("selected"), m_selectedPaths.contains(e.path) },
         { QStringLiteral("originalPath"), e.originalPath },
         { QStringLiteral("trashName"), e.trashName },
@@ -1538,6 +1616,9 @@ qint64 FileModel::selectedTotalSize() const {
 }
 
 QString FileModel::selectionSummary() const {
+    if (m_loading || m_loadInFlight || !m_hasLoadedOnce)
+        return m_cachedSelectionSummary;
+
     const auto* t = I18n::instance();
     if (!m_selectedPaths.isEmpty()) {
         int fileCount = 0;
@@ -1563,37 +1644,222 @@ QString FileModel::selectionSummary() const {
             for (const FileEntry& e : std::as_const(m_visible)) {
                 if (m_selectedPaths.contains(e.path)) {
                     const QString shown = m_showFileExtensions ? e.name : stripExtension(e.name, e.isDir);
+                    QString out;
                     if (!e.isDir)
-                        return QStringLiteral("«%1» · %2").arg(shown, e.formattedSize);
-                    const bool hasCount = m_dirItemCountCache.contains(e.path);
-                    const bool hasSize = m_dirSizeCache.contains(e.path);
-                    if (hasCount && hasSize) {
-                        return QStringLiteral("«%1» · %2 · %3")
-                            .arg(shown, t->pluralItems(m_dirItemCountCache.value(e.path)),
-                                formatBytes(m_dirSizeCache.value(e.path)));
+                        out = QStringLiteral("«%1» · %2").arg(shown, e.formattedSize);
+                    else {
+                        const bool hasCount = m_dirItemCountCache.contains(e.path);
+                        const bool hasSize = m_dirSizeCache.contains(e.path);
+                        if (hasCount && hasSize) {
+                            out = QStringLiteral("«%1» · %2 · %3")
+                                .arg(shown, t->pluralItems(m_dirItemCountCache.value(e.path)),
+                                    formatBytes(m_dirSizeCache.value(e.path)));
+                        } else if (hasCount) {
+                            out = QStringLiteral("«%1» · %2").arg(shown, t->pluralItems(m_dirItemCountCache.value(e.path)));
+                        } else if (hasSize) {
+                            out = QStringLiteral("«%1» · %2").arg(shown, formatBytes(m_dirSizeCache.value(e.path)));
+                        } else {
+                            out = QStringLiteral("«%1»").arg(shown);
+                        }
                     }
-                    if (hasCount)
-                        return QStringLiteral("«%1» · %2").arg(shown, t->pluralItems(m_dirItemCountCache.value(e.path)));
-                    if (hasSize)
-                        return QStringLiteral("«%1» · %2").arg(shown, formatBytes(m_dirSizeCache.value(e.path)));
-                    return QStringLiteral("«%1»").arg(shown);
+                    m_cachedSelectionSummary = out;
+                    return out;
                 }
             }
         }
-        if (fileCount > 0 || sizedDirCount > 0)
-            return t->selectedSummary(sel, formatBytes(totalBytes));
-        return t->selectedSummary(sel, QString());
+        const QString out = (fileCount > 0 || sizedDirCount > 0)
+            ? t->selectedSummary(sel, formatBytes(totalBytes))
+            : t->selectedSummary(sel, QString());
+        m_cachedSelectionSummary = out;
+        return out;
     }
 
     const int n = static_cast<int>(m_visible.size());
+    QString out;
     if (n == 0) {
         if (isTrash())
-            return t->tr(QStringLiteral("empty_trash_state"));
-        if (isRecent())
-            return t->tr(QStringLiteral("empty_recent"));
-        return t->tr(QStringLiteral("empty_folder"));
+            out = t->tr(QStringLiteral("empty_trash_state"));
+        else if (isRecent())
+            out = t->tr(QStringLiteral("empty_recent"));
+        else
+            out = t->tr(QStringLiteral("empty_folder"));
+    } else {
+        out = t->pluralItems(n);
     }
-    return t->pluralItems(n);
+    m_cachedSelectionSummary = out;
+    return out;
+}
+
+void FileModel::updatePartialDownloadTimer() {
+    const QStringList watched = m_partialWatcher.files();
+    if (!watched.isEmpty())
+        m_partialWatcher.removePaths(watched);
+
+    if (isTrash() || isArchive()) {
+        m_partialPollTimer.stop();
+        m_partialLastSizes.clear();
+        m_partialLastGrowthMs.clear();
+        return;
+    }
+
+    QSet<QString> activePaths;
+    bool anyActive = false;
+    for (const FileEntry& e : std::as_const(m_visible)) {
+        if (!e.isPartialDownload)
+            continue;
+        if (e.isDownloadingActively) {
+            anyActive = true;
+            activePaths.insert(e.path);
+        } else {
+            m_partialLastSizes.remove(e.path);
+            m_partialLastGrowthMs.remove(e.path);
+            if (QFileInfo::exists(e.path))
+                m_partialWatcher.addPath(e.path);
+        }
+    }
+
+    // Drop tracking state for files that disappeared or finished downloading
+    for (auto it = m_partialLastSizes.begin(); it != m_partialLastSizes.end();) {
+        if (!activePaths.contains(it.key()))
+            it = m_partialLastSizes.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = m_partialLastGrowthMs.begin(); it != m_partialLastGrowthMs.end();) {
+        if (!activePaths.contains(it.key()))
+            it = m_partialLastGrowthMs.erase(it);
+        else
+            ++it;
+    }
+
+    if (anyActive) {
+        if (!m_partialPollTimer.isActive())
+            m_partialPollTimer.start();
+    } else {
+        m_partialPollTimer.stop();
+        m_partialLastSizes.clear();
+        m_partialLastGrowthMs.clear();
+    }
+}
+
+void FileModel::onPartialFileChanged(const QString& path) {
+    if (isTrash() || isArchive())
+        return;
+    if (m_partialWatcher.files().contains(path))
+        m_partialWatcher.removePath(path);
+
+    for (int i = 0; i < m_visible.size(); ++i) {
+        FileEntry& e = m_visible[i];
+        if (!e.isPartialDownload || e.path != path)
+            continue;
+        QFileInfo fi(path);
+        fi.refresh();
+        if (!fi.exists())
+            return;
+
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const qint64 newSize = fi.size();
+        const QDateTime newMod = fi.lastModified();
+        QList<int> roles;
+        if (newSize != e.size) {
+            e.size = newSize;
+            e.formattedSize = formatBytes(newSize);
+            roles << SizeRole << FormattedSizeRole;
+        }
+        if (newMod.isValid() && newMod != e.modified) {
+            e.modified = newMod;
+            e.formattedDate = formatDateTime(newMod);
+            roles << ModifiedRole << FormattedDateRole;
+        }
+        if (!e.isDownloadingActively) {
+            e.isDownloadingActively = true;
+            roles << IsDownloadingActivelyRole;
+        }
+        e.lastGrowthMs = nowMs;
+        m_partialLastSizes.insert(path, newSize);
+        m_partialLastGrowthMs.insert(path, nowMs);
+        if (!roles.isEmpty()) {
+            const QModelIndex idx = index(i, 0);
+            emit dataChanged(idx, idx, roles);
+        }
+        if (!m_partialPollTimer.isActive())
+            m_partialPollTimer.start();
+        return;
+    }
+}
+
+void FileModel::pollPartialDownloads() {
+    if (m_visible.isEmpty() || isTrash() || isArchive()) {
+        m_partialPollTimer.stop();
+        m_partialLastSizes.clear();
+        m_partialLastGrowthMs.clear();
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    bool anyActive = false;
+    for (int i = 0; i < m_visible.size(); ++i) {
+        FileEntry& e = m_visible[i];
+        if (!e.isPartialDownload || !e.isDownloadingActively)
+            continue;
+        QFileInfo fi(e.path);
+        fi.refresh();
+        if (!fi.exists()) {
+            m_partialLastSizes.remove(e.path);
+            m_partialLastGrowthMs.remove(e.path);
+            continue;
+        }
+        const qint64 newSize = fi.size();
+        const QDateTime newMod = fi.lastModified();
+        const qint64 prevSize = m_partialLastSizes.contains(e.path) ? m_partialLastSizes.value(e.path) : e.size;
+        bool grew = (newSize > prevSize);
+        if (!grew && newMod.isValid() && e.modified.isValid() && newMod > e.modified)
+            grew = true;
+        m_partialLastSizes.insert(e.path, newSize);
+        if (grew)
+            m_partialLastGrowthMs.insert(e.path, nowMs);
+        else if (!m_partialLastGrowthMs.contains(e.path))
+            m_partialLastGrowthMs.insert(e.path, e.lastGrowthMs);
+        const qint64 lastGrowth = m_partialLastGrowthMs.value(e.path);
+        const bool active = (lastGrowth > 0 && (nowMs - lastGrowth) <= 3000);
+        bool changed = false;
+        QList<int> roles;
+        if (newSize != e.size) {
+            e.size = newSize;
+            e.formattedSize = formatBytes(newSize);
+            roles << SizeRole << FormattedSizeRole;
+            changed = true;
+        }
+        if (newMod.isValid() && newMod != e.modified) {
+            e.modified = newMod;
+            e.formattedDate = formatDateTime(newMod);
+            roles << ModifiedRole << FormattedDateRole;
+            changed = true;
+        }
+        if (active != e.isDownloadingActively) {
+            e.isDownloadingActively = active;
+            roles << IsDownloadingActivelyRole;
+            changed = true;
+        }
+        if (changed) {
+            const QModelIndex idx = index(i, 0);
+            emit dataChanged(idx, idx, roles);
+        }
+        if (active) {
+            anyActive = true;
+        } else {
+            // Stop polling this paused/stalled file and free its tracking state;
+            // watch only this file via inotify so a later resume wakes it up instantly.
+            m_partialLastSizes.remove(e.path);
+            m_partialLastGrowthMs.remove(e.path);
+            if (!m_partialWatcher.files().contains(e.path))
+                m_partialWatcher.addPath(e.path);
+        }
+    }
+    if (!anyActive) {
+        m_partialPollTimer.stop();
+        m_partialLastSizes.clear();
+        m_partialLastGrowthMs.clear();
+    }
 }
 
 QString FileModel::stripExtension(const QString& name, bool isDir) {
@@ -1630,7 +1896,12 @@ void FileModel::setTreeEnabled(bool enabled) {
         ++m_treeGen;
     }
     emit treeEnabledChanged();
-    applyFilterAndSort(true);
+    if (enabled && !m_probedTreeChildren && !m_allEntries.isEmpty() && !m_loadInFlight) {
+        m_incrementalReload = true;
+        startLoad(false);
+    } else {
+        applyFilterAndSort(true);
+    }
 }
 
 void FileModel::toggleExpanded(int index) {
@@ -1661,10 +1932,10 @@ void FileModel::insertTreeChildrenIncremental(const QString& dirPath) {
     if (kids.isEmpty()) {
         m_expandedPaths.remove(dirPath);
         const QModelIndex pmi = this->index(parentIdx, 0);
-        emit dataChanged(pmi, pmi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+        emit dataChanged(pmi, pmi, { IsExpandedRole, GroupFirstRole, GroupLastRole, SelectedPrevRole, SelectedNextRole });
         if (parentIdx > 0) {
             const QModelIndex prevMi = this->index(parentIdx - 1, 0);
-            emit dataChanged(prevMi, prevMi, { GroupLastRole });
+            emit dataChanged(prevMi, prevMi, { GroupLastRole, SelectedNextRole });
         }
         return;
     }
@@ -1679,15 +1950,15 @@ void FileModel::insertTreeChildrenIncremental(const QString& dirPath) {
     emit countChanged();
 
     const QModelIndex pmi = this->index(parentIdx, 0);
-    emit dataChanged(pmi, pmi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+    emit dataChanged(pmi, pmi, { IsExpandedRole, GroupFirstRole, GroupLastRole, SelectedPrevRole, SelectedNextRole });
     if (parentIdx > 0) {
         const QModelIndex prevMi = this->index(parentIdx - 1, 0);
-        emit dataChanged(prevMi, prevMi, { GroupLastRole });
+        emit dataChanged(prevMi, prevMi, { GroupLastRole, SelectedNextRole });
     }
     const int afterIdx = parentIdx + inserted + 1;
     if (afterIdx < m_visible.size()) {
         const QModelIndex afterMi = this->index(afterIdx, 0);
-        emit dataChanged(afterMi, afterMi, { GroupFirstRole });
+        emit dataChanged(afterMi, afterMi, { GroupFirstRole, SelectedPrevRole });
     }
 }
 
@@ -1703,14 +1974,14 @@ void FileModel::expandFolder(int index) {
         return;
     m_expandedPaths.insert(targetPath);
     const QModelIndex mi = this->index(index, 0);
-    emit dataChanged(mi, mi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+    emit dataChanged(mi, mi, { IsExpandedRole, GroupFirstRole, GroupLastRole, SelectedPrevRole, SelectedNextRole });
     if (index > 0) {
         const QModelIndex prevMi = this->index(index - 1, 0);
-        emit dataChanged(prevMi, prevMi, { GroupLastRole });
+        emit dataChanged(prevMi, prevMi, { GroupLastRole, SelectedNextRole });
     }
     if (index + 1 < m_visible.size()) {
         const QModelIndex nextMi = this->index(index + 1, 0);
-        emit dataChanged(nextMi, nextMi, { GroupFirstRole });
+        emit dataChanged(nextMi, nextMi, { GroupFirstRole, SelectedPrevRole });
     }
     if (m_treeChildren.contains(targetPath)) {
         insertTreeChildrenIncremental(targetPath);
@@ -1764,14 +2035,14 @@ void FileModel::collapseFolder(int index) {
     }
 
     const QModelIndex mi = this->index(index, 0);
-    emit dataChanged(mi, mi, { IsExpandedRole, GroupFirstRole, GroupLastRole });
+    emit dataChanged(mi, mi, { IsExpandedRole, GroupFirstRole, GroupLastRole, SelectedPrevRole, SelectedNextRole });
     if (index > 0) {
         const QModelIndex prevMi = this->index(index - 1, 0);
-        emit dataChanged(prevMi, prevMi, { GroupLastRole });
+        emit dataChanged(prevMi, prevMi, { GroupLastRole, SelectedNextRole });
     }
     if (index + 1 < m_visible.size()) {
         const QModelIndex nextMi = this->index(index + 1, 0);
-        emit dataChanged(nextMi, nextMi, { GroupFirstRole });
+        emit dataChanged(nextMi, nextMi, { GroupFirstRole, SelectedPrevRole });
     }
     if (selChanged)
         notifySelectionChanged();
@@ -1798,12 +2069,13 @@ void FileModel::loadTreeChildren(const QString& dirPath) {
         QMimeDatabase mimeDb;
         QList<FileEntry> entries;
         const QDir dir(dirPath);
+        const QHash<QString, QString> stdPlaceIcons = buildStdPlaceIcons();
         if (dir.exists()) {
             const QFileInfoList list = dir.entryInfoList(
                 QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
             entries.reserve(list.size());
             for (const QFileInfo& fi : list)
-                entries.append(buildEntry(fi, mimeDb));
+                entries.append(buildEntry(fi, mimeDb, stdPlaceIcons, true));
         }
         if (!self)
             return;

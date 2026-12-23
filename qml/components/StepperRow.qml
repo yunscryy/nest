@@ -19,8 +19,13 @@ ConnectedRect {
     signal moved(real value)
     signal reset()
 
+    readonly property real minTwoLineHeight: _titleMetrics.height + _subMetrics.height
+
+    FontMetrics { id: _titleMetrics; font: Tokens.font.body.small }
+    FontMetrics { id: _subMetrics; font: Tokens.font.label.small }
+
     Layout.fillWidth: true
-    implicitHeight: rowLayout.implicitHeight + rowLayout.anchors.margins * 2
+    implicitHeight: Math.max(rowLayout.implicitHeight, minTwoLineHeight) + rowLayout.anchors.margins * 2
 
     RowLayout {
         id: rowLayout

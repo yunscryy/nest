@@ -203,10 +203,10 @@ void main() {
         }
     }
 
-    if (owner != myIndex && mergedSdf > smoothFactor)
+    float fw = fwidth(mergedSdf);
+    if (owner != myIndex)
         discard;
 
-    float fw = fwidth(mergedSdf);
     float alpha = 1.0 - smoothstep(-fw, fw, mergedSdf);
     fragColor = vec4(color.rgb * alpha, alpha) * qt_Opacity;
 }

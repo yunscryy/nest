@@ -6,6 +6,7 @@ StyledFlickable {
     id: root
 
     property real fadeAmount: 0.14
+    property real bottomFadeAmount: fadeAmount
     readonly property real minY: originY - topMargin
     readonly property real maxY: Math.max(minY, originY + contentHeight + bottomMargin - height)
     readonly property real topFadeOpacity: maxY > minY + 1
@@ -41,7 +42,7 @@ StyledFlickable {
                     color: Qt.rgba(0, 0, 0, 1)
                 }
                 GradientStop {
-                    position: 1 - root.fadeAmount
+                    position: 1 - root.bottomFadeAmount
                     color: Qt.rgba(0, 0, 0, 1)
                 }
                 GradientStop {

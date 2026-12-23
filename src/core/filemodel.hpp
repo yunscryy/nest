@@ -26,6 +26,9 @@ struct FileEntry {
     bool isHidden = false;
     bool isExecutable = false;
     bool isEncrypted = false;
+    bool isPartialDownload = false;
+    bool isDownloadingActively = false;
+    qint64 lastGrowthMs = 0;
     QString mimeType;
     QString mimeDescription;
     QString iconName;
@@ -98,6 +101,10 @@ public:
         HasChildrenRole,
         GroupFirstRole,
         GroupLastRole,
+        SelectedPrevRole,
+        SelectedNextRole,
+        IsPartialDownloadRole,
+        IsDownloadingActivelyRole,
     };
 
     enum class SortField {
@@ -229,6 +236,9 @@ private:
     void loadTreeChildren(const QString& dirPath);
     [[nodiscard]] QList<FileEntry> buildFilteredSortedLevel(const QList<FileEntry>& src, int depth = 0) const;
     void insertTreeChildrenIncremental(const QString& dirPath);
+    void pollPartialDownloads();
+    void updatePartialDownloadTimer();
+    void onPartialFileChanged(const QString& path);
 
     QString m_path;
     QString m_trashRootOverride;
@@ -240,6 +250,7 @@ private:
     bool m_foldersFirst = true;
     bool m_showFileExtensions = true;
     bool m_treeEnabled = false;
+    bool m_probedTreeChildren = false;
     SortField m_sortField = SortField::Name;
     SortOrder m_sortOrder = SortOrder::Ascending;
     QString m_filterQuery;
@@ -268,8 +279,13 @@ private:
     QSet<QString> m_treeLoadingPaths;
     quint64 m_treeGen = 0;
     QFileSystemWatcher m_watcher;
+    QFileSystemWatcher m_partialWatcher;
     QTimer m_watchDebounce;
     QTimer m_loadingDelay;
+    QTimer m_partialPollTimer;
+    QHash<QString, qint64> m_partialLastSizes;
+    QHash<QString, qint64> m_partialLastGrowthMs;
+    mutable QString m_cachedSelectionSummary;
     bool m_pendingLoadingFlag = false;
     bool m_loadInFlight = false;
     bool m_reloadPending = false;

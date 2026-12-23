@@ -24,6 +24,8 @@ class PlacesModel : public QObject {
     Q_PROPERTY(QVariantList places READ places NOTIFY placesChanged)
     Q_PROPERTY(QVariantList bookmarks READ bookmarks NOTIFY bookmarksChanged)
     Q_PROPERTY(QVariantList drives READ drives NOTIFY drivesChanged)
+    Q_PROPERTY(QVariantList editableDrives READ editableDrives NOTIFY drivesChanged)
+    Q_PROPERTY(QVariantList addableDrives READ addableDrives NOTIFY drivesChanged)
     Q_PROPERTY(int trashCount READ trashCount NOTIFY placesChanged)
     Q_PROPERTY(bool imageWriteActive READ imageWriteActive NOTIFY imageWriteStateChanged)
     Q_PROPERTY(qreal imageWriteProgress READ imageWriteProgress NOTIFY imageWriteStateChanged)
@@ -37,6 +39,8 @@ public:
     [[nodiscard]] QVariantList places() const { return m_places; }
     [[nodiscard]] QVariantList bookmarks() const { return m_bookmarks; }
     [[nodiscard]] QVariantList drives() const { return m_drives; }
+    [[nodiscard]] QVariantList editableDrives() const { return m_editableDrives; }
+    [[nodiscard]] QVariantList addableDrives() const { return m_addableDrives; }
     [[nodiscard]] int trashCount() const { return m_trashCount; }
     [[nodiscard]] bool imageWriteActive() const { return m_imageWriteActive; }
     [[nodiscard]] qreal imageWriteProgress() const { return m_imageWriteProgress; }
@@ -52,7 +56,11 @@ public:
     Q_INVOKABLE void addBookmark(const QString& path, const QString& label = QString());
     Q_INVOKABLE void removeBookmark(const QString& path);
     Q_INVOKABLE void moveBookmark(int fromIndex, int toIndex);
+    Q_INVOKABLE QString bookmarkIcon(const QString& path) const;
+    Q_INVOKABLE void setBookmarkIcon(const QString& path, const QString& iconName);
     Q_INVOKABLE void movePlace(const QString& fromId, const QString& toId);
+    Q_INVOKABLE void moveDrive(const QString& fromId, const QString& toId);
+    Q_INVOKABLE void moveEditableDrive(int fromIndex, int toIndex);
 
     Q_INVOKABLE void mountDrive(const QString& dbusObjectPath);
     Q_INVOKABLE void unmountDrive(const QString& dbusObjectPath);
@@ -97,6 +105,8 @@ private:
     QVariantList m_places;
     QVariantList m_bookmarks;
     QVariantList m_drives;
+    QVariantList m_editableDrives;
+    QVariantList m_addableDrives;
     QVariantList m_gioUnmountedPhones;
     int m_trashCount = 0;
 
@@ -104,7 +114,13 @@ private:
     QFileSystemWatcher m_watcher;
     QDBusServiceWatcher* m_udisksWatcher = nullptr;
     QTimer m_driveDebounce;
-    QSet<QString> m_ejectingPaths;
+    struct EjectingEntry {
+        QString driveId;
+        QStringList matchPaths;
+        QVariantMap snapshot;
+        QString state;
+    };
+    QList<EjectingEntry> m_ejectingDrives;
     QString m_lastDriveAction;
     QString m_lastDriveObj;
     QPointer<FileOpsManager> m_fileOps;

@@ -143,6 +143,7 @@ Item {
             docModified = Boolean(st.docModified);
             editing = Boolean(st.editing);
             loadingDoc = false;
+            textEdit.cursorPosition = 0;
             searchOpen = Boolean(st.searchOpen);
             findInput.text = String(st.searchQuery || "");
             if (searchOpen && findInput.text.length > 0)
@@ -163,11 +164,30 @@ Item {
         }
     }
 
+    property bool _enteringEdit: false
+
     function startEditing(): void {
         if (!open || (readOnlyFile && !AppController.hasPkexec) || loadError.length > 0)
             return;
+        const savedY = textFlick.contentY;
+        _enteringEdit = true;
         editing = true;
-        Qt.callLater(() => textEdit.forceActiveFocus());
+        Qt.callLater(() => {
+            const topPos = textEdit.positionAt(8, Math.max(0, savedY + 12));
+            if (topPos >= 0 && textEdit.cursorPosition !== topPos && textEdit.selectedText.length === 0) {
+                const curRect = textEdit.cursorRectangle;
+                const viewTop = savedY - textFlick.topMargin;
+                const viewBottom = savedY + textFlick.height;
+                if (curRect.y < viewTop || curRect.y > viewBottom)
+                    textEdit.cursorPosition = topPos;
+            }
+            textEdit.forceActiveFocus();
+            textFlick.contentY = savedY;
+            Qt.callLater(() => {
+                textFlick.contentY = savedY;
+                root._enteringEdit = false;
+            });
+        });
     }
 
     function openContextMenuAt(winX: real, winY: real): void {
@@ -409,27 +429,63 @@ Item {
                 elide: Text.ElideMiddle
             }
 
-            StyledRect {
-                visible: root.isDirty || root.readOnlyFile
+            Item {
+                id: statusBadgeWrap
+
+                readonly property bool shown: root.isDirty || root.readOnlyFile
+                readonly property string liveText: Tr.empty + (root.isDirty
+                    ? Tr.tr("text_modified")
+                    : (AppController.hasPkexec ? Tr.tr("text_admin_edit") : Tr.tr("text_readonly")))
+                property string _lastText: ""
+                onLiveTextChanged: {
+                    if (shown)
+                        _lastText = liveText;
+                }
+                onShownChanged: {
+                    if (shown)
+                        _lastText = liveText;
+                }
+
                 Layout.alignment: Qt.AlignVCenter
                 implicitHeight: Tokens.dp(24)
-                implicitWidth: statusBadgeTxt.implicitWidth + Tokens.padding.medium * 1.4
-                radius: Tokens.rounding.full
-                color: root.isDirty
-                    ? Colours.palette.m3secondaryContainer
-                    : Colours.tPalette.m3surfaceContainer
+                implicitWidth: shown ? (statusBadgeTxt.implicitWidth + Tokens.padding.medium * 1.4) : 0
+                visible: opacity > 0.01
+                opacity: shown ? 1 : 0
+                scale: shown ? 1 : 0.9
+                clip: true
 
-                StyledText {
-                    id: statusBadgeTxt
+                Behavior on opacity {
+                    enabled: Tokens.animationsEnabled
+                    NumberAnimation { duration: Math.round(160 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                }
+                Behavior on scale {
+                    enabled: Tokens.animationsEnabled
+                    NumberAnimation { duration: Math.round(180 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                }
+                Behavior on implicitWidth {
+                    enabled: Tokens.animationsEnabled
+                    NumberAnimation { duration: Math.round(200 * Tokens.anim.durations.scale); easing.type: Easing.OutCubic }
+                }
 
-                    anchors.centerIn: parent
-                    text: Tr.empty + (root.isDirty
-                        ? Tr.tr("text_modified")
-                        : (AppController.hasPkexec ? Tr.tr("text_admin_edit") : Tr.tr("text_readonly")))
-                    font: Tokens.font.label.small
+                StyledRect {
+                    anchors.fill: parent
+                    radius: Tokens.rounding.full
                     color: root.isDirty
-                        ? Colours.palette.m3onSecondaryContainer
-                        : Colours.palette.m3onSurfaceVariant
+                        ? Colours.ui.dirtyBadgeBg
+                        : Colours.ui.contentCardBg
+
+                    Behavior on color { CAnim {} }
+
+                    StyledText {
+                        id: statusBadgeTxt
+
+                        anchors.centerIn: parent
+                        text: statusBadgeWrap.shown ? statusBadgeWrap.liveText : statusBadgeWrap._lastText
+                        font: Tokens.font.label.small
+                        color: root.isDirty
+                            ? Colours.ui.dirtyBadgeFg
+                            : Colours.palette.m3onSurfaceVariant
+                    }
                 }
             }
         }
@@ -448,7 +504,7 @@ Item {
         anchors.rightMargin: Tokens.padding.medium
         anchors.bottomMargin: Tokens.padding.medium
         radius: Tokens.rounding.large
-        color: Colours.tPalette.m3surfaceContainer
+        color: Colours.ui.contentCardBg
         border.width: root.editing ? 1.5 : 1
         border.color: root.editing
             ? Colours.palette.m3primary
@@ -587,7 +643,7 @@ Item {
                                 root.updateSearchMatches(false);
                         }
                         onCursorRectangleChanged: {
-                            if (root.editing)
+                            if (root.editing && !root._enteringEdit)
                                 root.ensureCursorVisible();
                         }
                     }

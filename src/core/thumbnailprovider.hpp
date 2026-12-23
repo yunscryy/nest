@@ -29,7 +29,8 @@ public:
 private:
     QImage loadIconUnencoded(const QString& iconName, int w, int h,
                              const QString& accentColor = QString(),
-                             bool preferNest = false);
+                             bool preferNest = false,
+                             bool isLight = false);
     struct ThemeDir {
         QString relPath;
         int size = 48;
@@ -75,6 +76,8 @@ public:
 
 private:
     QThreadPool m_pool;
+    QThreadPool m_diskPool;
+    std::atomic_int m_lifoSeq{0};
     std::shared_ptr<CacheStore> m_store;
 };
 

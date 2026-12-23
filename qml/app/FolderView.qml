@@ -209,8 +209,15 @@ Item {
         if (!activeModel || activeModel.isTrash)
             return;
 
-        if (root.blockFileActivation || root.pickerDirectoryMode)
+        if (root.blockFileActivation || root.pickerDirectoryMode) {
+            if (root.blockFileActivation && !root.pickerDirectoryMode
+                    && AppController.isAudioMediaFile(entry.path)
+                    && AppController.windowMode !== "multi"
+                    && AppController.audioPlayerView !== "full") {
+                openEntryInBuiltin(entry.path);
+            }
             return;
+        }
 
         if (root.pickerMode === "save") {
             root.pickerEntryHighlighted(entry.path, entry.name, false);
@@ -302,8 +309,8 @@ Item {
             root.lastTrackedViewMode = root.tabModel.activeViewMode;
             root.syncTreeEnabled();
             Qt.callLater(root.focusViewIfSafe);
-            const dx = direction > 0 ? Tokens.dp(24) : (direction < 0 ? -Tokens.dp(24) : 0);
-            const dy = direction === 0 ? Tokens.padding.large : 0;
+            const dx = direction === 1 ? Tokens.dp(24) : (direction === -1 ? -Tokens.dp(24) : 0);
+            const dy = direction === -2 ? -Tokens.padding.large : ((direction === 0 || direction === 2) ? Tokens.padding.large : 0);
             if (root.activeModel && root.activeModel.loading) {
                 root.pendingMotionX = dx;
                 root.pendingMotionY = dy;
@@ -365,7 +372,6 @@ Item {
                 id: pageCanvas
 
                 anchors.fill: parent
-                layer.enabled: opacity < 1
                 transform: Translate {
                     id: pageTranslate
                     x: 0

@@ -14,6 +14,7 @@ Item {
     property real playbackRate: 1.0
     property real volume: 1.0
     property var audioBufferOutput: null
+    property var spectrumObj: null
     property bool pendingAutoPlay: true
     property int pendingSeekMs: -1
     property string pendingHandoffFrom: ""
@@ -45,6 +46,11 @@ Item {
 
     function stop(): void {
         player.stop();
+    }
+
+    function detachAudioOutput(): void {
+        if (backend.spectrumObj)
+            backend.spectrumObj.releaseOutput();
     }
 
     function seekTo(ms: int): void {
@@ -89,6 +95,13 @@ Item {
         Component.onCompleted: {
             if (backend.pendingAutoPlay && backend.activeTrackOpen && String(source).length > 0)
                 play();
+        }
+
+        Component.onDestruction: {
+            stop();
+            source = "";
+            if (backend.spectrumObj)
+                backend.spectrumObj.releaseOutput();
         }
 
         onMediaStatusChanged: {

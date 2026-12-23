@@ -133,7 +133,7 @@ int main(int argc, char* argv[]) {
         QCoreApplication coreApp(argc, argv);
         coreApp.setApplicationName(QStringLiteral("nest"));
         coreApp.setOrganizationName(QStringLiteral("nest"));
-        coreApp.setApplicationVersion(QStringLiteral("1.1.0"));
+        coreApp.setApplicationVersion(QStringLiteral("1.2.0"));
         if (isPortalDaemon) {
             nest::core::PortalService portal;
             if (!portal.start())
@@ -601,7 +601,7 @@ int main(int argc, char* argv[]) {
     QPixmapCache::setCacheLimit(2048);
     app.setApplicationName(QStringLiteral("nest"));
     app.setOrganizationName(QStringLiteral("nest"));
-    app.setApplicationVersion(QStringLiteral("1.1.0"));
+    app.setApplicationVersion(QStringLiteral("1.2.0"));
     app.setDesktopFileName(QStringLiteral("dev.nest.FileManager"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/dev.nest.FileManager.svg")));
     if (!customWinIcon.isEmpty()) {
@@ -642,11 +642,11 @@ int main(int argc, char* argv[]) {
     };
     loadBundledFont(QStringLiteral("MaterialSymbolsRounded.ttf"));
     loadBundledFont(QStringLiteral("MaterialSymbolsRoundedFilled.ttf"));
-    loadBundledFont(QStringLiteral("Nunito-ExtraBold.ttf"));
+    loadBundledFont(QStringLiteral("KittyTuneFlex.ttf"));
 
     // Initialize singletons after QGuiApplication exists (safe QFontDatabase, D-Bus & QStyleHints)
     Q_UNUSED(nest::core::I18n::instance());
-    Q_UNUSED(nest::theme::Tokens::instance());
+    app.setFont(nest::theme::Tokens::instance()->font()->body()->medium());
     Q_UNUSED(nest::theme::Colours::instance());
     auto* appCtrl = nest::core::AppController::instance();
 
